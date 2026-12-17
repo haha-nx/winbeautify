@@ -24,13 +24,13 @@ use beautify_core::event::Event;
 use beautify_core::model::{Lyrics, MediaSnapshot, PlaybackStatus, SpectrumFrame};
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use beautify_core::paths;
-use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use parking_lot::{Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lyrics::LyricsResolver;
 use session::{Command, GsmtcSession, WakeEvent};
-use spectrum::{SpectrumAnalyzer, SpectrumOptions};
+use spectrum::{AudioTarget, SpectrumAnalyzer, SpectrumOptions, SpectrumTargetController};
 
 /// Never wait longer than this between safety refreshes.
 const MAX_WAIT_MS: i32 = 2000;
@@ -57,7 +57,7 @@ impl Options {
     fn from_config(cfg: &Config) -> Self {
         Self {
             enabled: cfg.media.enabled,
-            show_lyrics: cfg.media.show_lyrics,
+            show_lyrics: cfg.media.slot_mode == beautify_core::config::MediaSlotMode::Lyrics,
             show_spectrum: cfg.media.show_spectrum,
             provider: cfg.media.lyric_provider,
             online_api: cfg.media.online_api.clone(),
@@ -73,6 +73,31 @@ impl Options {
     }
 }
 
+struct PendingFetch {
+    generation: u64,
+    track_key: String,
+    provider: LyricProvider,
+    online_api: String,
+    lyrics_dir: std::path::PathBuf,
+    artist: String,
+    title: String,
+    album: String,
+    duration_ms: i64,
+}
+
+fn track_cache_key(artist: &str, title: &str) -> String {
+    format!("{artist}\u{1}{title}")
+}
+
+fn should_apply_fetch_result(
+    current_gen: u64,
+    request_gen: u64,
+    resolved_for: Option<&str>,
+    track_key: &str,
+) -> bool {
+    current_gen == request_gen && resolved_for == Some(track_key)
+}
+
 /// State shared with the UI layer.
 struct Shared {
     bus: RwLock<Option<beautify_core::event::EventBus>>,
@@ -84,6 +109,12 @@ struct Shared {
     /// `artist\u{1}title` of the track the current lyrics belong to, so the
     /// resolver is not consulted on every pass.
     resolved_for: RwLock<Option<String>>,
+    /// Last online fetch result kept in memory alongside `resolved_for`.
+    online_memo: RwLock<Option<(String, Lyrics)>>,
+    fetch_gen: AtomicU64,
+    fetch_queue: Mutex<Option<PendingFetch>>,
+    fetch_wake: Condvar,
+    spectrum_target: Arc<SpectrumTargetController>,
     stop: AtomicBool,
     running: AtomicBool,
 }
@@ -129,11 +160,24 @@ impl Shared {
 
     /// Forget the memoised track, e.g. after the provider setting changed.
     fn forget_track(&self) {
+        self.fetch_gen.fetch_add(1, Ordering::AcqRel);
         *self.resolved_for.write() = None;
+        *self.online_memo.write() = None;
     }
 
     fn set_lyrics(&self, new_lyrics: Lyrics, index: Option<usize>) {
-        *self.lyrics.write() = new_lyrics.clone();
+        let doc_changed = {
+            let mut guard = self.lyrics.write();
+            if *guard == new_lyrics {
+                false
+            } else {
+                *guard = new_lyrics.clone();
+                true
+            }
+        };
+        if doc_changed {
+            self.publish(Event::LyricsChanged(Arc::new(new_lyrics)));
+        }
         let previous = self
             .lyric_index
             .swap(index.map(|i| i as i64).unwrap_or(-1), Ordering::AcqRel);
@@ -148,6 +192,7 @@ impl Shared {
 pub struct MediaModule {
     shared: Arc<Shared>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    fetch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     spectrum: Mutex<Option<SpectrumAnalyzer>>,
     /// Signal used to interrupt the media thread's wait. Held here so the UI
     /// thread can poke it for commands and shutdown.
@@ -171,10 +216,16 @@ impl MediaModule {
                 lyric_index: AtomicI64::new(-1),
                 commands: Mutex::new(Vec::new()),
                 resolved_for: RwLock::new(None),
+                online_memo: RwLock::new(None),
+                fetch_gen: AtomicU64::new(0),
+                fetch_queue: Mutex::new(None),
+                fetch_wake: Condvar::new(),
+                spectrum_target: Arc::new(SpectrumTargetController::new()),
                 stop: AtomicBool::new(false),
                 running: AtomicBool::new(false),
             }),
             thread: Mutex::new(None),
+            fetch_thread: Mutex::new(None),
             spectrum: Mutex::new(None),
             wake: RwLock::new(None),
         }
@@ -214,6 +265,11 @@ impl MediaModule {
         self.wake();
     }
 
+    /// Forward audio device hotplug / default-device change signal to spectrum capture.
+    pub fn notify_audio_device_changed(&self) {
+        self.shared.spectrum_target.notify_device_changed();
+    }
+
     fn wake(&self) {
         if let Some(wake) = self.wake.read().as_ref() {
             wake.signal();
@@ -227,7 +283,7 @@ impl Module for MediaModule {
     }
 
     fn is_enabled(&self, config: &Config) -> bool {
-        config.media.enabled
+        config.widget.enabled && config.media.enabled
     }
 
     fn start(&self, ctx: ModuleContext) -> ModuleResult {
@@ -246,7 +302,11 @@ impl Module for MediaModule {
 
         if cfg.media.show_spectrum {
             let mut spectrum_guard = self.spectrum.lock();
-            *spectrum_guard = SpectrumAnalyzer::start(ctx.bus.clone(), Options::from_config(&cfg).spectrum);
+            *spectrum_guard = SpectrumAnalyzer::start(
+                ctx.bus.clone(),
+                Options::from_config(&cfg).spectrum,
+                Arc::clone(&self.shared.spectrum_target),
+            );
             if spectrum_guard.is_none() {
                 tracing::warn!("spectrum analyser unavailable (no audio output device?)");
             }
@@ -259,6 +319,13 @@ impl Module for MediaModule {
             cfg.media.lyric_provider,
             cfg.media.online_api.clone(),
         );
+        {
+            let shared_fetch = Arc::clone(&self.shared);
+            *self.fetch_thread.lock() = std::thread::Builder::new()
+                .name("wb-lyrics-fetch".into())
+                .spawn(move || run_lyrics_fetch_thread(shared_fetch))
+                .ok();
+        }
         *thread_guard = Some(
             std::thread::Builder::new()
                 .name("wb-media".into())
@@ -287,7 +354,11 @@ impl Module for MediaModule {
             match (config.media.show_spectrum, spectrum.is_some()) {
                 (true, false) => {
                     if let Some(bus) = self.shared.bus.read().clone() {
-                        *spectrum = SpectrumAnalyzer::start(bus, next.spectrum);
+                        *spectrum = SpectrumAnalyzer::start(
+                            bus,
+                            next.spectrum,
+                            Arc::clone(&self.shared.spectrum_target),
+                        );
                     }
                 }
                 (false, true) => {
@@ -305,6 +376,9 @@ impl Module for MediaModule {
         }
 
         if changed {
+            if self.shared.options.read().provider != next.provider {
+                self.shared.forget_track();
+            }
             self.wake();
         }
         Ok(())
@@ -314,13 +388,26 @@ impl Module for MediaModule {
         if let Some(mut analyzer) = self.spectrum.lock().take() {
             analyzer.stop();
         }
-        let Some(handle) = self.thread.lock().take() else {
+        let handle = self.thread.lock().take();
+        let fetch_handle = self.fetch_thread.lock().take();
+        if handle.is_none() && fetch_handle.is_none() {
             return Ok(());
-        };
+        }
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.fetch_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.fetch_wake.notify_all();
         self.wake();
-        let _ = handle.join();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        if let Some(fh) = fetch_handle {
+            let _ = fh.join();
+        }
         *self.wake.write() = None;
+        *self.shared.snapshot.write() = MediaSnapshot::default();
+        *self.shared.lyrics.write() = Lyrics::default();
+        self.shared.lyric_index.store(-1, Ordering::Release);
+        self.shared.forget_track();
         self.shared.running.store(false, Ordering::Release);
         Ok(())
     }
@@ -366,11 +453,13 @@ fn run_media_thread(
                 }
                 s.refresh(ARTWORK_BUDGET);
                 shared.set_snapshot(s.snapshot().clone());
+                update_spectrum_target(&shared, Some(s), options.demo_mode);
             }
             last_refresh = std::time::Instant::now();
         }
 
         if !options.enabled {
+            shared.spectrum_target.set_target(None);
             shared.set_snapshot(MediaSnapshot::default());
             shared.set_lyrics(Lyrics::default(), None);
             wake.wait(MAX_WAIT_MS);
@@ -379,9 +468,10 @@ fn run_media_thread(
 
         // --- demo mode short-circuits the real session ---------------------
         if options.demo_mode {
+            shared.spectrum_target.set_target(None);
             let snapshot = demo_snapshot(demo_clock.elapsed().as_millis() as i64);
             let lyrics = demo_lyrics();
-            let index = lyrics.index_at(snapshot.position_ms);
+            let index = lyrics.index_at(snapshot.position_ms + options.lyric_offset_ms as i64);
             shared.set_snapshot(snapshot);
             shared.set_lyrics(lyrics, index);
             publish_demo_spectrum(&shared, &options, demo_clock.elapsed().as_millis());
@@ -406,6 +496,7 @@ fn run_media_thread(
                     s.subscribe(wake.clone());
                     let snapshot = s.refresh(ARTWORK_BUDGET);
                     shared.set_snapshot(snapshot);
+                    update_spectrum_target(&shared, Some(s), options.demo_mode);
                     last_refresh = std::time::Instant::now();
                 }
             }
@@ -416,8 +507,79 @@ fn run_media_thread(
     }
 
     drop(session);
+    shared.spectrum_target.set_target(None);
     unsafe { CoUninitialize() };
     Ok(())
+}
+
+fn run_lyrics_fetch_thread(shared: Arc<Shared>) {
+    loop {
+        let req = {
+            let mut guard = shared.fetch_queue.lock();
+            loop {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(pending) = guard.take() {
+                    break pending;
+                }
+                shared.fetch_wake.wait(&mut guard);
+            }
+        };
+
+        if req.generation != shared.fetch_gen.load(Ordering::Acquire) {
+            continue;
+        }
+        let resolver = LyricsResolver::new(req.lyrics_dir, req.provider, req.online_api);
+        let fetched = resolver.fetch_online_uncached(
+            &req.artist,
+            &req.title,
+            &req.album,
+            req.duration_ms,
+        );
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let cur_gen = shared.fetch_gen.load(Ordering::Acquire);
+        let cur_track = shared.resolved_for.read().clone();
+        if !should_apply_fetch_result(cur_gen, req.generation, cur_track.as_deref(), &req.track_key)
+        {
+            tracing::debug!(track = %req.track_key, "discarded stale online lyrics fetch");
+            continue;
+        }
+
+        if let Some(lyrics) = fetched {
+            *shared.online_memo.write() = Some((req.track_key.clone(), lyrics.clone()));
+            let offset_ms = shared.options.read().lyric_offset_ms as i64;
+            let pos = shared.snapshot.read().position_ms + offset_ms;
+            let idx = lyrics.index_at(pos);
+            tracing::debug!(
+                track = %req.track_key,
+                lines = lyrics.lines.len(),
+                source = %lyrics.source,
+                "online lyrics applied"
+            );
+            shared.set_lyrics(lyrics, idx);
+        }
+    }
+}
+
+fn update_spectrum_target(
+    shared: &Shared,
+    session: Option<&GsmtcSession>,
+    demo_mode: bool,
+) {
+    if demo_mode {
+        shared.spectrum_target.set_target(None);
+        return;
+    }
+    let next = session.and_then(|s| {
+        s.active_source_app().map(|app| AudioTarget {
+            source_app: app.to_string(),
+            is_playing: s.is_playing(),
+        })
+    });
+    shared.spectrum_target.set_target(next);
 }
 
 /// How much album art we are willing to base64 into a snapshot.
@@ -470,7 +632,7 @@ fn advance_cursor(
     let snapshot = session.snapshot().clone();
     // A control character as separator, so "A" + "B" cannot collide with
     // a title that happens to contain the separator itself.
-    let key = format!("{artist}{title}", artist = snapshot.artist, title = snapshot.title);
+    let key = track_cache_key(&snapshot.artist, &snapshot.title);
     let current = shared.resolved_for.read().clone();
 
     if !options.show_lyrics {
@@ -482,20 +644,44 @@ fn advance_cursor(
         // A new track: resolve, and remember which track these lines belong
         // to so the next pass costs nothing.
         resolver.set_provider(options.provider, options.online_api.clone());
-        let lyrics = resolver.resolve(
-            &snapshot.artist,
-            &snapshot.title,
-            &snapshot.album,
-            snapshot.duration_ms,
-        );
-        tracing::debug!(
-            track = %key,
-            lines = lyrics.lines.len(),
-            source = %lyrics.source,
-            "lyrics resolved"
-        );
-        *shared.resolved_for.write() = Some(key);
-        shared.set_lyrics(lyrics, None);
+        let local_or_memo = resolver.resolve_local_only(&snapshot.artist, &snapshot.title).or_else(|| {
+            shared
+                .online_memo
+                .read()
+                .as_ref()
+                .filter(|(k, _)| k == &key)
+                .map(|(_, l)| l.clone())
+        });
+
+        *shared.resolved_for.write() = Some(key.clone());
+        if let Some(lyrics) = local_or_memo {
+            shared.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            tracing::debug!(
+                track = %key,
+                lines = lyrics.lines.len(),
+                source = %lyrics.source,
+                "lyrics resolved locally"
+            );
+            shared.set_lyrics(lyrics, None);
+        } else {
+            // Clear stale lyrics immediately on track switch; enqueue online lookup async.
+            shared.set_lyrics(Lyrics::default(), None);
+            if options.provider.is_online() && !snapshot.title.trim().is_empty() {
+                let req_gen = shared.fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                *shared.fetch_queue.lock() = Some(PendingFetch {
+                    generation: req_gen,
+                    track_key: key,
+                    provider: options.provider,
+                    online_api: options.online_api.clone(),
+                    lyrics_dir: paths::lyrics_dir(),
+                    artist: snapshot.artist.clone(),
+                    title: snapshot.title.clone(),
+                    album: snapshot.album.clone(),
+                    duration_ms: snapshot.duration_ms,
+                });
+                shared.fetch_wake.notify_one();
+            }
+        }
     }
 
     // The interpolated clock, not WinRT's stale reported position.
@@ -533,7 +719,7 @@ fn demo_snapshot(elapsed_ms: i64) -> MediaSnapshot {
         can_pause: true,
         can_skip_next: true,
         can_skip_previous: true,
-        artwork: String::new(),
+        artwork: None,
     }
 }
 
@@ -573,10 +759,12 @@ fn publish_demo_spectrum(shared: &Shared, options: &Options, elapsed_ms: u128) {
 
     for i in 0..bars {
         let f = i as f32 / bars as f32;
-        let tone = (t * (1.1 + f * 3.0) + i as f32 * 0.7).sin() * 0.5 + 0.5;
-        // Bass-heavy tilt with the kick drum on the low third.
-        let tilt = (1.0 - f).powf(1.6);
-        let value = (tone * 0.55 + kick * tilt * 0.75).clamp(0.0, 1.0);
+        let tone = (t * (1.4 + f * 3.4) + i as f32 * 0.9).sin() * 0.5 + 0.5;
+        // Center-weighted rhythmic emphasis matching the Dynamic Island capsule layout.
+        let center_weight = (1.0 - ((f - 0.45) * 1.4).abs()).max(0.30);
+        let value = ((tone * 0.50 + kick * center_weight * 0.80) * options.spectrum.sensitivity)
+            .clamp(0.0, 1.0)
+            .powf(1.3);
         bands.push(value);
     }
 
@@ -584,4 +772,74 @@ fn publish_demo_spectrum(shared: &Shared, options: &Options, elapsed_ms: u128) {
         bands,
         level: 0.5,
     })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beautify_core::event::EventBus;
+    use beautify_core::model::LyricLine;
+
+    #[test]
+    fn track_cache_key_uses_control_char_to_avoid_space_collisions() {
+        assert_ne!(
+            track_cache_key("A B", "C"),
+            track_cache_key("A", "B C")
+        );
+    }
+
+    #[test]
+    fn set_lyrics_publishes_lyrics_changed_event_when_document_updates() {
+        let bus = EventBus::new();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_clone = Arc::clone(&received);
+        let _sub = bus.subscribe(move |ev| {
+            if let Event::LyricsChanged(doc) = ev {
+                rec_clone.lock().push(doc.source.clone());
+            }
+        });
+
+        let module = MediaModule::new();
+        *module.shared.bus.write() = Some(bus);
+
+        let doc1 = Lyrics {
+            lines: vec![LyricLine {
+                time_ms: 1000,
+                text: "First".into(),
+            }],
+            source: "local".into(),
+        };
+        module.shared.set_lyrics(doc1.clone(), Some(0));
+        // Duplicate set should not spam another event.
+        module.shared.set_lyrics(doc1, Some(0));
+        // Different track with same line count/source MUST emit!
+        let doc2 = Lyrics {
+            lines: vec![LyricLine {
+                time_ms: 1000,
+                text: "Second".into(),
+            }],
+            source: "local".into(),
+        };
+        module.shared.set_lyrics(doc2, Some(0));
+
+        assert_eq!(&*received.lock(), &["local".to_string(), "local".to_string()]);
+    }
+
+    #[test]
+    fn stale_fetch_generation_is_discarded() {
+        assert!(should_apply_fetch_result(2, 2, Some("A\u{1}B"), "A\u{1}B"));
+        assert!(!should_apply_fetch_result(3, 2, Some("A\u{1}B"), "A\u{1}B"));
+        assert!(!should_apply_fetch_result(2, 2, Some("Other\u{1}Track"), "A\u{1}B"));
+    }
+
+    #[test]
+    fn widget_master_switch_gates_media_module() {
+        let m = MediaModule::new();
+        let mut cfg = Config::default();
+        cfg.widget.enabled = false;
+        cfg.media.enabled = true;
+        assert!(!m.is_enabled(&cfg));
+        cfg.widget.enabled = true;
+        assert!(m.is_enabled(&cfg));
+    }
 }

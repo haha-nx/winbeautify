@@ -9,8 +9,7 @@
 //! producer.
 
 use crate::version::{is_newer, parse_tag};
-use reqwest::blocking::Client;
-use reqwest::{StatusCode, Url};
+use beautify_core::http::{resolve_redirect_location, Url};
 
 /// The GitHub repository releases are read from.
 pub const RELEASE_REPO: &str = "haha-nx/winbeautify";
@@ -37,49 +36,31 @@ pub fn zip_asset_name(tag: &str) -> String {
     format!("WinBeautify-{tag}-x64.zip")
 }
 
-/// The HTTP client every call here shares: identified (GitHub wants a
-/// User-Agent), bounded (an updater must not hang forever on a stalled
-/// connection), and redirect-following (that redirect *is* the version
-/// check).
-pub(crate) fn client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent(concat!("WinBeautify/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("无法创建 HTTP 客户端: {e}"))
-}
-
 /// Look up the latest release and report it only if it is newer than
 /// `current_version`.
 ///
 /// `Ok(None)` covers every benign "nothing to do": the repository has no
 /// releases yet, or the latest one is not newer than what is running.
 pub fn check(current_version: &str) -> Result<Option<Release>, String> {
-    let client = client()?;
     let latest_url = format!("https://github.com/{RELEASE_REPO}/releases/latest");
-    let response = client
-        .get(&latest_url)
-        .send()
+    let (status, final_url) = resolve_redirect_location(&latest_url, 15_000)
         .map_err(|e| format!("连接发布页失败: {e}"))?;
 
-    if response.status() == StatusCode::NOT_FOUND {
+    if status == 404 {
         // No releases at all is a normal state for a young project, not an
         // error to toast.
         return Ok(None);
     }
-    let response = response.error_for_status().map_err(|e| {
-        if e.status() == Some(StatusCode::UNAUTHORIZED) || e.status() == Some(StatusCode::FORBIDDEN)
-        {
-            // GitHub answers 403 to rate-limited or blocked requests; say so
-            // rather than leaving a bare status code on screen.
-            "发布页拒绝了请求（可能被限流），稍后再试".to_string()
-        } else {
-            format!("发布页返回错误: {e}")
-        }
-    })?;
+    if status == 401 || status == 403 {
+        return Err("发布页拒绝了请求（可能被限流），稍后再试".to_string());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("发布页返回错误: HTTP {status}"));
+    }
 
-    let tag = tag_from_final_url(response.url())
+    let final_parsed =
+        Url::parse(&final_url).ok_or_else(|| "发布页没有重定向到具体的版本".to_string())?;
+    let tag = tag_from_final_url(&final_parsed)
         .ok_or_else(|| "发布页没有重定向到具体的版本".to_string())?;
     let Some(triple) = parse_tag(&tag) else {
         return Err(format!("无法识别版本号: {tag}"));
@@ -103,19 +84,12 @@ pub fn check(current_version: &str) -> Result<Option<Release>, String> {
 /// The tag is the last segment of the redirect target,
 /// `/<owner>/<repo>/releases/tag/v0.2.1`.
 fn tag_from_final_url(url: &Url) -> Option<String> {
-    let segments: Vec<&str> = url.path_segments()?.collect();
-    let tag = segments.last()?.to_string();
-    if tag.is_empty() {
+    let expected_prefix = format!("/{RELEASE_REPO}/releases/tag/");
+    if !url.path.starts_with(&expected_prefix) {
         return None;
     }
-    // Guard against a redirect that lands anywhere unexpected: the final page
-    // must be a tag page of this repository.
-    let expected_prefix = format!("/{RELEASE_REPO}/releases/tag/");
-    if url.path().starts_with(&expected_prefix) {
-        Some(tag)
-    } else {
-        None
-    }
+    let tag = url.path.split('/').next_back()?.to_string();
+    (!tag.is_empty()).then_some(tag)
 }
 
 #[cfg(test)]
@@ -146,23 +120,15 @@ mod tests {
 
     #[test]
     fn a_real_check_against_the_release_feed_is_wired_up() {
-        // Not asserting *what* the feed says — only that the endpoint is
-        // reachable and the answer parses. Skipped when offline; a fail here
-        // usually means the repository moved, which breaks every update.
-        match client() {
-            Ok(client) => {
-                let url = format!("https://github.com/{RELEASE_REPO}/releases/latest");
-                if let Ok(response) = client.get(&url).send() {
-                    if response.status().is_success() {
-                        assert!(
-                            tag_from_final_url(response.url()).is_some(),
-                            "a successful latest-page hit must redirect to a tag: {}",
-                            response.url()
-                        );
-                    }
-                }
+        let url = format!("https://github.com/{RELEASE_REPO}/releases/latest");
+        if let Ok((status, final_url)) = resolve_redirect_location(&url, 10_000) {
+            if (200..300).contains(&status) {
+                let parsed = Url::parse(&final_url).expect("valid redirect URL");
+                assert!(
+                    tag_from_final_url(&parsed).is_some(),
+                    "a successful latest-page hit must redirect to a tag: {final_url}"
+                );
             }
-            Err(_) => {}
         }
     }
 }

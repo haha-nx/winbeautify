@@ -4,11 +4,11 @@
 //! thread owns one and the event bus writes into it, so it is kept behind a
 //! lock and cloned only for the fields that are cheap to clone.
 
-use beautify_core::config::{Config, LyricStyle};
+use beautify_core::config::{Config, MediaSlotMode};
 use beautify_core::model::{Lyrics, MediaSnapshot, SpectrumFrame};
 use std::sync::Arc;
 
-use crate::layout::{Content, Hit, Limits};
+use crate::layout::{Content, Hit, Limits, Metrics};
 
 /// Everything the widget draws from.
 #[derive(Clone)]
@@ -38,17 +38,19 @@ impl WidgetState {
         }
     }
 
-    pub fn limits(&self) -> Limits {
-        Limits::from_config(&self.config)
+    pub fn limits(&self, metrics: &Metrics) -> Limits {
+        Limits::scaled(&self.config, metrics)
     }
 
     /// Which parts of the bar are laid out at all.
     pub fn content(&self) -> Content {
         let cfg = &self.config;
         Content {
+            show_launcher: cfg.todo.enabled || cfg.clipboard.enabled,
             audio: self.has_audio(),
             show_spectrum: cfg.media.enabled && cfg.media.show_spectrum,
-            show_lyrics: cfg.media.enabled && cfg.media.show_lyrics,
+            show_lyrics: cfg.media.enabled && cfg.media.slot_mode == MediaSlotMode::Lyrics,
+            show_controls: cfg.media.enabled && cfg.media.slot_mode == MediaSlotMode::Controls,
             show_badge: cfg.todo.enabled && cfg.todo.show_badge && self.open_tasks > 0,
             launcher_trailing: cfg.widget.anchor.flyout_button_trailing(),
         }
@@ -84,34 +86,18 @@ impl WidgetState {
         Some(line)
     }
 
-    /// The lines the bar draws, in order, each with whether it is the dimmed
-    /// fallback rather than live content.
-    ///
-    /// 「歌名+歌词」 splits the display in two — 「歌名 - 歌手」 on top, the
-    /// timed lyric below. 「仅歌词」 keeps the historic single line. Both fall
-    /// back to the track line alone while nothing timed is on screen, and both
-    /// draw nothing when lyrics are off or no session is playing.
+    /// The single line the bar draws, paired with whether it is the dimmed
+    /// track fallback rather than a timed lyric.
     pub fn display_lines(&self) -> Vec<(String, bool)> {
         if !self.content().show_lyrics {
             return Vec::new();
         }
-        let track = self.track_line();
-        match (self.config.media.lyric_style, self.current_lyric()) {
-            (LyricStyle::TitleAndLyrics, Some(lyric)) => {
-                // The title line only earns a row when there is a lyric under
-                // it; on its own it is just the single-line fallback.
-                let mut lines = Vec::with_capacity(2);
-                if let Some(t) = track {
-                    lines.push((t, true));
-                }
-                lines.push((lyric.to_string(), false));
-                lines
-            }
-            (_, Some(lyric)) => vec![(lyric.to_string(), false)],
-            (_, None) => track
-                .map(|t| vec![(t, true)])
-                .unwrap_or_default(),
+        if let Some(lyric) = self.current_lyric() {
+            return vec![(lyric.to_string(), false)];
         }
+        self.track_line()
+            .map(|t| vec![(t, true)])
+            .unwrap_or_default()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -155,53 +141,41 @@ mod tests {
     }
 
     #[test]
-    fn title_and_lyrics_is_two_lines_once_something_is_timed() {
+    fn lyrics_mode_draws_only_single_line_lyric_when_timed() {
         let mut state = with_lyrics();
         state.lyric_index = Some(1);
-        assert_eq!(
-            state.display_lines(),
-            vec![
-                ("夜航西飞 - WinBeautify".to_string(), true),
-                ("第二句".to_string(), false),
-            ]
-        );
-    }
-
-    #[test]
-    fn lyrics_only_keeps_the_historic_single_line() {
-        let mut state = with_lyrics();
-        state.lyric_index = Some(1);
-        let mut cfg = (*state.config).clone();
-        cfg.media.lyric_style = LyricStyle::LyricsOnly;
-        state.config = Arc::new(cfg);
         assert_eq!(state.display_lines(), vec![("第二句".to_string(), false)]);
     }
 
     #[test]
-    fn the_title_line_only_exists_when_there_is_a_lyric_under_it() {
-        // The default style is title-and-lyrics; with nothing timed yet the
-        // track name must not appear twice or claim a second row for itself.
-        let mut state = with_lyrics();
-        state.lyric_index = None;
-        assert_eq!(
-            state.display_lines(),
-            vec![("夜航西飞 - WinBeautify".to_string(), true)]
-        );
+    fn controls_and_off_slot_modes_hide_lyrics_even_with_a_timed_line() {
+        for mode in [MediaSlotMode::Controls, MediaSlotMode::Off] {
+            let mut state = with_lyrics();
+            let mut cfg = (*state.config).clone();
+            cfg.media.slot_mode = mode;
+            state.config = Arc::new(cfg);
+            state.lyric_index = Some(0);
+            assert!(state.current_lyric().is_none());
+            assert!(state.display_lines().is_empty());
+            assert_eq!(state.content().show_controls, mode == MediaSlotMode::Controls);
+            assert!(!state.content().show_lyrics);
+        }
+    }
 
-        // A track with neither title nor artist cannot produce the top line.
-        state.lyric_index = Some(0);
-        state.media = Arc::new(MediaSnapshot {
-            has_session: true,
-            title: String::new(),
-            artist: String::new(),
-            status: PlaybackStatus::Playing,
-            ..Default::default()
-        });
-        assert_eq!(
-            state.display_lines(),
-            vec![("第一句".to_string(), false)],
-            "a nameless track degrades to the lyric alone"
-        );
+    #[test]
+    fn launcher_is_hidden_when_todo_and_clipboard_are_both_disabled() {
+        let mut cfg = Config::default();
+        cfg.todo.enabled = false;
+        cfg.clipboard.enabled = false;
+        let state = WidgetState::new(cfg.clone());
+        assert!(!state.content().show_launcher);
+
+        cfg.todo.enabled = true;
+        assert!(WidgetState::new(cfg.clone()).content().show_launcher);
+
+        cfg.todo.enabled = false;
+        cfg.clipboard.enabled = true;
+        assert!(WidgetState::new(cfg).content().show_launcher);
     }
 
     fn with_lyrics() -> WidgetState {
@@ -240,16 +214,16 @@ mod tests {
     }
 
     #[test]
-    fn disabling_lyrics_shows_nothing_even_with_a_timed_line() {
+    fn slot_mode_off_shows_nothing_even_with_a_timed_line() {
         let mut state = with_lyrics();
         let mut cfg = (*state.config).clone();
-        cfg.media.show_lyrics = false;
+        cfg.media.slot_mode = MediaSlotMode::Off;
         state.config = Arc::new(cfg);
         state.lyric_index = Some(0);
         assert!(state.current_lyric().is_none());
         assert!(
             state.display_lines().is_empty(),
-            "lyrics off means no lyric lines at all"
+            "slot off means no lyric lines at all"
         );
     }
 
@@ -289,7 +263,7 @@ mod tests {
     fn the_default_bar_has_no_background_to_derive_a_colour_from() {
         let state = WidgetState::new(Config::default());
         assert_eq!(state.config.widget.opacity, 0.0);
-        let theme = crate::theme::Theme::resolve(&state.config);
+        let theme = crate::theme::resolve(&state.config);
         assert_eq!(theme.pill.a, 0.0);
         assert!(
             theme.foreground.a > 0.9,

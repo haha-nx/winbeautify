@@ -4,6 +4,7 @@
 //! they carry `serde` derives and keep field names stable.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Transport state reported by the Global System Media Transport Controls API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -42,8 +43,9 @@ pub struct MediaSnapshot {
     pub can_pause: bool,
     pub can_skip_next: bool,
     pub can_skip_previous: bool,
-    /// `data:image/png;base64,...` for the album art, empty when unavailable.
-    pub artwork: String,
+    /// Raw encoded album art bytes (PNG/JPEG/BMP), skipped in JSON serialization.
+    #[serde(skip)]
+    pub artwork: Option<Arc<[u8]>>,
 }
 
 impl MediaSnapshot {
@@ -118,7 +120,7 @@ impl Lyrics {
 ///
 /// Shared so the analyser and the renderer cannot disagree: producing 16
 /// bands for a display that draws 8 would just waste FFT work.
-pub const SPECTRUM_BANDS: usize = 8;
+pub const SPECTRUM_BANDS: usize = 6;
 
 /// One frame of the spectrum analyser.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

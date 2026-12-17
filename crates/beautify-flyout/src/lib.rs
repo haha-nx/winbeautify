@@ -203,6 +203,11 @@ pub trait Host: Send + Sync {
     fn remembered_tab(&self) -> Tab;
     fn remember_tab(&self, tab: Tab);
 
+    /// Which tabs are currently enabled: `(todo, clipboard)`.
+    fn enabled_tabs(&self) -> (bool, bool) {
+        (true, true)
+    }
+
     /// The colours to draw with: the theme, the accent and the widget
     /// background, taken from the configuration. The panel is part of the
     /// desktop furniture, so it follows the same settings the widget bar does.
@@ -211,6 +216,16 @@ pub trait Host: Send + Sync {
     /// The panel lost the foreground, which is how "click outside closes it"
     /// works for a popup. The host decides what to do about it.
     fn dismissed(&self);
+
+    /// Copy plain text into the system clipboard (used by inline input Ctrl+C).
+    fn copy_text(&self, text: &str) {
+        let _ = text;
+    }
+
+    /// Read plain text from the system clipboard (used by inline input Ctrl+V).
+    fn paste_text(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A running panel, or the handle to one.
@@ -239,6 +254,11 @@ impl Panel {
     /// told to redraw, and a hidden window simply does not.
     pub fn refresh(&self) {
         self.window.refresh();
+    }
+
+    /// Resize and reposition an open panel without stealing focus.
+    pub fn reposition(&self, x: i32, y: i32, width: i32, height: i32) {
+        self.window.reposition(x, y, width, height);
     }
 
     pub fn is_open(&self) -> bool {

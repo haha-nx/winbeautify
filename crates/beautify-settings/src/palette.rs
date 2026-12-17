@@ -4,7 +4,7 @@
 //! bar and follows a theme change without being told twice.
 
 use beautify_core::config::{Config, Theme};
-use beautify_widget::theme::Rgba;
+use beautify_ui::theme::Rgba;
 
 /// The colour set the painter draws from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,6 +37,8 @@ pub struct Palette {
     /// Status pill tones.
     pub ok: Rgba,
     pub warn: Rgba,
+    /// Bright green indicator dot for available updates in the sidebar.
+    pub update_dot: Rgba,
     /// True when the surface reads light, so text goes dark.
     pub light: bool,
 }
@@ -83,6 +85,7 @@ impl Palette {
                 danger: rgba(0xD1, 0x3B, 0x3B, 1.0),
                 ok: rgba(0x1F, 0x8A, 0x4C, 1.0),
                 warn: rgba(0xB4, 0x7A, 0x0B, 1.0),
+                update_dot: rgba(0x22, 0xC5, 0x5E, 1.0),
                 light: true,
             }
         } else {
@@ -104,6 +107,7 @@ impl Palette {
                 danger: rgba(0xE0, 0x5A, 0x5A, 1.0),
                 ok: rgba(0x4C, 0xC0, 0x7A, 1.0),
                 warn: rgba(0xE0, 0xA9, 0x4B, 1.0),
+                update_dot: rgba(0x28, 0xD0, 0x68, 1.0),
                 light: false,
             }
         }

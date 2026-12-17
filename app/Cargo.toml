@@ -11,7 +11,7 @@ name = "winbeautify"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+embed-resource = "3"
 
 [dependencies]
 beautify-core.workspace = true
@@ -20,23 +20,14 @@ beautify-media.workspace = true
 beautify-clipboard.workspace = true
 beautify-todo.workspace = true
 beautify-widget.workspace = true
-# The settings centre and the snipper are native windows of this process now,
-# not webviews; both are driven through the `Host` traits they define.
 beautify-flyout.workspace = true
 beautify-settings.workspace = true
 beautify-snip.workspace = true
-# The audio switcher: endpoint enumeration and the default-device COM call. The
-# gesture, the config plumbing and the tray icon live in `app/src/audio.rs`.
 beautify-audio.workspace = true
-# The top-left confirmation panel the switch and its failures are reported in.
 beautify-toast.workspace = true
-# Self-update: release check/download/staging in `beautify-update`, the helper
-# process and the tray entry in `app/src/update.rs`.
 beautify-update.workspace = true
 
-tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
-serde.workspace = true
-serde_json.workspace = true
+tray-icon = "0.24"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
@@ -45,9 +36,8 @@ parking_lot.workspace = true
 workspace = true
 features = [
     "Win32_Foundation",
-    # The single-instance guard names a mutex and an event, and both of those
-    # take a `SECURITY_ATTRIBUTES` parameter.
     "Win32_Security",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

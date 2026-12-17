@@ -12,18 +12,24 @@
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EndpointFormFactor, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, DEVICE_STATE_ACTIVE, Headphones, Headset, Speakers,
-    PKEY_AudioEndpoint_FormFactor,
+    eCapture, eConsole, eRender, EDataFlow, ERole, EndpointFormFactor, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, Headphones, Headset, Speakers, PKEY_AudioEndpoint_FormFactor,
 };
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl,
+    CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Which side of the audio stack an operation applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -303,6 +309,204 @@ pub fn find(flow: Flow, id: &str) -> Option<AudioDevice> {
     list(flow).ok()?.into_iter().find(|device| device.id == id)
 }
 
+pub(crate) struct DebounceGate {
+    window: Duration,
+    last_fire: Option<Instant>,
+}
+
+impl DebounceGate {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_fire: None,
+        }
+    }
+
+    pub fn should_fire_at(&mut self, now: Instant) -> bool {
+        let allow = match self.last_fire {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.window,
+        };
+        if allow {
+            self.last_fire = Some(now);
+        }
+        allow
+    }
+}
+
+#[windows_core::implement(IMMNotificationClient, IAgileObject)]
+struct NotificationClient {
+    notify_event: isize,
+    gate: parking_lot::Mutex<DebounceGate>,
+}
+
+impl IAgileObject_Impl for NotificationClient_Impl {}
+
+impl NotificationClient {
+    fn signal(&self) {
+        if self.gate.lock().should_fire_at(Instant::now()) {
+            unsafe {
+                let _ = SetEvent(HANDLE(self.notify_event as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+impl IMMNotificationClient_Impl for NotificationClient_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &windows_core::PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        self.signal();
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &windows_core::PCWSTR) -> windows_core::Result<()> {
+        self.signal();
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &windows_core::PCWSTR) -> windows_core::Result<()> {
+        self.signal();
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        _flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &windows_core::PCWSTR,
+    ) -> windows_core::Result<()> {
+        if role == eConsole {
+            self.signal();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &windows_core::PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Active endpoint-notification watcher; dropping unregisters callbacks cleanly.
+pub struct DeviceWatcher {
+    stop: Arc<AtomicBool>,
+    stop_event: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DeviceWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        unsafe {
+            let _ = SetEvent(HANDLE(self.stop_event as *mut core::ffi::c_void));
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.stop_event as *mut core::ffi::c_void));
+        }
+    }
+}
+
+/// Subscribe to Windows audio endpoint additions, removals and `eConsole` default changes.
+pub fn watch_default_device(
+    on_change: impl Fn() + Send + Sync + 'static,
+) -> windows::core::Result<DeviceWatcher> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_event = unsafe { CreateEventW(None, true, false, None)? };
+    let stop_raw = stop_event.0 as isize;
+    let stop_worker = Arc::clone(&stop);
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<windows::core::Result<()>>(1);
+    let thread = std::thread::Builder::new()
+        .name("wb-audio-watch".into())
+        .spawn(move || {
+            let _com = ComGuard::new();
+            let res = (|| -> windows::core::Result<(IMMDeviceEnumerator, IMMNotificationClient, HANDLE)> {
+                let enumerator = enumerator()?;
+                let notify_event = unsafe { CreateEventW(None, false, false, None)? };
+                let client: IMMNotificationClient = NotificationClient {
+                    notify_event: notify_event.0 as isize,
+                    gate: parking_lot::Mutex::new(DebounceGate::new(Duration::from_millis(80))),
+                }
+                .into();
+                unsafe { enumerator.RegisterEndpointNotificationCallback(&client)? };
+                Ok((enumerator, client, notify_event))
+            })();
+
+            let (enumerator, client, notify_event) = match res {
+                Ok(v) => {
+                    let _ = ready_tx.send(Ok(()));
+                    v
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let handles = [notify_event, HANDLE(stop_raw as *mut core::ffi::c_void)];
+            while !stop_worker.load(Ordering::Acquire) {
+                let waited = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
+                if waited.0 == WAIT_OBJECT_0.0 + 1 || stop_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                // Short coalesce wait so multi-event bursts trigger a single refresh.
+                let stop_wait = unsafe {
+                    WaitForSingleObject(HANDLE(stop_raw as *mut core::ffi::c_void), 120)
+                };
+                if stop_wait == WAIT_OBJECT_0 || stop_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                on_change();
+            }
+
+            unsafe {
+                let _ = enumerator.UnregisterEndpointNotificationCallback(&client);
+                let _ = CloseHandle(notify_event);
+            }
+        });
+
+    let thread = match thread {
+        Ok(t) => t,
+        Err(_) => {
+            unsafe {
+                let _ = CloseHandle(stop_event);
+            }
+            return Err(windows::core::Error::from_hresult(windows_core::HRESULT(-2147467259i32)));
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(DeviceWatcher {
+            stop,
+            stop_event: stop_raw,
+            thread: Some(thread),
+        }),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            unsafe {
+                let _ = CloseHandle(stop_event);
+            }
+            Err(e)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            unsafe {
+                let _ = CloseHandle(stop_event);
+            }
+            Err(windows::core::Error::from_hresult(windows_core::HRESULT(-2147467259i32)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +581,21 @@ mod tests {
             assert_eq!(found.id, first.id);
             assert_eq!(found.name, first.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn debounce_window_coalesces_rapid_notifications() {
+        let t0 = Instant::now();
+        let mut gate = DebounceGate::new(Duration::from_millis(120));
+        assert!(gate.should_fire_at(t0));
+        assert!(!gate.should_fire_at(t0 + Duration::from_millis(40)));
+        assert!(!gate.should_fire_at(t0 + Duration::from_millis(119)));
+        assert!(gate.should_fire_at(t0 + Duration::from_millis(120)));
     }
 }

@@ -21,17 +21,19 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindow, GetWindowLongW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE,
-    GWLP_HWNDPARENT, GW_HWNDPREV, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_CLOSE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WINDOW_EX_STYLE, WS_POPUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    GetWindow, GetWindowLongW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, GWL_EXSTYLE, GWLP_HWNDPARENT, GW_HWNDPREV, HTCLIENT, HWND_TOP, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MSG, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE;
@@ -62,6 +64,57 @@ const SAFETY_MS: u32 = 1500;
 /// Used to derive the per-tick easing from the configured duration.
 const ANIMATE_REMAINDER: f32 = 0.05;
 const ANIMATE_FALLBACK_EASING: f32 = 0.28;
+const SPECTRUM_SETTLE_EPS: f32 = 0.003;
+
+/// Per-frame 60fps spectrum interpolation state so bars attack crisply and glide down.
+struct SpectrumMotion {
+    bars: Vec<f32>,
+}
+
+impl SpectrumMotion {
+    fn new() -> Self {
+        Self {
+            bars: vec![0.0; crate::layout::SPECTRUM_BARS],
+        }
+    }
+
+    fn bars(&self) -> &[f32] {
+        &self.bars
+    }
+
+    fn needs_step(&self, target: &[f32]) -> bool {
+        if self.bars.len() != target.len() {
+            return true;
+        }
+        self.bars
+            .iter()
+            .zip(target.iter())
+            .any(|(cur, dst)| (dst.clamp(0.0, 1.0) - cur).abs() > SPECTRUM_SETTLE_EPS)
+    }
+
+    fn step(&mut self, target: &[f32]) -> bool {
+        if self.bars.len() != target.len() {
+            self.bars.resize(target.len(), 0.0);
+        }
+        let mut active = false;
+        for (cur, &dst) in self.bars.iter_mut().zip(target.iter()) {
+            let dst = dst.clamp(0.0, 1.0);
+            let delta = dst - *cur;
+            if delta.abs() <= SPECTRUM_SETTLE_EPS {
+                *cur = dst;
+            } else {
+                let factor = if delta > 0.0 { 0.58 } else { 0.24 };
+                *cur += delta * factor;
+                if (dst - *cur).abs() <= SPECTRUM_SETTLE_EPS {
+                    *cur = dst;
+                } else {
+                    active = true;
+                }
+            }
+        }
+        active
+    }
+}
 /// Bar height used when the widget is anchored to the work area, in 96-DPI px.
 const FREESTANDING_HEIGHT: f32 = 40.0;
 
@@ -74,6 +127,7 @@ struct Geometry {
     height: u32,
     align: Align,
     dpi: u32,
+    bar_height: Option<i32>,
 }
 
 impl Geometry {
@@ -98,22 +152,45 @@ fn alignment(axis: AnchorAlign) -> Align {
     }
 }
 
+fn tray_icon_px(dpi: u32) -> f32 {
+    let raw = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96)) };
+    if raw > 0 {
+        raw as f32
+    } else {
+        (layout::BASE_TRAY_ICON_PX * (dpi.max(96) as f32 / 96.0)).round()
+    }
+}
+
+fn metrics_for(state: &WidgetState, dpi: u32, taskbar_height: Option<i32>) -> Metrics {
+    Metrics::adaptive(
+        dpi,
+        Some(tray_icon_px(dpi)),
+        taskbar_height,
+        state.config.widget.scale,
+    )
+}
+
 /// Resolve the window rectangle from the configuration and the live taskbar.
 fn compute_geometry(state: &WidgetState) -> Option<Geometry> {
     let cfg = &state.config;
     let taskbar = shell::primary_taskbar()?;
     let bar = shell::window_rect(taskbar)?;
     let dpi = unsafe { GetDpiForWindow(taskbar) }.max(96);
-    let metrics = Metrics::new(dpi);
+    let taskbar_h = bar.height().max(1);
+    let metrics = metrics_for(
+        state,
+        dpi,
+        cfg.widget.anchor.is_taskbar().then_some(taskbar_h),
+    );
     let inset = metrics.inset();
     let margin = cfg.widget.margin;
     let offset_x = cfg.widget.offset_x;
     let offset_y = cfg.widget.offset_y;
 
     let content = state.content();
-    let limits = state.limits();
+    let limits = state.limits(&metrics);
     let widest = layout::max_bar_width(&content, &limits, &metrics);
-    let width = (widest + 2.0 * inset).round().max(1.0) as u32;
+    let width = (widest + 2.0 * inset).ceil().max(1.0) as u32;
     let (horizontal, _) = cfg.widget.anchor.alignment();
     let align = alignment(horizontal);
 
@@ -132,13 +209,21 @@ fn compute_geometry(state: &WidgetState) -> Option<Geometry> {
             Align::End => usable_right,
         };
 
+        let bar_h = bar.height().max(1);
+        let min_h = (metrics.element_height() + 2.0 * metrics.pad() + 2.0 * metrics.inset())
+            .ceil()
+            .max(1.0) as i32;
+        let height = bar_h.max(min_h);
+        let y = (bar.top + bar.bottom) / 2 - height / 2 + offset_y;
+
         return Some(Geometry {
             x: window_origin(anchor_x, width as i32, inset, align) + offset_x,
-            y: bar.top + offset_y,
+            y,
             width,
-            height: bar.height().max(1) as u32,
+            height: height as u32,
             align,
             dpi,
+            bar_height: Some(taskbar_h),
         });
     }
 
@@ -158,6 +243,7 @@ fn compute_geometry(state: &WidgetState) -> Option<Geometry> {
         height,
         align,
         dpi,
+        bar_height: None,
     })
 }
 
@@ -254,6 +340,18 @@ fn frame_ink(pixels: &[u8], stride: usize) -> Ink {
     ink
 }
 
+fn should_freeze_hover(hover: Option<Hit>, content: &layout::Content) -> bool {
+    hover.is_some_and(Hit::is_audio) && content.show_lyrics && !content.show_controls
+}
+
+fn snap_bar_width(bar_width: f32, target_width: f32) -> f32 {
+    if bar_width <= 0.0 || (target_width - bar_width).abs() <= WIDTH_EPSILON {
+        target_width
+    } else {
+        bar_width
+    }
+}
+
 /// Everything the pump thread owns.
 struct Pump {
     hwnd: HWND,
@@ -267,12 +365,15 @@ struct Pump {
     animating: bool,
     tracking_leave: bool,
     painter: Painter,
-    /// `(line, scale) -> width`. DirectWrite layout is the expensive part of a
-    /// frame, and the line only changes when the track or the lyric does.
-    line_cache: Option<(String, f32)>,
+    /// `(line, scale, width)`. DirectWrite layout is the expensive part of a
+    /// frame, and the line only changes when the track, lyric, or zoom changes.
+    line_cache: Option<(String, f32, f32)>,
     lyric_width: f32,
     /// Per-tick easing of the width transition, derived from `animation_ms`.
     easing: f32,
+    /// Rendered 60fps interpolated heights and latest audio targets.
+    spectrum_motion: SpectrumMotion,
+    target_spectrum: Vec<f32>,
     /// Set once the bar has said it has nothing to draw on, so it says it once.
     blank_reported: bool,
 }
@@ -293,18 +394,16 @@ impl Pump {
             .geometry
             .map(|g| (g.width, g.height) != (geometry.width, geometry.height))
             .unwrap_or(true);
+        let had_surface = self.surface.is_some();
         let moved = self.geometry != Some(geometry);
         self.geometry = Some(geometry);
 
-        if size_changed || self.surface.is_none() {
+        if size_changed || !had_surface {
             match unsafe {
                 LayeredSurface::new(self.hwnd, geometry.width as i32, geometry.height as i32)
             } {
                 Ok(surface) => {
                     self.surface = Some(surface);
-                    // `UpdateLayeredWindow` paints but never shows: without this
-                    // the window is positioned, hit-testable and invisible.
-                    // `SW_SHOWNOACTIVATE` keeps it from taking the foreground.
                     let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 }
                 Err(e) => {
@@ -324,23 +423,22 @@ impl Pump {
         // down to one character is narrower than the buttons, and hovering is
         // what asks to see them. On the way out (see WM_MOUSELEAVE) the bar
         // re-adapts to the text.
-        let metrics = Metrics::new(geometry.dpi);
+        let metrics = metrics_for(&state, geometry.dpi, geometry.bar_height);
         let content = state.content();
-        let limits = state.limits();
-        if state.hover.is_none() {
+        let limits = state.limits(&metrics);
+        if !should_freeze_hover(state.hover, &content) {
             let lyric = self.measure_lyric(&state, &metrics);
             self.target_width = layout::bar_width(&content, &limits, &metrics, lyric, false);
         } else {
-            // Frozen measurement: the lyric may have advanced since the
-            // pointer arrived, and re-hugging now would move the controls.
+            // Frozen measurement: hovering the audio component displays the
+            // transport controls, so advancing lyrics must not slide them out
+            // from under the pointer.
             let reserved = layout::bar_width(&content, &limits, &metrics, self.lyric_width, true);
             self.target_width = self.target_width.max(reserved);
         }
         self.easing = easing_for(state.config.widget.animation_ms);
-        if self.bar_width <= 0.0 {
-            // First frame: appear at the right width rather than growing from 0.
-            self.bar_width = self.target_width;
-        }
+        self.target_spectrum = state.spectrum_bars();
+        self.bar_width = snap_bar_width(self.bar_width, self.target_width);
         // Publish the *pill* rect rather than the window rect: the flyout
         // anchors to the visible bar, and the window carries a transparent
         // margin that would offset it.
@@ -354,14 +452,14 @@ impl Pump {
             geometry.x + pill.right.round() as i32,
             geometry.y + pill.bottom.round() as i32,
         )));
-        moved
+        moved || !had_surface
     }
 
     /// The layout for the current frame, shared by drawing and hit-testing so
     /// they can never disagree.
     fn layout_for(&self, state: &WidgetState) -> Option<layout::Layout> {
         let geometry = self.geometry?;
-        let metrics = Metrics::new(geometry.dpi);
+        let metrics = metrics_for(state, geometry.dpi, geometry.bar_height);
         let content = state.content();
         Some(layout::layout(
             geometry.window(),
@@ -385,6 +483,7 @@ impl Pump {
         // How much of the frame is actually opaque. A layer of transparent
         // pixels is a bar that is not on the screen, and nothing else in the
         // process can tell that apart from a bar that is perfectly fine.
+        let debug_ink = tracing::enabled!(tracing::Level::DEBUG);
         let mut ink = Ink {
             inked: 0,
             peak: 0,
@@ -393,27 +492,34 @@ impl Pump {
             right: 0,
             bottom: 0,
         };
-        let result = self.painter.render(
+        let metrics = metrics_for(&state, geometry.dpi, geometry.bar_height);
+        let result = self.painter.render_frame(
             &state,
+            self.spectrum_motion.bars(),
             (geometry.width, geometry.height),
-            geometry.dpi,
+            &metrics,
             self.bar_width,
+            self.target_width,
             geometry.align,
             state.hover,
             |pixels, stride| {
-                ink = frame_ink(pixels, stride);
+                if debug_ink {
+                    ink = frame_ink(pixels, stride);
+                }
                 surface.present(pixels, stride, geometry.x, geometry.y)
             },
         );
-        tracing::debug!(
-            bar_width = self.bar_width,
-            target_width = self.target_width,
-            frame = ?(geometry.width, geometry.height),
-            audio = state.content().audio,
-            opacity = state.config.widget.opacity,
-            ?ink,
-            "widget frame"
-        );
+        if debug_ink {
+            tracing::debug!(
+                bar_width = self.bar_width,
+                target_width = self.target_width,
+                frame = ?(geometry.width, geometry.height),
+                audio = state.content().audio,
+                opacity = state.config.widget.opacity,
+                ?ink,
+                "widget frame"
+            );
+        }
         if let Err(e) = result {
             tracing::warn!("widget frame failed: {e}");
         }
@@ -438,28 +544,19 @@ impl Pump {
     /// full-screen capture overlay, over a pinned image, over anything else the
     /// user has deliberately put in front. What the bar is entitled to is the
     /// place immediately in front of its owner, so that is what it takes.
-    fn assert_above_taskbar(&mut self) {
+    fn assert_above_taskbar(&mut self) -> bool {
         let Some(taskbar) = shell::primary_taskbar() else {
-            return;
+            return false;
         };
-        // The question is whether the taskbar got in front of us — not whether
-        // we are glued to it. Another topmost window between the two is none of
-        // our business: this machine has one (a chat app's floating window sits
-        // in front of the taskbar), and asking "am I directly in front of the
-        // taskbar" made the repair fire twenty times a second and fight it.
         if !taskbar_is_in_front(self.hwnd, taskbar) {
-            return;
+            return false;
         }
         let above = unsafe { GetWindow(taskbar, GW_HWNDPREV) }.unwrap_or_default();
         unsafe {
-            // Re-stating the ownership too: it is the relationship that is
-            // supposed to make this unnecessary in the first place.
             SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, taskbar.0 as isize);
             let after = if !above.is_invalid() && is_topmost(above) {
                 above
             } else {
-                // Nothing topmost in front of the taskbar, so there is nothing
-                // for the bar to stay behind either.
                 HWND_TOP
             };
             let result = SetWindowPos(
@@ -478,6 +575,7 @@ impl Pump {
                 "the widget bar was behind the taskbar; put it back in front of it"
             );
         }
+        true
     }
 
     /// Say once that the bar has nowhere to draw.
@@ -500,24 +598,24 @@ impl Pump {
         );
     }
 
-    /// Step the width animation; returns true while it is still running.
+    /// Step the width and spectrum animations; returns true while either is still running.
     fn animate(&mut self) -> bool {
         let delta = self.target_width - self.bar_width;
-        if delta.abs() <= WIDTH_EPSILON {
+        let width_running = if delta.abs() <= WIDTH_EPSILON {
             let settled = self.bar_width != self.target_width;
             self.bar_width = self.target_width;
-            return settled;
-        }
-        self.bar_width += delta * self.easing;
-        true
+            settled
+        } else {
+            self.bar_width += delta * self.easing;
+            true
+        };
+        let spectrum_running = self.spectrum_motion.step(&self.target_spectrum);
+        width_running || spectrum_running
     }
 
     /// Width the bar should hug, re-measuring only when the lines changed.
     ///
-    /// The widest display line wins, each measured in the format it is drawn
-    /// with — in 「歌名+歌词」 mode the left-aligned title line drives the
-    /// width exactly as the lyric does. A line wider than the slot still gets
-    /// truncated at draw time, so the configured width maximum holds for both.
+    /// Pixel width of the single display line, measured once per line change.
     fn measure_lyric(&mut self, state: &WidgetState, metrics: &Metrics) -> f32 {
         let lines = state.display_lines();
         // A separator that cannot appear in either line keeps two-line keys
@@ -527,15 +625,15 @@ impl Pump {
             .map(|(line, _)| line.as_str())
             .collect::<Vec<_>>()
             .join("\u{1}");
-        if let Some((cached, width)) = self.line_cache.as_ref() {
-            if cached == &key {
+        if let Some((cached, cached_scale, width)) = self.line_cache.as_ref() {
+            if cached == &key && (cached_scale - metrics.scale).abs() < f32::EPSILON {
                 self.lyric_width = *width;
                 return *width;
             }
         }
         let texts: Vec<&str> = lines.iter().map(|(line, _)| line.as_str()).collect();
         let width = self.painter.measure_display(&texts, metrics.scale);
-        self.line_cache = Some((key, width));
+        self.line_cache = Some((key, metrics.scale, width));
         self.lyric_width = width;
         width
     }
@@ -553,20 +651,22 @@ impl Pump {
     /// Hit-test a point in window-local coordinates.
     fn hit_test(&self, x: f32, y: f32, state: &WidgetState) -> Option<Hit> {
         let geometry = self.geometry?;
-        let metrics = Metrics::new(geometry.dpi);
+        let metrics = metrics_for(state, geometry.dpi, geometry.bar_height);
         self.layout_for(state).and_then(|l| l.hit(&metrics, x, y))
     }
 
-    /// Start the animation timer if the width has somewhere to go.
-    fn kick_animation(&mut self) {
-        if (self.target_width - self.bar_width).abs() <= WIDTH_EPSILON {
-            return;
+    /// Start the animation timer if either the width or spectrum has somewhere to go.
+    fn kick_animation(&mut self) -> bool {
+        let needs_width = (self.target_width - self.bar_width).abs() > WIDTH_EPSILON;
+        let needs_spec = self.spectrum_motion.needs_step(&self.target_spectrum);
+        if !needs_width && !needs_spec {
+            return false;
         }
-        if self.animating {
-            return;
+        if !self.animating {
+            self.animating = true;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIMATE, ANIMATE_MS, None) };
         }
-        self.animating = true;
-        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIMATE, ANIMATE_MS, None) };
+        true
     }
 }
 
@@ -639,6 +739,8 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         line_cache: None,
         lyric_width: 0.0,
         easing: ANIMATE_FALLBACK_EASING,
+        spectrum_motion: SpectrumMotion::new(),
+        target_spectrum: vec![0.0; crate::layout::SPECTRUM_BARS],
         blank_reported: false,
     };
     PUMP.with(|slot| *slot.borrow_mut() = Some(pump));
@@ -647,7 +749,11 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         pump.sync_geometry();
         pump.draw();
     });
-    unsafe { SetTimer(Some(hwnd), TIMER_SAFETY, SAFETY_MS, None) };
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(msg, Ordering::Release);
+        SetTimer(Some(hwnd), TIMER_SAFETY, SAFETY_MS, None);
+    }
 
     let mut msg = MSG::default();
     loop {
@@ -709,6 +815,8 @@ thread_local! {
     static PUMP: std::cell::RefCell<Option<Pump>> = const { std::cell::RefCell::new(None) };
 }
 
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Borrow the thread-local pump.
 fn with_pump<R>(f: impl FnOnce(&mut Pump) -> R) -> Option<R> {
     PUMP.with(|slot| slot.borrow_mut().as_mut().map(f))
@@ -732,31 +840,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 TIMER_SAFETY => {
-                    // Redraw unconditionally, not only when the geometry moved.
-                    //
-                    // A layered window is composited from the surface this
-                    // process last pushed, and if that surface is lost — a
-                    // full-screen topmost overlay has been and gone over it, a
-                    // fullscreen app took the screen, the driver hiccuped —
-                    // nothing else would ever push it again: the geometry has not
-                    // changed, so the old code drew nothing and the bar stayed
-                    // invisible until the process restarted. One small
-                    // `UpdateLayeredWindow` every tick is the price of a bar that
-                    // repairs itself.
-                    with_pump(|pump| pump.sync_geometry());
-                    with_pump(|pump| pump.assert_above_taskbar());
-                    with_pump(|pump| pump.draw());
+                    // Only redraw on idle ticks when geometry changed, the surface
+                    // had to be recreated, or the widget had to be re-lifted in Z-order.
+                    let changed = with_pump(|pump| {
+                        let moved = pump.sync_geometry();
+                        let reordered = pump.assert_above_taskbar();
+                        moved || reordered
+                    })
+                    .unwrap_or(false);
+                    if changed {
+                        with_pump(|pump| pump.draw());
+                    }
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            with_pump(|pump| {
+                pump.sync_geometry();
+                pump.assert_above_taskbar();
+                pump.draw();
+            });
             LRESULT(0)
         }
         WM_APP_DIRTY => {
             with_pump(|pump| {
                 pump.sync_geometry();
                 pump.assert_above_taskbar();
-                pump.kick_animation();
-                if !pump.animating {
+                let was_animating = pump.animating;
+                if pump.kick_animation() {
+                    if !was_animating {
+                        // Draw the initial attack step immediately so beat transients have zero delay.
+                        let still_running = pump.animate();
+                        pump.draw();
+                        if !still_running {
+                            pump.animating = false;
+                            unsafe { KillTimer(Some(pump.hwnd), TIMER_ANIMATE).ok() };
+                        }
+                    }
+                } else if !pump.animating {
                     pump.draw();
                 }
             });
@@ -892,6 +1015,80 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        other => {
+            let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+            if taskbar_created != 0 && other == taskbar_created {
+                with_pump(|pump| {
+                    pump.sync_geometry();
+                    pump.assert_above_taskbar();
+                    pump.draw();
+                });
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, other, wparam, lparam) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_motion_attacks_fast_falls_smoothly_and_settles() {
+        let mut motion = SpectrumMotion::new();
+        let target = vec![0.1, 0.3, 1.0, 0.8, 0.3, 0.1];
+        assert!(motion.needs_step(&target));
+        assert!(motion.step(&target));
+        assert!(
+            motion.bars()[2] > 0.5,
+            "60fps attack should leap quickly on tick 1, got {}",
+            motion.bars()[2]
+        );
+
+        let mut ticks = 0;
+        while motion.step(&target) {
+            ticks += 1;
+            assert!(ticks < 120, "attack must converge smoothly");
+        }
+        assert!(!motion.needs_step(&target));
+        assert!((motion.bars()[2] - 1.0).abs() <= 0.005);
+
+        let silence = vec![0.0; 6];
+        assert!(motion.step(&silence));
+        let after_one_release = motion.bars()[2];
+        assert!(
+            after_one_release > 0.5 && after_one_release < 0.9,
+            "release tick should glide smoothly rather than snap to zero, got {after_one_release}"
+        );
+        while motion.step(&silence) {
+            ticks += 1;
+            assert!(ticks < 240, "release must settle cleanly to silence");
+        }
+        assert!(!motion.needs_step(&silence));
+        assert_eq!(motion.bars()[2], 0.0);
+    }
+
+    #[test]
+    fn launcher_hover_never_freezes_lyrics_and_small_deltas_snap() {
+        let lyrics_content = layout::Content {
+            show_launcher: true,
+            audio: true,
+            show_spectrum: true,
+            show_lyrics: true,
+            show_controls: false,
+            show_badge: false,
+            launcher_trailing: false,
+        };
+        assert!(!should_freeze_hover(None, &lyrics_content));
+        assert!(!should_freeze_hover(Some(Hit::Launcher), &lyrics_content));
+        assert!(should_freeze_hover(Some(Hit::Slot), &lyrics_content));
+        assert!(should_freeze_hover(Some(Hit::Cover), &lyrics_content));
+
+        // Deltas within WIDTH_EPSILON snap straight to target so kick_animation's
+        // threshold cannot trap bar_width 0.1..=2.0 px narrower than the text.
+        assert_eq!(snap_bar_width(0.0, 180.0), 180.0);
+        assert_eq!(snap_bar_width(180.0, 181.5), 181.5);
+        assert_eq!(snap_bar_width(180.0, 200.0), 180.0);
     }
 }

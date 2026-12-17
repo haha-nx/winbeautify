@@ -743,30 +743,33 @@ fn evaluate_and_apply(shared: &Arc<Shared>, hwnd: HWND) {
         }
     };
 
+    let publish_needed = !unchanged || retry;
     LAST.with(|slot| *slot.borrow_mut() = Some(applied.clone()));
     LAST_DELIVERED.with(|cell| cell.set(delivered));
 
-    if let Some(bus) = shared.bus.read().clone() {
-        // The reported state is the primary taskbar's: the settings page shows
-        // one status line, and the primary is the one every setup has.
-        let (state, effective_mode) = plans
-            .first()
-            .map(|plan| (plan.state, plan.mode))
-            .unwrap_or((TaskbarVisualState::Disabled, TaskbarMode::Normal));
-        bus.publish(&Event::TaskbarChanged(Arc::new(TaskbarState {
-            state,
-            mode: effective_mode.id().to_string(),
-            secondary_bars: bars.len().saturating_sub(1) as u32,
-            rect: geometry,
-            autohide,
-            shell_managed: tap_window.is_none()
-                && winver::taskbar_ignores_composition_requests(),
-        })));
+    if publish_needed {
+        if let Some(bus) = shared.bus.read().clone() {
+            // The reported state is the primary taskbar's: the settings page shows
+            // one status line, and the primary is the one every setup has.
+            let (state, effective_mode) = plans
+                .first()
+                .map(|plan| (plan.state, plan.mode))
+                .unwrap_or((TaskbarVisualState::Disabled, TaskbarMode::Normal));
+            bus.publish(&Event::TaskbarChanged(Arc::new(TaskbarState {
+                state,
+                mode: effective_mode.id().to_string(),
+                secondary_bars: bars.len().saturating_sub(1) as u32,
+                rect: geometry,
+                autohide,
+                shell_managed: tap_window.is_none()
+                    && winver::taskbar_ignores_composition_requests(),
+            })));
+        }
+        warn_if_ignored(
+            plans.first().map(|plan| plan.mode).unwrap_or(TaskbarMode::Normal),
+            tap_window.is_some(),
+        );
     }
-    warn_if_ignored(
-        plans.first().map(|plan| plan.mode).unwrap_or(TaskbarMode::Normal),
-        tap_window.is_some(),
-    );
     let _ = hwnd;
     tracing::debug!(
         bars = bars.len(),

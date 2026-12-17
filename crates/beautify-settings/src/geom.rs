@@ -1,11 +1,8 @@
 //! Geometry for the settings UI.
 //!
-//! The rectangle itself lives in `beautify_widget::layout`, because the widget
-//! bar's drawing primitives take it and having two float rectangles in one
-//! process means converting at every call site — and getting that wrong in one
-//! of them. What is specific to this crate is [`clamp`].
+//! Re-exports [`beautify_ui::Rect`] alongside [`clamp`].
 
-pub use beautify_widget::layout::Rect;
+pub use beautify_ui::Rect;
 
 /// Clip `value` into `min..=max`.
 pub fn clamp(value: f32, min: f32, max: f32) -> f32 {

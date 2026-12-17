@@ -54,6 +54,8 @@ pub struct GeneralConfig {
     /// Ask the media module to keep the spectrum analyser running while the
     /// audio session is paused. Off saves a little CPU.
     pub keep_alive_on_pause: bool,
+    /// Quietly check for newer WinBeautify releases in the background.
+    pub auto_check_update: bool,
 }
 
 impl Default for GeneralConfig {
@@ -62,6 +64,7 @@ impl Default for GeneralConfig {
             autostart: false,
             start_minimized: true,
             keep_alive_on_pause: false,
+            auto_check_update: false,
         }
     }
 }
@@ -217,10 +220,10 @@ impl LyricProvider {
 #[serde(rename_all = "kebab-case")]
 pub enum SpectrumStyle {
     /// Level-meter bars standing on the bottom edge.
-    #[default]
     Bars,
     /// Bars growing both ways from a centre line, so the display pulses up and
     /// down instead of rising from the floor.
+    #[default]
     Bounce,
 }
 
@@ -235,24 +238,31 @@ impl SpectrumStyle {
     }
 }
 
-/// How the widget bar presents the playing track.
+/// What occupies the main media slot between the album cover and spectrum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum LyricStyle {
-    /// Two lines: 「歌名 - 歌手」 on top, the timed lyric below.
+pub enum MediaSlotMode {
+    /// Show the current timed lyric line (or track fallback); hovering shows controls.
     #[default]
-    TitleAndLyrics,
-    /// Only the timed lyric — the historic single-line presentation.
-    LyricsOnly,
+    Lyrics,
+    /// Always display previous / play-pause / next transport buttons in the slot.
+    Controls,
+    /// Hide both lyrics and controls, keeping only the cover and spectrum.
+    Off,
 }
 
-impl LyricStyle {
-    pub const ALL: [LyricStyle; 2] = [LyricStyle::TitleAndLyrics, LyricStyle::LyricsOnly];
+impl MediaSlotMode {
+    pub const ALL: [MediaSlotMode; 3] = [
+        MediaSlotMode::Lyrics,
+        MediaSlotMode::Controls,
+        MediaSlotMode::Off,
+    ];
 
     pub const fn id(self) -> &'static str {
         match self {
-            LyricStyle::TitleAndLyrics => "title-and-lyrics",
-            LyricStyle::LyricsOnly => "lyrics-only",
+            MediaSlotMode::Lyrics => "lyrics",
+            MediaSlotMode::Controls => "controls",
+            MediaSlotMode::Off => "off",
         }
     }
 }
@@ -261,9 +271,8 @@ impl LyricStyle {
 #[serde(default)]
 pub struct MediaConfig {
     pub enabled: bool,
-    pub show_lyrics: bool,
-    /// Single lyric line, or 「歌名 - 歌手」 over the lyric.
-    pub lyric_style: LyricStyle,
+    /// What displays in the main media slot (lyrics, persistent controls, or neither).
+    pub slot_mode: MediaSlotMode,
     pub show_spectrum: bool,
     /// Which way the spectrum bars grow.
     pub spectrum_style: SpectrumStyle,
@@ -291,8 +300,7 @@ impl Default for MediaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            show_lyrics: true,
-            lyric_style: LyricStyle::default(),
+            slot_mode: MediaSlotMode::default(),
             show_spectrum: true,
             spectrum_style: SpectrumStyle::default(),
             spectrum_sensitivity: 1.0,
@@ -315,6 +323,8 @@ pub struct ClipboardConfig {
     pub capture_images: bool,
     /// Images above this size are not persisted (bytes of the DIB payload).
     pub max_image_bytes: u32,
+    /// Soft cap on total stored clip bytes before oldest unpinned entries are evicted.
+    pub max_total_bytes: u64,
     /// Global hotkey that opens the flyout on the Clipboard tab, e.g.
     /// `"Ctrl+Alt+V"`. Empty disables it.
     pub hotkey: String,
@@ -333,6 +343,7 @@ impl Default for ClipboardConfig {
             max_entries: 500,
             capture_images: true,
             max_image_bytes: 8 * 1024 * 1024,
+            max_total_bytes: 512 * 1024 * 1024,
             hotkey: "Ctrl+Alt+V".to_string(),
             pin_hotkey: "F3".to_string(),
             capture_sensitive: false,
@@ -482,6 +493,9 @@ pub struct WidgetConfig {
     /// Master switch for the embedded widget bar window.
     pub enabled: bool,
     pub anchor: WidgetAnchor,
+    /// Uniform visual scale factor applied to taskbar widget icons and elements
+    /// (`1.0` = 20 px element height at 96 DPI).
+    pub scale: f32,
     /// Horizontal nudge from the resolved anchor edge, in physical pixels.
     pub offset_x: i32,
     /// Vertical nudge; 0 centres the bar inside the taskbar.
@@ -502,7 +516,7 @@ pub struct WidgetConfig {
     /// Hide the bar when the taskbar is auto-hidden and currently retracted.
     pub hide_with_autohide: bool,
 
-    // --- adaptive audio component geometry (physical px) ---
+    // --- adaptive audio component geometry (logical 96-DPI px, scaled with the widget) ---
     pub audio_max_width: i32,
     pub lyric_max_width: i32,
 
@@ -520,6 +534,7 @@ impl Default for WidgetConfig {
         Self {
             enabled: true,
             anchor: WidgetAnchor::TaskbarRight,
+            scale: 1.0,
             offset_x: -10,
             offset_y: 0,
             margin: 8,
@@ -745,7 +760,15 @@ impl Config {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let mut cfg: Config = toml::from_str(text).map_err(ConfigError::Parse)?;
+        let raw: toml::Value = toml::from_str(text).map_err(ConfigError::Parse)?;
+        let mut cfg: Config = raw.clone().try_into().map_err(ConfigError::Parse)?;
+        if let Some(media) = raw.get("media").and_then(|v| v.as_table()) {
+            if !media.contains_key("slot_mode")
+                && media.get("show_lyrics").and_then(|v| v.as_bool()) == Some(false)
+            {
+                cfg.media.slot_mode = MediaSlotMode::Off;
+            }
+        }
         cfg.version = CONFIG_VERSION;
         cfg.clamp();
         Ok(cfg)
@@ -758,13 +781,20 @@ impl Config {
     /// Write atomically: the temp file is renamed over the target so a crash
     /// mid-write can never leave a truncated config behind.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let text = self.to_toml()?;
-        let tmp = path.with_extension("toml.tmp");
+        let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), seq));
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -772,6 +802,9 @@ impl Config {
     /// Called after every load and every mutation so the rest of the program
     /// never has to re-validate.
     pub fn clamp(&mut self) {
+        let defaults = Config::default();
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+
         // Mica is no longer one of the modes. Migrating here — rather than in a
         // one-shot version bump — means every path that can produce a config
         // (a fresh load, a hand-edit, an old file) ends up on a mode the
@@ -783,29 +816,39 @@ impl Config {
             self.taskbar.dynamic_mode_override = TaskbarMode::Acrylic;
         }
 
-        self.taskbar.opacity = self.taskbar.opacity.clamp(0.0, 1.0);
-        self.widget.opacity = self.widget.opacity.clamp(0.0, 1.0);
+        self.taskbar.opacity = finite_or(self.taskbar.opacity, defaults.taskbar.opacity).clamp(0.0, 1.0);
+        self.widget.scale = finite_or(self.widget.scale, defaults.widget.scale).clamp(0.6, 1.8);
+        self.widget.opacity = finite_or(self.widget.opacity, defaults.widget.opacity).clamp(0.0, 1.0);
         // Windows rounds window corners at a fixed 8 px (DWMWA_WINDOW_CORNER_PREFERENCE
         // takes no custom radius), so anything larger would leave a gap between the CSS
         // panel and the frame it is clipped to.
-        self.widget.corner_radius = self.widget.corner_radius.clamp(0.0, 8.0);
+        self.widget.corner_radius =
+            finite_or(self.widget.corner_radius, defaults.widget.corner_radius).clamp(0.0, 8.0);
         self.widget.audio_max_width = self.widget.audio_max_width.clamp(0, 1600);
         self.widget.lyric_max_width = self.widget.lyric_max_width.clamp(0, 1600);
         self.widget.flyout_width = self.widget.flyout_width.clamp(260, 900);
         self.widget.flyout_height = self.widget.flyout_height.clamp(240, 1200);
         self.widget.animation_ms = self.widget.animation_ms.min(1000);
 
-        self.media.spectrum_sensitivity = self.media.spectrum_sensitivity.clamp(0.1, 8.0);
-        self.media.spectrum_smoothing = self.media.spectrum_smoothing.clamp(0.0, 0.95);
+        self.media.spectrum_sensitivity =
+            finite_or(self.media.spectrum_sensitivity, defaults.media.spectrum_sensitivity)
+                .clamp(0.1, 8.0);
+        self.media.spectrum_smoothing =
+            finite_or(self.media.spectrum_smoothing, defaults.media.spectrum_smoothing)
+                .clamp(0.0, 0.95);
         self.media.lyric_offset_ms = self.media.lyric_offset_ms.clamp(-10_000, 10_000);
         self.media.poll_interval_ms = self.media.poll_interval_ms.clamp(250, 30_000);
 
         self.clipboard.max_entries = self.clipboard.max_entries.clamp(10, 10_000);
         self.clipboard.max_image_bytes = self.clipboard.max_image_bytes.clamp(0, 64 * 1024 * 1024);
+        self.clipboard.max_total_bytes = self
+            .clipboard
+            .max_total_bytes
+            .clamp(16 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
 
         // Above about 0.85 the selection is hard to see against the dimmed
         // background, which makes the tool feel broken rather than dark.
-        self.snip.dim = self.snip.dim.clamp(0.0, 0.85);
+        self.snip.dim = finite_or(self.snip.dim, defaults.snip.dim).clamp(0.0, 0.85);
 
         // Device lists are *not* validated against the machine here: the audio
         // stack is not this layer's business, a device may simply be unplugged
@@ -844,8 +887,10 @@ fn dedupe_devices(list: &mut Vec<String>) {
 ///
 /// Mutations go through [`ConfigManager::update`] so the in-memory copy and the
 /// file on disk can never drift.
-pub struct ConfigManager {    path: PathBuf,
+pub struct ConfigManager {
+    path: PathBuf,
     inner: parking_lot::RwLock<Config>,
+    save_lock: parking_lot::Mutex<()>,
 }
 
 impl ConfigManager {
@@ -853,6 +898,7 @@ impl ConfigManager {
         Self {
             path,
             inner: parking_lot::RwLock::new(Config::default()),
+            save_lock: parking_lot::Mutex::new(()),
         }
     }
 
@@ -878,6 +924,7 @@ impl ConfigManager {
 
     /// Mutate in place and persist. Returns the new snapshot.
     pub fn update(&self, f: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
+        let _save_guard = self.save_lock.lock();
         let snapshot = {
             let mut guard = self.inner.write();
             let mut cfg = guard.clone();
@@ -892,6 +939,7 @@ impl ConfigManager {
 
     /// Load from disk, quarantining a corrupt file instead of losing it.
     pub fn load(&self) -> Result<Config, ConfigError> {
+        let _save_guard = self.save_lock.lock();
         match Config::load(&self.path) {
             Ok(cfg) => {
                 self.set(cfg.clone());
@@ -975,7 +1023,8 @@ mod tests {
         );
         assert_eq!(cfg.widget.color_mode, WidgetColorMode::Theme);
         assert!(!cfg.taskbar.show_hairline, "the hairline is off by default");
-        assert_eq!(cfg.media.spectrum_style, SpectrumStyle::Bars);
+        assert!(!cfg.general.auto_check_update, "auto update check is off by default");
+        assert_eq!(cfg.media.spectrum_style, SpectrumStyle::Bounce);
     }
 
     #[test]
@@ -1124,5 +1173,49 @@ mod tests {
         cfg.microphones = vec!["m".into()];
         assert_eq!(cfg.selected(true), ["s".to_string()]);
         assert_eq!(cfg.selected(false), ["m".to_string()]);
+    }
+
+    #[test]
+    fn clamp_recovers_nan_and_infinity_to_safe_bounds() {
+        let mut cfg = Config::default();
+        cfg.taskbar.opacity = f32::NAN;
+        cfg.widget.opacity = f32::INFINITY;
+        cfg.widget.corner_radius = f32::NEG_INFINITY;
+        cfg.media.spectrum_sensitivity = f32::NAN;
+        cfg.media.spectrum_smoothing = f32::INFINITY;
+        cfg.snip.dim = f32::NAN;
+        cfg.clamp();
+        assert!(cfg.taskbar.opacity.is_finite() && (0.0..=1.0).contains(&cfg.taskbar.opacity));
+        assert!(cfg.widget.opacity.is_finite() && (0.0..=1.0).contains(&cfg.widget.opacity));
+        assert!(cfg.widget.corner_radius.is_finite() && (0.0..=8.0).contains(&cfg.widget.corner_radius));
+        assert!(cfg.media.spectrum_sensitivity.is_finite());
+        assert!(cfg.media.spectrum_smoothing.is_finite());
+        assert!(cfg.snip.dim.is_finite());
+    }
+
+    #[test]
+    fn media_slot_mode_round_trips_and_migrates_legacy_show_lyrics_false() {
+        for mode in MediaSlotMode::ALL {
+            let text = format!("[media]\nslot_mode = \"{}\"\n", mode.id());
+            let cfg = Config::from_toml(&text).unwrap();
+            assert_eq!(cfg.media.slot_mode, mode);
+        }
+
+        let legacy_off = "[media]\nshow_lyrics = false\nlyric_style = \"title-and-lyrics\"\n";
+        let cfg = Config::from_toml(legacy_off).unwrap();
+        assert_eq!(cfg.media.slot_mode, MediaSlotMode::Off);
+
+        let explicit_wins = "[media]\nshow_lyrics = false\nslot_mode = \"controls\"\n";
+        let cfg2 = Config::from_toml(explicit_wins).unwrap();
+        assert_eq!(cfg2.media.slot_mode, MediaSlotMode::Controls);
+    }
+
+    #[test]
+    fn widget_scale_defaults_to_one_and_clamps_to_safe_bounds() {
+        assert_eq!(Config::default().widget.scale, 1.0);
+        let too_small = Config::from_toml("[widget]\nscale = 0.1\n").unwrap();
+        assert!((too_small.widget.scale - 0.6).abs() < f32::EPSILON);
+        let too_big = Config::from_toml("[widget]\nscale = 9.0\n").unwrap();
+        assert!((too_big.widget.scale - 1.8).abs() < f32::EPSILON);
     }
 }

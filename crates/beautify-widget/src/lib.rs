@@ -17,20 +17,18 @@
 //! The module is an ordinary [`beautify_core::Module`], so the host starts and
 //! stops it exactly like the taskbar or clipboard modules.
 
-pub mod canvas;
-pub mod images;
+pub use beautify_ui::{canvas, images, scrollbar, surface};
+
 pub mod layout;
 pub mod paint;
-pub mod scrollbar;
 pub mod state;
-pub mod surface;
 pub mod theme;
 pub mod window;
 
 use beautify_core::config::Config;
 use beautify_core::event::Event;
 use beautify_core::geometry::Rect;
-use beautify_core::model::Lyrics;
+use beautify_core::model::{Lyrics, MediaSnapshot};
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -158,6 +156,13 @@ impl WidgetModule {
         *self.shared.rect.read()
     }
 
+    /// Replace the active media snapshot (used on widget restart to sync live playback).
+    pub fn set_media(&self, media: Arc<MediaSnapshot>) {
+        update(&self.shared, |state| {
+            state.media = media;
+        });
+    }
+
     /// Lyrics for the current track. Pushed by the host, which already tracks
     /// them for the webview front end.
     pub fn set_lyrics(&self, lyrics: Lyrics, index: Option<usize>) {
@@ -213,10 +218,22 @@ impl WidgetModule {
                 Event::MediaChanged(snapshot) => {
                     update(&shared, |state| state.media = Arc::clone(snapshot));
                 }
-                // The lyric *document* is pushed in by the host, but which line
-                // is current is published on the bus as the playhead moves.
-                // Without this arm the bar kept whichever line was current when
-                // the track changed and never advanced from it.
+                Event::LyricsChanged(lyrics) => {
+                    let changed = {
+                        let mut state = shared.state.write();
+                        if Arc::ptr_eq(&state.lyrics, lyrics) || *state.lyrics == **lyrics {
+                            false
+                        } else {
+                            state.lyrics = Arc::clone(lyrics);
+                            true
+                        }
+                    };
+                    if changed {
+                        shared.invalidate();
+                    }
+                }
+                // The lyric *document* arrives via Event::LyricsChanged; this
+                // event moves only the highlighted cursor line as playback advances.
                 Event::LyricLineChanged { index } => {
                     advance_lyric(&shared, *index);
                 }

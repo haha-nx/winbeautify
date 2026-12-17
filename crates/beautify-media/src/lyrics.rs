@@ -95,6 +95,48 @@ impl LyricsResolver {
         Some(parsed)
     }
 
+    /// Check only memory cache and local `.lrc` directory without blocking on the network.
+    pub fn resolve_local_only(&self, artist: &str, title: &str) -> Option<Lyrics> {
+        if title.trim().is_empty() {
+            return Some(Lyrics::default());
+        }
+        let key = cache_key(artist, title);
+        {
+            let guard = self.current.lock();
+            if let Some((cached_key, lyrics)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Some(lyrics.clone());
+                }
+            }
+        }
+        if let Some(found) = self.read_local(&key) {
+            *self.current.lock() = Some((key, found.clone()));
+            return Some(found);
+        }
+        None
+    }
+
+    /// Perform the network lookup without mutating `current`; caller verifies generation before applying.
+    pub fn fetch_online_uncached(
+        &self,
+        artist: &str,
+        title: &str,
+        album: &str,
+        duration_ms: i64,
+    ) -> Option<Lyrics> {
+        if !self.provider.is_online() || title.trim().is_empty() {
+            return None;
+        }
+        self.fetch_online(artist, title, album, duration_ms)
+            .filter(|l| !l.is_empty())
+    }
+
+    /// Record an asynchronously fetched result in the in-memory track memo.
+    pub fn cache_resolved(&self, artist: &str, title: &str, lyrics: &Lyrics) {
+        let key = cache_key(artist, title);
+        *self.current.lock() = Some((key, lyrics.clone()));
+    }
+
     /// Resolve for a track. Results are memoised per track.
     pub fn resolve(
         &self,

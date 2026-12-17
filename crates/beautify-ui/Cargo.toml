@@ -1,0 +1,29 @@
+[package]
+name = "beautify-ui"
+description = "Shared native Direct2D, DirectWrite, WIC, layered-surface and scrollbar primitives for WinBeautify."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+beautify-core.workspace = true
+tracing.workspace = true
+windows-numerics.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+windows-core = "0.62"

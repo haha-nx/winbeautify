@@ -15,6 +15,15 @@ use windows::Win32::System::Registry::{
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "WinBeautify";
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+pub(crate) fn expected_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" {AUTOSTART_ARG}", exe.display())
+}
+
+pub(crate) fn needs_rewrite(current: Option<&str>, expected: &str) -> bool {
+    current != Some(expected)
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -103,7 +112,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let command = format!("\"{}\"", exe.display());
+    let command = expected_command(&exe);
     let mut value = wide(&command);
     let bytes = value.len() * 2;
 
@@ -153,10 +162,17 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 /// Called on every config change, so a user who deletes the entry from Task
 /// Manager gets it back only if they re-enable the switch.
 pub fn sync(enabled: bool) {
-    match (enabled, current()) {
-        (true, None) => {
-            if let Err(e) = set_enabled(true) {
-                tracing::warn!("could not enable run at login: {e}");
+    let cur = current();
+    match (enabled, cur.as_deref()) {
+        (true, cur_val) => {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let expected = expected_command(&exe);
+            if needs_rewrite(cur_val, &expected) {
+                if let Err(e) = set_enabled(true) {
+                    tracing::warn!("could not enable/repair run at login: {e}");
+                }
             }
         }
         (false, Some(_)) => {
@@ -164,6 +180,35 @@ pub fn sync(enabled: bool) {
                 tracing::warn!("could not disable run at login: {e}");
             }
         }
-        _ => {}
+        (false, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn expected_command_quotes_exe_and_appends_autostart_flag() {
+        let cmd = expected_command(Path::new(
+            r"C:\Users\Test User\AppData\Local\WinBeautify\winbeautify.exe",
+        ));
+        assert_eq!(
+            cmd,
+            r#""C:\Users\Test User\AppData\Local\WinBeautify\winbeautify.exe" --autostart"#
+        );
+    }
+
+    #[test]
+    fn autostart_sync_needs_repair_when_arg_missing_or_path_moved() {
+        let expected = r#""C:\App\winbeautify.exe" --autostart"#;
+        assert!(needs_rewrite(Some(r#""C:\App\winbeautify.exe""#), expected));
+        assert!(needs_rewrite(
+            Some(r#""D:\Old\winbeautify.exe" --autostart"#),
+            expected
+        ));
+        assert!(needs_rewrite(None, expected));
+        assert!(!needs_rewrite(Some(expected), expected));
     }
 }

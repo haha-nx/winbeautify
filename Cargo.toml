@@ -9,6 +9,7 @@ members = [
     "crates/beautify-todo",
     "crates/beautify-snip",
     "crates/beautify-audio",
+    "crates/beautify-ui",
     "crates/beautify-settings",
     "crates/beautify-flyout",
     "crates/beautify-widget",
@@ -18,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -37,6 +38,7 @@ beautify-settings = { path = "crates/beautify-settings" }
 beautify-flyout = { path = "crates/beautify-flyout" }
 beautify-snip = { path = "crates/beautify-snip" }
 beautify-audio = { path = "crates/beautify-audio" }
+beautify-ui = { path = "crates/beautify-ui" }
 beautify-toast = { path = "crates/beautify-toast" }
 beautify-update = { path = "crates/beautify-update" }
 

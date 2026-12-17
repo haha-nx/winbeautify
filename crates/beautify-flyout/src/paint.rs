@@ -16,11 +16,14 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_TEXT_ALIGNMENT_CENTER,
 };
-use windows::Win32::Graphics::Imaging::IWICImagingFactory;
+use windows::Win32::Graphics::Imaging::{
+    IWICImagingFactory, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
 
-use beautify_widget::canvas::{Canvas, TextEngine};
-use beautify_widget::layout::Rect;
-use beautify_widget::theme::Rgba;
+use beautify_ui::canvas::{Canvas, TextEngine};
+use beautify_ui::theme::Rgba;
+use beautify_ui::Rect;
 
 use crate::layout::{FooterAction, Metrics, Row, RowTarget, Scene, Segment, LINE_SPACING};
 use crate::{ClipKind, ClipRow, Tab, TodoRow};
@@ -158,8 +161,8 @@ pub struct Painter {
     brush: Option<ID2D1SolidColorBrush>,
     layer: Option<ID2D1Layer>,
     pub text: TextEngine,
-    /// Decoded thumbnails, oldest first, dropped when the device is rebuilt.
-    thumbnails: Vec<(String, ID2D1Bitmap)>,
+    /// Decoded thumbnails `(path, target_w, target_h, bitmap)`, oldest first.
+    thumbnails: Vec<(String, u32, u32, ID2D1Bitmap)>,
 }
 
 impl Painter {
@@ -168,7 +171,7 @@ impl Painter {
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         Ok(Self {
             factory,
-            wic: beautify_widget::images::create_wic_factory()?,
+            wic: beautify_ui::images::create_wic_factory()?,
             target: None,
             brush: None,
             layer: None,
@@ -236,10 +239,10 @@ impl Painter {
         stats: (i64, i64),
         empty_text: &str,
     ) -> Result<()> {
-        let (Some(target), Some(_brush)) = (self.target.clone(), self.brush.clone()) else {
+        let (Some(target), Some(brush)) = (self.target.clone(), self.brush.clone()) else {
             return Ok(());
         };
-        let canvas = Canvas::new(&target)?;
+        let canvas = Canvas::with_brush(&target, brush);
         // Direct2D only presents a frame when these two match; drawing outside
         // them is silently discarded.
         canvas.begin();
@@ -597,7 +600,9 @@ impl Painter {
         };
         let radius = metrics.px(5.0);
         canvas.fill_rounded(bounds, radius, palette.control);
-        if let Some(bitmap) = self.thumbnail(&entry.image_path) {
+        let max_w = (bounds.width().ceil() as u32).max(1);
+        let max_h = (bounds.height().ceil() as u32).max(1);
+        if let Some(bitmap) = self.thumbnail(&entry.image_path, max_w, max_h) {
             let size = unsafe { bitmap.GetSize() };
             let fitted = fit_into((size.width, size.height), bounds);
             // The image is letterboxed inside the box and clipped to it, so a
@@ -1034,26 +1039,27 @@ impl Painter {
         canvas.text(text, format, rect, colour, offset);
     }
 
-    /// The decoded thumbnail for a stored image, loading it on first use.
-    ///
-    /// The cache is dropped when the render target is rebuilt, because a
-    /// Direct2D bitmap belongs to the device that created it.
-    fn thumbnail(&mut self, path: &str) -> Option<ID2D1Bitmap> {
+    /// The downsampled thumbnail for a stored image, loading it on first use.
+    fn thumbnail(&mut self, path: &str, max_w: u32, max_h: u32) -> Option<ID2D1Bitmap> {
         if path.is_empty() {
             return None;
         }
-        if let Some((_, bitmap)) = self.thumbnails.iter().find(|(key, _)| key == path) {
+        if let Some((_, _, _, bitmap)) = self
+            .thumbnails
+            .iter()
+            .find(|(key, w, h, _)| key == path && *w == max_w && *h == max_h)
+        {
             return Some(bitmap.clone());
         }
         let target = self.target.clone()?;
         let bytes = std::fs::read(path).ok()?;
-        // Stored clipboard images are `.bmp`, which WIC decodes directly.
         let bitmap =
-            unsafe { beautify_widget::images::bitmap_from_bytes(&target, &self.wic, &bytes) }?;
+            unsafe { scaled_bitmap_from_bytes(&target, &self.wic, &bytes, max_w, max_h) }?;
         if self.thumbnails.len() >= THUMBNAIL_CACHE {
             self.thumbnails.remove(0);
         }
-        self.thumbnails.push((path.to_string(), bitmap.clone()));
+        self.thumbnails
+            .push((path.to_string(), max_w, max_h, bitmap.clone()));
         Some(bitmap)
     }
 
@@ -1251,6 +1257,77 @@ fn bar_points(centre: (f32, f32), arm: f32, thickness: f32, tilt: f32) -> [(f32,
     ]
 }
 
+pub(crate) fn fit_thumbnail_size(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h);
+    }
+    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let w = (src_w as f64 * scale).round().max(1.0) as u32;
+    let h = (src_h as f64 * scale).round().max(1.0) as u32;
+    (w.min(max_w), h.min(max_h))
+}
+
+unsafe fn scaled_bitmap_from_bytes(
+    target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    wic: &IWICImagingFactory,
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Option<ID2D1Bitmap> {
+    let stream = unsafe { wic.CreateStream() }.ok()?;
+    unsafe { stream.InitializeFromMemory(bytes) }.ok()?;
+    let decoder = unsafe {
+        wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+    }
+    .ok()?;
+    let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+    let (dst_w, dst_h) = fit_thumbnail_size(src_w, src_h, max_w, max_h);
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+
+    let converter = unsafe { wic.CreateFormatConverter() }.ok()?;
+    if dst_w < src_w || dst_h < src_h {
+        let scaler = unsafe { wic.CreateBitmapScaler() }.ok()?;
+        unsafe { scaler.Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant) }.ok()?;
+        unsafe {
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .ok()?;
+    } else {
+        unsafe {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .ok()?;
+    }
+    unsafe { target.CreateBitmapFromWicBitmap(&converter, None) }.ok()
+}
+
 /// Fit a `source` size inside `box`, keeping its aspect ratio.
 fn fit_into(source: (f32, f32), container: Rect) -> Rect {
     if source.0 <= 0.0 || source.1 <= 0.0 {
@@ -1309,5 +1386,13 @@ mod tests {
             - points.iter().map(|p| p.1).fold(f32::MAX, f32::min);
         assert!((width - 20.0).abs() < 0.01, "armed ±10");
         assert!((height - 2.0).abs() < 0.01, "thickness");
+    }
+
+    #[test]
+    fn thumbnail_scale_preserves_aspect_ratio_and_never_upscales() {
+        assert_eq!(fit_thumbnail_size(3840, 2160, 160, 90), (160, 90));
+        assert_eq!(fit_thumbnail_size(100, 50, 160, 90), (100, 50));
+        assert_eq!(fit_thumbnail_size(400, 800, 160, 90), (45, 90));
+        assert_eq!(fit_thumbnail_size(0, 100, 160, 90), (0, 0));
     }
 }

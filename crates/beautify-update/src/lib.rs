@@ -38,7 +38,7 @@ pub mod release;
 pub mod stage;
 pub mod version;
 
-pub use apply::{apply_payload, cleanup_old_files, payload_is_valid};
+pub use apply::{apply_payload, apply_payload_with_version, cleanup_old_files, payload_is_valid};
 pub use release::{check, Release, RELEASE_REPO};
 pub use stage::stage;
 pub use version::{parse_tag, parse_version, is_newer};

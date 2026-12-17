@@ -12,7 +12,8 @@
 //! than silently doing nothing when the user drags a slider.
 
 use beautify_core::config::{
-    Config, LyricProvider, SpectrumStyle, TaskbarMode, Theme, WidgetAnchor, WidgetColorMode,
+    Config, LyricProvider, MediaSlotMode, SpectrumStyle, TaskbarMode, Theme, WidgetAnchor,
+    WidgetColorMode,
 };
 
 use crate::devices::DeviceListKind;
@@ -34,6 +35,8 @@ pub enum Format {
     PixelsOrSquare,
     /// `120` → `120 px`
     Pixels,
+    /// `500` → `500 条`
+    Items,
 }
 
 impl Format {
@@ -60,6 +63,7 @@ impl Format {
                 }
             }
             Format::Pixels => format!("{} px", value.round() as i64),
+            Format::Items => format!("{} 条", value.round() as i64),
         }
     }
 }
@@ -97,6 +101,8 @@ pub enum ActionId {
     StartSnip,
     /// Dismiss every pinned image.
     CloseAllPins,
+    CheckUpdate,
+    InstallUpdate,
     Quit,
 }
 
@@ -133,6 +139,7 @@ pub enum StatusKind {
     Taskbar,
     Spectrum,
     Clipboard,
+    Update,
 }
 
 /// The control a field renders as.
@@ -273,23 +280,27 @@ const WIDGET_COLOR_MODES: &[Choice] = &[
 
 const SPECTRUM_STYLES: &[Choice] = &[
     Choice {
-        value: "bars",
-        label: "柱状（自下而上）",
-    },
-    Choice {
         value: "bounce",
         label: "上下律动（自中间向两侧）",
     },
+    Choice {
+        value: "bars",
+        label: "柱状（自下而上）",
+    },
 ];
 
-const LYRIC_STYLES: &[Choice] = &[
+const MEDIA_SLOT_MODES: &[Choice] = &[
     Choice {
-        value: "title-and-lyrics",
-        label: "歌名+歌词",
+        value: "lyrics",
+        label: "显示歌词",
     },
     Choice {
-        value: "lyrics-only",
-        label: "仅歌词",
+        value: "controls",
+        label: "显示控件",
+    },
+    Choice {
+        value: "off",
+        label: "都不显示",
     },
 ];
 
@@ -436,25 +447,6 @@ const AUDIO_MODES: &[Choice] = &[
     },
 ];
 
-const LOG_LEVELS: &[Choice] = &[
-    Choice {
-        value: "error",
-        label: "仅错误",
-    },
-    Choice {
-        value: "warn",
-        label: "警告及以上",
-    },
-    Choice {
-        value: "info",
-        label: "常规",
-    },
-    Choice {
-        value: "debug",
-        label: "调试",
-    },
-];
-
 // ---------------------------------------------------------------------------
 // Visibility rules
 // ---------------------------------------------------------------------------
@@ -478,9 +470,6 @@ fn widget_on(c: &Config) -> bool {
 fn widget_custom_foreground(c: &Config) -> bool {
     c.widget.color_mode == WidgetColorMode::Custom
 }
-fn widget_lyrics(c: &Config) -> bool {
-    c.widget.enabled && c.media.show_lyrics
-}
 fn media_on(c: &Config) -> bool {
     c.media.enabled
 }
@@ -488,7 +477,7 @@ fn media_spectrum(c: &Config) -> bool {
     c.media.enabled && c.media.show_spectrum
 }
 fn media_lyrics(c: &Config) -> bool {
-    c.media.enabled && c.media.show_lyrics
+    c.media.enabled && c.media.slot_mode == MediaSlotMode::Lyrics
 }
 fn media_custom(c: &Config) -> bool {
     c.media.enabled && c.media.lyric_provider == LyricProvider::Custom
@@ -496,17 +485,11 @@ fn media_custom(c: &Config) -> bool {
 fn clipboard_on(c: &Config) -> bool {
     c.clipboard.enabled
 }
-fn clipboard_images(c: &Config) -> bool {
-    c.clipboard.enabled && c.clipboard.capture_images
-}
 fn todo_on(c: &Config) -> bool {
     c.todo.enabled
 }
 fn snip_on(c: &Config) -> bool {
     c.snip.enabled
-}
-fn file_logging(c: &Config) -> bool {
-    c.ui.file_logging
 }
 
 /// Is the audio switcher armed at all?
@@ -537,11 +520,11 @@ fn audio_microphones(c: &Config) -> bool {
 /// the card's own title names the side — but it is still filled in, because a
 /// row without a label is indistinguishable from a mistake when the schema is
 /// read or tested.
-const fn device_list(kind: DeviceListKind, label: &'static str, hint: &'static str) -> Field {
+const fn device_list(kind: DeviceListKind, label: &'static str) -> Field {
     Field {
         path: kind.path(),
         label,
-        hint: Some(hint),
+        hint: None,
         kind: Kind::CheckboxList(kind),
         when: None,
     }
@@ -558,39 +541,10 @@ const fn switch(path: &'static str, label: &'static str) -> Field {
     }
 }
 
-/// Shorthand for a switch row with a hint.
-const fn switch_hint(path: &'static str, label: &'static str, hint: &'static str) -> Field {
-    Field {
-        path,
-        label,
-        hint: Some(hint),
-        kind: Kind::Switch,
-        when: None,
-    }
-}
-
-/// Shorthand for a number row.
-const fn number(
-    path: &'static str,
-    label: &'static str,
-    min: i64,
-    max: i64,
-    suffix: &'static str,
-) -> Field {
-    Field {
-        path,
-        label,
-        hint: None,
-        kind: Kind::Number { min, max, suffix },
-        when: None,
-    }
-}
-
 /// Shorthand for a slider row.
 const fn slider(
     path: &'static str,
     label: &'static str,
-    hint: Option<&'static str>,
     min: f64,
     max: f64,
     step: f64,
@@ -599,7 +553,7 @@ const fn slider(
     Field {
         path,
         label,
-        hint,
+        hint: None,
         kind: Kind::Slider(Slider {
             min,
             max,
@@ -610,7 +564,7 @@ const fn slider(
     }
 }
 
-/// Shorthand for a dropdown row.
+/// Shorthand for a select row.
 const fn select(path: &'static str, label: &'static str, options: &'static [Choice]) -> Field {
     Field {
         path,
@@ -633,11 +587,11 @@ const fn color(path: &'static str, label: &'static str) -> Field {
 }
 
 /// Shorthand for a hotkey row.
-const fn hotkey(path: &'static str, label: &'static str, hint: &'static str) -> Field {
+const fn hotkey(path: &'static str, label: &'static str) -> Field {
     Field {
         path,
         label,
-        hint: Some(hint),
+        hint: None,
         kind: Kind::Hotkey,
         when: None,
     }
@@ -660,12 +614,6 @@ const fn when(mut field: Field, rule: fn(&Config) -> bool) -> Field {
     field
 }
 
-/// Attach a hint.
-const fn hint(mut field: Field, text: &'static str) -> Field {
-    field.hint = Some(text);
-    field
-}
-
 // ---------------------------------------------------------------------------
 // The page
 // ---------------------------------------------------------------------------
@@ -675,50 +623,33 @@ const APPEARANCE: &[Card] = &[
         title: None,
         fields: &[
             select("ui.theme", "主题", THEMES),
-            hint(color("ui.accent", "强调色"), "用于选中项、开关与焦点框。"),
+            color("ui.accent", "强调色"),
         ],
     },
     Card {
         title: Some("小组件"),
         fields: &[
-            color("widget.background", "背景色"),
             slider(
                 "widget.opacity",
                 "背景不透明度",
-                Some("0 表示不画背景，只留文字与图标。"),
                 0.0,
                 1.0,
                 0.01,
                 Format::Percent,
             ),
-            hint(
-                select("widget.color_mode", "前景颜色", WIDGET_COLOR_MODES),
-                "跟随主题时随深浅色切换。",
-            ),
+            color("widget.background", "背景色"),
+            select("widget.color_mode", "前景颜色", WIDGET_COLOR_MODES),
             when(
                 color("widget.foreground", "自定义前景色"),
                 widget_custom_foreground,
             ),
-            hint(
-                slider(
-                    "widget.corner_radius",
-                    "圆角",
-                    Some("窗口圆角由 Windows 绘制，最大 8px。"),
-                    0.0,
-                    8.0,
-                    1.0,
-                    Format::PixelsOrSquare,
-                ),
-                "窗口圆角由 Windows 绘制，最大 8px。",
-            ),
             slider(
-                "widget.animation_ms",
-                "宽度过渡时长",
-                Some("宽度跟随歌词时的动画时长。"),
-                60.0,
-                400.0,
-                10.0,
-                Format::Milliseconds,
+                "widget.corner_radius",
+                "圆角",
+                0.0,
+                8.0,
+                1.0,
+                Format::PixelsOrSquare,
             ),
         ],
     },
@@ -732,7 +663,7 @@ const TASKBAR: &[Card] = &[
             Field {
                 path: "",
                 label: "当前状态",
-                hint: Some("任务栏模块的实时状态。"),
+                hint: None,
                 kind: Kind::Status(StatusKind::Taskbar),
                 when: None,
             },
@@ -741,61 +672,24 @@ const TASKBAR: &[Card] = &[
     Card {
         title: Some("效果"),
         fields: &[
-            when(
-                hint(
-                    select("taskbar.mode", "背景模式", MODES),
-                    "「纯色」与「亚克力」可指定主题色；透明与模糊由材质决定。",
-                ),
-                taskbar_on,
-            ),
+            when(select("taskbar.mode", "背景模式", MODES), taskbar_on),
             // Only the modes that carry a tint offer one. `taskbar_on` here
             // would show a colour picker for 透明 and 模糊, which have no tint
-            // and ignore the value — the hint above already says so, and
-            // `the_tint_rows_follow_the_mode` pins it.
+            // and ignore the value — `the_tint_rows_follow_the_mode` pins it.
             when(color("taskbar.color", "主题色"), taskbar_tint),
-            when(
-                switch_hint(
-                    "taskbar.show_hairline",
-                    "显示任务栏顶部细线",
-                    "任务栏上沿的分隔线。",
-                ),
-                taskbar_on,
-            ),
-            // when(
-            //     switch("taskbar.apply_to_secondary", "应用到副屏任务栏"),
-            //     taskbar_on,
-            // ),
+            when(switch("taskbar.show_hairline", "显示任务栏顶部细线"), taskbar_on),
         ],
     },
     Card {
         title: Some("行为"),
         fields: &[
-            when(
-                switch_hint(
-                    "taskbar.dynamic_mode",
-                    "动态模式",
-                    "有窗口最大化时切换为指定效果。",
-                ),
-                taskbar_on,
-            ),
+            when(switch("taskbar.dynamic_mode", "动态模式"), taskbar_on),
             when(
                 select("taskbar.dynamic_mode_override", "窗口最大化时使用", MODES),
                 taskbar_dynamic,
             ),
             when(
-                switch_hint(
-                    "taskbar.hide_on_fullscreen",
-                    "全屏应用时还原为系统默认",
-                    "避免在全屏画面上叠加背景。",
-                ),
-                taskbar_on,
-            ),
-            when(
-                switch_hint(
-                    "taskbar.restore_on_exit",
-                    "退出时还原任务栏",
-                    "退出程序时恢复系统默认。",
-                ),
+                switch("taskbar.hide_on_fullscreen", "全屏应用时还原为系统默认"),
                 taskbar_on,
             ),
         ],
@@ -808,11 +702,7 @@ const WIDGET: &[Card] = &[
         fields: &[
             switch("widget.enabled", "显示小组件栏"),
             when(
-                switch_hint(
-                    "widget.hide_with_autohide",
-                    "任务栏自动隐藏时一并隐藏",
-                    "任务栏收起时一并消失。",
-                ),
+                slider("widget.scale", "大小缩放", 0.6, 1.8, 0.05, Format::Percent),
                 widget_on,
             ),
         ],
@@ -820,60 +710,26 @@ const WIDGET: &[Card] = &[
     Card {
         title: Some("位置"),
         fields: &[
+            when(select("widget.anchor", "锚点", ANCHORS), widget_on),
             when(
-                hint(
-                    select("widget.anchor", "锚点", ANCHORS),
-                    "贴住开始按钮或通知区域。",
-                ),
+                slider("widget.offset_x", "水平偏移", -200.0, 200.0, 2.0, Format::Pixels),
                 widget_on,
             ),
             when(
-                number("widget.offset_x", "水平偏移", -400, 400, "px"),
-                widget_on,
-            ),
-            when(
-                number("widget.offset_y", "垂直偏移", -60, 60, "px"),
-                widget_on,
-            ),
-            when(
-                hint(
-                    number("widget.margin", "边距", 0, 40, "px"),
-                    "与任务栏边缘的空隙。",
-                ),
+                slider("widget.offset_y", "垂直偏移", -30.0, 30.0, 1.0, Format::Pixels),
                 widget_on,
             ),
         ],
     },
     Card {
-        title: Some("音频组件宽度"),
+        title: Some("展开面板"),
         fields: &[
             when(
-                number("widget.audio_max_width", "最大宽度", 96, 1600, "px"),
+                slider("widget.flyout_width", "宽度", 300.0, 640.0, 10.0, Format::Pixels),
                 widget_on,
             ),
             when(
-                number("widget.lyric_max_width", "歌词最大宽度", 0, 1600, "px"),
-                widget_lyrics,
-            ),
-        ],
-    },
-    Card {
-        title: Some("Flyout"),
-        fields: &[
-            when(
-                number("widget.flyout_width", "宽度", 260, 900, "px"),
-                widget_on,
-            ),
-            when(
-                number("widget.flyout_height", "高度", 240, 1200, "px"),
-                widget_on,
-            ),
-            when(
-                switch("widget.flyout_flip", "空间不足时向上展开"),
-                widget_on,
-            ),
-            when(
-                switch("widget.remember_tab", "记住上次打开的标签页"),
+                slider("widget.flyout_height", "高度", 320.0, 800.0, 10.0, Format::Pixels),
                 widget_on,
             ),
         ],
@@ -888,22 +744,28 @@ const MEDIA: &[Card] = &[
             Field {
                 path: "",
                 label: "频谱采集",
-                hint: Some("来自系统音频回放，无需虚拟声卡。"),
+                hint: None,
                 kind: Kind::Status(StatusKind::Spectrum),
                 when: None,
             },
+            when(switch("media.demo_mode", "预览模式"), media_on),
         ],
     },
     Card {
         title: Some("显示"),
         fields: &[
-            when(switch("media.show_lyrics", "显示歌词"), media_on),
-            // The lyric style is the 显示歌词 toggle's second-level option: it
-            // only exists while lyrics are shown at all.
             when(
-                hint(
-                    select("media.lyric_style", "歌词显示方式", LYRIC_STYLES),
-                    "「歌名+歌词」在歌词上方加一行歌名与歌手。",
+                select("media.slot_mode", "显示内容", MEDIA_SLOT_MODES),
+                media_on,
+            ),
+            when(
+                slider(
+                    "widget.lyric_max_width",
+                    "歌词最大宽度",
+                    120.0,
+                    600.0,
+                    10.0,
+                    Format::Pixels,
                 ),
                 media_lyrics,
             ),
@@ -916,7 +778,6 @@ const MEDIA: &[Card] = &[
                 slider(
                     "media.spectrum_sensitivity",
                     "灵敏度",
-                    None,
                     0.2,
                     4.0,
                     0.1,
@@ -928,7 +789,6 @@ const MEDIA: &[Card] = &[
                 slider(
                     "media.spectrum_smoothing",
                     "回落平滑",
-                    Some("数值越大，频谱柱回落越慢。"),
                     0.0,
                     0.95,
                     0.05,
@@ -942,17 +802,14 @@ const MEDIA: &[Card] = &[
         title: Some("歌词来源"),
         fields: &[
             when(
-                hint(
-                    select("media.lyric_provider", "歌词来源", LYRIC_PROVIDERS),
-                    "除「关闭」外会把歌名与歌手发送给对应平台查询；结果只存内存。",
-                ),
+                select("media.lyric_provider", "歌词来源", LYRIC_PROVIDERS),
                 media_on,
             ),
             when(
                 Field {
                     path: "media.online_api",
                     label: "自定义接口地址",
-                    hint: Some("支持 {title} / {artist} / {album} 占位符，返回 LRC。"),
+                    hint: None,
                     kind: Kind::Text {
                         placeholder: "https://example.com/lrc?title={title}&artist={artist}",
                     },
@@ -961,10 +818,21 @@ const MEDIA: &[Card] = &[
                 media_custom,
             ),
             when(
+                slider(
+                    "media.lyric_offset_ms",
+                    "歌词偏移",
+                    -5000.0,
+                    5000.0,
+                    50.0,
+                    Format::SignedMilliseconds,
+                ),
+                media_lyrics,
+            ),
+            when(
                 Field {
                     path: "",
                     label: "歌词排错",
-                    hint: Some("「歌手 - 歌名.lrc」优先于在线结果。"),
+                    hint: None,
                     kind: Kind::Action(&[
                         Button {
                             label: "测试当前来源",
@@ -981,57 +849,6 @@ const MEDIA: &[Card] = &[
                 },
                 media_on,
             ),
-            when(
-                slider(
-                    "media.lyric_offset_ms",
-                    "歌词偏移",
-                    Some("正值让歌词提前显示。"),
-                    -5000.0,
-                    5000.0,
-                    50.0,
-                    Format::SignedMilliseconds,
-                ),
-                media_lyrics,
-            ),
-            when(
-                slider(
-                    "media.poll_interval_ms",
-                    "兜底刷新间隔",
-                    Some("播放状态由系统事件推送，此项仅为兜底。"),
-                    500.0,
-                    10000.0,
-                    250.0,
-                    Format::Milliseconds,
-                ),
-                media_on,
-            ),
-        ],
-    },
-    Card {
-        title: Some("预览"),
-        fields: &[
-            when(
-                switch_hint("media.demo_mode", "预览模式", "播放演示曲目、歌词与频谱。"),
-                media_on,
-            ),
-            Field {
-                path: "",
-                label: "歌词文件",
-                hint: Some("本地 .lrc 优先于在线结果。"),
-                kind: Kind::Action(&[
-                    Button {
-                        label: "打开歌词目录",
-                        action: ActionId::OpenLyricsDir,
-                        danger: false,
-                    },
-                    Button {
-                        label: "打开数据目录",
-                        action: ActionId::OpenDataDir,
-                        danger: false,
-                    },
-                ]),
-                when: None,
-            },
         ],
     },
 ];
@@ -1054,34 +871,17 @@ const CLIPBOARD: &[Card] = &[
         title: Some("记录规则"),
         fields: &[
             when(
-                hint(
-                    number("clipboard.max_entries", "最多保存条数", 10, 5000, "条"),
-                    "收藏的条目不会被自动清除。",
+                slider(
+                    "clipboard.max_entries",
+                    "最多保存条数",
+                    50.0,
+                    2000.0,
+                    50.0,
+                    Format::Items,
                 ),
                 clipboard_on,
             ),
             when(switch("clipboard.capture_images", "保存图片"), clipboard_on),
-            when(
-                hint(
-                    number(
-                        "clipboard.max_image_bytes",
-                        "图片大小上限",
-                        0,
-                        67108864,
-                        "字节",
-                    ),
-                    "超过上限的图片会被忽略。0 表示不限制。",
-                ),
-                clipboard_images,
-            ),
-            when(
-                switch_hint(
-                    "clipboard.capture_sensitive",
-                    "记录被标记为「不记录」的内容",
-                    "密码管理器会主动标记这类内容。",
-                ),
-                clipboard_on,
-            ),
         ],
     },
     Card {
@@ -1089,7 +889,7 @@ const CLIPBOARD: &[Card] = &[
         fields: &[Field {
             path: "",
             label: "清理历史",
-            hint: Some("收藏的条目默认保留。"),
+            hint: None,
             kind: Kind::Action(&[
                 Button {
                     label: "清空未收藏",
@@ -1114,11 +914,7 @@ const TODO: &[Card] = &[
             switch("todo.enabled", "启用任务清单"),
             when(switch("todo.show_badge", "显示未完成数量角标"), todo_on),
             when(
-                switch_hint(
-                    "todo.carry_over",
-                    "启动时把未完成任务顺延到今天",
-                    "旧任务会出现在今天的列表里。",
-                ),
+                switch("todo.carry_over", "启动时把未完成任务顺延到今天"),
                 todo_on,
             ),
         ],
@@ -1128,7 +924,7 @@ const TODO: &[Card] = &[
         fields: &[Field {
             path: "",
             label: "导出任务",
-            hint: Some("复制到剪贴板，方便粘贴进笔记或提交信息。"),
+            hint: None,
             kind: Kind::Action(&[
                 Button {
                     label: "复制 Markdown",
@@ -1150,57 +946,10 @@ const SYSTEM: &[Card] = &[
     Card {
         title: None,
         fields: &[
-            switch_hint(
-                "general.autostart",
-                "开机自动启动",
-                "写入当前用户的启动项。",
-            ),
-            hotkey(
-                "clipboard.hotkey",
-                "剪贴板快捷键",
-                "点一下再按组合键记录；Backspace 清空。",
-            ),
-            hotkey(
-                "clipboard.pin_hotkey",
-                "贴图快捷键",
-                "贴出剪贴板图片，再按一次收起。",
-            ),
-            hotkey(
-                "todo.hotkey",
-                "任务清单快捷键",
-                "打开任务清单。留空则不注册。",
-            ),
-        ],
-    },
-    Card {
-        title: Some("日志"),
-        fields: &[
-            switch("ui.file_logging", "写入日志文件"),
-            when(
-                hint(
-                    select("ui.log_level", "日志级别", LOG_LEVELS),
-                    "修改后需要重启 WinBeautify 才会生效。",
-                ),
-                file_logging,
-            ),
-            Field {
-                path: "",
-                label: "打开位置",
-                hint: None,
-                kind: Kind::Action(&[
-                    Button {
-                        label: "打开数据目录",
-                        action: ActionId::OpenDataDir,
-                        danger: false,
-                    },
-                    Button {
-                        label: "打开日志目录",
-                        action: ActionId::OpenLogsDir,
-                        danger: false,
-                    },
-                ]),
-                when: None,
-            },
+            switch("general.autostart", "开机自动启动"),
+            hotkey("clipboard.hotkey", "剪贴板快捷键"),
+            hotkey("clipboard.pin_hotkey", "贴图快捷键"),
+            hotkey("todo.hotkey", "任务清单快捷键"),
         ],
     },
     Card {
@@ -1208,7 +957,7 @@ const SYSTEM: &[Card] = &[
         fields: &[Field {
             path: "",
             label: "WinBeautify 在后台托盘运行",
-            hint: Some("小组件栏与全部模块都运行在这个进程里；关闭设置窗口不会退出程序。"),
+            hint: None,
             kind: Kind::Action(&[Button {
                 label: "退出 WinBeautify",
                 action: ActionId::Quit,
@@ -1224,19 +973,12 @@ const SNIP: &[Card] = &[
         title: None,
         fields: &[
             switch("snip.enabled", "启用截图"),
-            when(
-                hotkey(
-                    "snip.hotkey",
-                    "截图快捷键",
-                    "点一下再按组合键记录。按下后拖选区域，Esc 或右键取消。",
-                ),
-                snip_on,
-            ),
+            when(hotkey("snip.hotkey", "截图快捷键"), snip_on),
             when(
                 Field {
                     path: "",
                     label: "立即截图",
-                    hint: Some("等同于按下上面的快捷键。"),
+                    hint: None,
                     kind: Kind::Action(&[Button {
                         label: "开始截图",
                         action: ActionId::StartSnip,
@@ -1251,35 +993,10 @@ const SNIP: &[Card] = &[
     Card {
         title: Some("结果"),
         fields: &[
+            when(switch("snip.copy_to_clipboard", "复制到剪贴板"), snip_on),
+            when(switch("snip.auto_pin", "同时贴到屏幕上"), snip_on),
             when(
-                switch_hint(
-                    "snip.copy_to_clipboard",
-                    "复制到剪贴板",
-                    "以标准 CF_DIB 写入，可直接粘贴。",
-                ),
-                snip_on,
-            ),
-            when(
-                switch_hint(
-                    "snip.auto_pin",
-                    "同时贴到屏幕上",
-                    "在原位置生成可拖动缩放的贴图。",
-                ),
-                snip_on,
-            ),
-            when(
-                hint(
-                    slider(
-                        "snip.dim",
-                        "选区外遮罩",
-                        None,
-                        0.0,
-                        0.85,
-                        0.05,
-                        Format::Percent,
-                    ),
-                    "遮罩越深，选区越突出。",
-                ),
+                slider("snip.dim", "选区外遮罩", 0.0, 0.85, 0.05, Format::Percent),
                 snip_on,
             ),
         ],
@@ -1289,7 +1006,7 @@ const SNIP: &[Card] = &[
         fields: &[Field {
             path: "",
             label: "屏幕上可能有之前留下的贴图",
-            hint: Some("贴图会留在桌面上直到手动关闭。"),
+            hint: None,
             kind: Kind::Action(&[Button {
                 label: "关闭全部贴图",
                 action: ActionId::CloseAllPins,
@@ -1305,45 +1022,21 @@ const AUDIO: &[Card] = &[
     Card {
         title: None,
         fields: &[
-            switch_hint(
-                "audio_switch.enabled",
-                "双击托盘图标切换音频设备",
-                "关闭时托盘图标变为默认图标。",
-            ),
-            when(
-                hint(
-                    select("audio_switch.mode", "切换方式", AUDIO_MODES),
-                    "决定双击切换哪一侧的设备。",
-                ),
-                audio_on,
-            ),
+            switch("audio_switch.enabled", "双击托盘图标切换音频设备"),
+            when(select("audio_switch.mode", "切换方式", AUDIO_MODES), audio_on),
         ],
     },
     Card {
         title: Some("播放设备"),
         fields: &[when(
-            hint(
-                device_list(
-                    DeviceListKind::Speakers,
-                    "扬声器",
-                    "勾选至少两个才会切换。点击右侧的箭头即可调整顺序。",
-                ),
-                "点击箭头调整顺序；双击托盘图标按此顺序循环，至少勾选两个才生效。",
-            ),
+            device_list(DeviceListKind::Speakers, "扬声器"),
             audio_speakers,
         )],
     },
     Card {
         title: Some("录音设备"),
         fields: &[when(
-            hint(
-                device_list(
-                    DeviceListKind::Microphones,
-                    "麦克风",
-                    "勾选至少两个才会切换。点击右侧的箭头即可调整顺序。",
-                ),
-                "仅切换麦克风或同时切换时才生效；同样至少勾选两个才生效。",
-            ),
+            device_list(DeviceListKind::Microphones, "麦克风"),
             audio_microphones,
         )],
     },
@@ -1359,12 +1052,40 @@ const ABOUT: &[Card] = &[
         ],
     },
     Card {
+        title: Some("版本更新"),
+        fields: &[
+            switch("general.auto_check_update", "自动检查更新"),
+            Field {
+                path: "",
+                label: "更新状态",
+                hint: None,
+                kind: Kind::Status(StatusKind::Update),
+                when: None,
+            },
+            Field {
+                path: "",
+                label: "检查版本更新",
+                hint: None,
+                kind: Kind::Action(&[
+                    Button {
+                        label: "立即更新",
+                        action: ActionId::InstallUpdate,
+                        danger: false,
+                    },
+                    Button {
+                        label: "检查版本更新",
+                        action: ActionId::CheckUpdate,
+                        danger: false,
+                    },
+                ]),
+                when: None,
+            },
+        ],
+    },
+    Card {
         title: Some("位置"),
         fields: &[
-            hint(
-                info(InfoKey::ConfigPath, "配置文件"),
-                "可以直接用文本编辑器修改。",
-            ),
+            info(InfoKey::ConfigPath, "配置文件"),
             info(InfoKey::DataDir, "数据目录"),
             info(InfoKey::LogsDir, "日志目录"),
             Field {
@@ -1394,63 +1115,63 @@ pub const SECTIONS: &[Section] = &[
     Section {
         id: "appearance",
         title: "外观",
-        description: "WinBeautify 自己窗口的主题与外观。",
+        description: "",
         cards: APPEARANCE,
         is_about: false,
     },
     Section {
         id: "taskbar",
         title: "任务栏",
-        description: "任务栏的透明、模糊与材质。",
+        description: "",
         cards: TASKBAR,
         is_about: false,
     },
     Section {
         id: "widget",
         title: "小组件栏",
-        description: "嵌入任务栏的启动器、歌词与频谱。",
+        description: "",
         cards: WIDGET,
         is_about: false,
     },
     Section {
         id: "media",
         title: "媒体与歌词",
-        description: "歌词与音乐频谱。",
+        description: "",
         cards: MEDIA,
         is_about: false,
     },
     Section {
         id: "clipboard",
         title: "剪贴板",
-        description: "剪贴板历史：文本、图片与文件。",
+        description: "",
         cards: CLIPBOARD,
         is_about: false,
     },
     Section {
         id: "todo",
         title: "任务清单",
-        description: "待办列表。",
+        description: "",
         cards: TODO,
         is_about: false,
     },
     Section {
         id: "snip",
         title: "截图",
-        description: "截图与贴图。",
+        description: "",
         cards: SNIP,
         is_about: false,
     },
     Section {
         id: "audio",
         title: "音频切换",
-        description: "双击托盘图标在几个音频设备之间循环。",
+        description: "",
         cards: AUDIO,
         is_about: false,
     },
     Section {
         id: "system",
         title: "系统",
-        description: "开机启动、快捷键与日志。",
+        description: "",
         cards: SYSTEM,
         is_about: false,
     },
@@ -1514,8 +1235,8 @@ pub fn color_mode_from_id(id: &str) -> WidgetColorMode {
 /// Parse a `SpectrumStyle` from its stored id.
 pub fn spectrum_style_from_id(id: &str) -> SpectrumStyle {
     match id {
-        "bounce" => SpectrumStyle::Bounce,
-        _ => SpectrumStyle::Bars,
+        "bars" => SpectrumStyle::Bars,
+        _ => SpectrumStyle::Bounce,
     }
 }
 
@@ -1552,7 +1273,7 @@ pub fn mode_label(id: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use beautify_core::config::{AudioSwitchMode, LyricStyle};
+    use beautify_core::config::{AudioSwitchMode, MediaSlotMode};
 
     #[test]
     fn every_editable_field_names_a_config_path() {
@@ -1771,8 +1492,17 @@ mod tests {
                 .iter()
                 .flat_map(|card| card.fields.iter())
                 .any(|field| matches!(field.kind, Kind::Info(_))),
-            "the about page is where the live values go"
+            "about page must show live values"
         );
+        assert!(
+            about
+                .cards
+                .iter()
+                .flat_map(|card| card.fields.iter())
+                .any(|f| f.path == "general.auto_check_update"),
+            "about page must expose auto check update switch"
+        );
+        assert!(!Config::default().general.auto_check_update);
     }
 
     #[test]
@@ -1788,6 +1518,45 @@ mod tests {
         assert_eq!(Format::PixelsOrSquare.render(8.0), "8 px");
         assert_eq!(Format::PixelsOrSquare.render(0.0), "直角");
         assert_eq!(Format::Pixels.render(120.0), "120 px");
+        assert_eq!(Format::Items.render(500.0), "500 条");
+    }
+
+    #[test]
+    fn settings_are_streamlined_with_sliders_and_lyric_width() {
+        let defaults = Config::default();
+        let mut saw_lyric_max = false;
+        for section in SECTIONS {
+            for card in section.cards {
+                for field in card.fields {
+                    assert!(
+                        !matches!(field.kind, Kind::Number { .. }),
+                        "number input `{}` ({}) should be a slider",
+                        field.label,
+                        field.path
+                    );
+                    if let Kind::Slider(slider) = field.kind {
+                        assert!(slider.min < slider.max && slider.step > 0.0);
+                        let current = crate::access::read(&defaults, field.path)
+                            .and_then(|v| v.as_number())
+                            .expect("slider reads numeric config value");
+                        assert!(
+                            current >= slider.min && current <= slider.max,
+                            "default {current} for `{}` outside [{}, {}]",
+                            field.path,
+                            slider.min,
+                            slider.max
+                        );
+                        if field.path == "widget.lyric_max_width" && section.id == "media" {
+                            saw_lyric_max = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_lyric_max,
+            "media section should expose `widget.lyric_max_width` as a slider"
+        );
     }
 
     #[test]
@@ -1834,14 +1603,14 @@ mod tests {
         }
         assert_eq!(SPECTRUM_STYLES.len(), SpectrumStyle::ALL.len());
 
-        for style in LyricStyle::ALL {
+        for mode in MediaSlotMode::ALL {
             assert!(
-                offered(style.id(), LYRIC_STYLES),
+                offered(mode.id(), MEDIA_SLOT_MODES),
                 "{} has no row",
-                style.id()
+                mode.id()
             );
         }
-        assert_eq!(LYRIC_STYLES.len(), LyricStyle::ALL.len());
+        assert_eq!(MEDIA_SLOT_MODES.len(), MediaSlotMode::ALL.len());
 
         for mode in AudioSwitchMode::ALL {
             assert!(offered(mode.id(), AUDIO_MODES), "{} has no row", mode.id());
@@ -1851,6 +1620,29 @@ mod tests {
             AudioSwitchMode::ALL.len(),
             "the page offers a mode the config does not have"
         );
+    }
+
+    #[test]
+    fn settings_page_has_no_small_hints_or_descriptions() {
+        for section in SECTIONS {
+            assert!(
+                section.description.is_empty(),
+                "section {:?} still has description {:?}",
+                section.id,
+                section.description
+            );
+            for card in section.cards {
+                for field in card.fields {
+                    assert!(
+                        field.hint.is_none(),
+                        "field {:?} ({:?}) still has hint {:?}",
+                        field.label,
+                        field.path,
+                        field.hint
+                    );
+                }
+            }
+        }
     }
 
     /// The audio section must not show a list the chosen mode will never use.

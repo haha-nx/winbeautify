@@ -63,6 +63,8 @@ pub struct AppState {
     /// this is the channel a result reaches it through — there is no return path
     /// from an action row to the page.
     pub last_action: RwLock<String>,
+    /// Live state for background & manual release update checks.
+    pub update_status: RwLock<crate::update::UpdateCheckState>,
     /// The top-left confirmation panel.
     ///
     /// A handle rather than the window itself: [`Toast`] starts its own thread
@@ -75,6 +77,8 @@ pub struct AppState {
     pub shutting_down: AtomicBool,
     /// True once the module registry has been started.
     pub started: AtomicBool,
+    /// Keeps the WASAPI endpoint watcher alive for the lifetime of the process.
+    pub device_watcher: Mutex<Option<beautify_audio::DeviceWatcher>>,
     /// Bus subscriptions that must outlive any single window. Kept here purely
     /// so they are not dropped — dropping a [`beautify_core::Subscription`]
     /// unsubscribes.
@@ -115,9 +119,11 @@ impl AppState {
             flyout_panel: Mutex::new(None),
             settings_window: Mutex::new(None),
             last_action: RwLock::new(String::new()),
+            update_status: RwLock::new(crate::update::UpdateCheckState::default()),
             toast: Toast::new(),
             shutting_down: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            device_watcher: Mutex::new(None),
             subscriptions: Mutex::new(Vec::new()),
         })
     }
@@ -142,6 +148,7 @@ impl AppState {
 
     pub fn stop_modules(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        let _ = self.device_watcher.lock().take();
         if let Some(mut hotkeys) = self.hotkeys.lock().take() {
             hotkeys.stop();
         }

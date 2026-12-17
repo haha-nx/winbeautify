@@ -45,20 +45,10 @@ use crate::theme::{Rgba, Theme};
 /// memory: far wider and taller than any real taskbar.
 const MAX_WINDOW_PIXELS: i64 = 4096 * 256;
 
-/// Text sizes from the design, in 96-DPI pixels. The lyric size lives in
-/// `layout` because the one-character slot floor needs it too.
-const BADGE_PX: f32 = 9.0;
-/// Two-line (「歌名+歌词」) sizes. Both lines together must fit the album
-/// cover's height band — that is the user-facing constraint — so the pair
-/// runs smaller than the single lyric: 9 + 10.5 px have natural line boxes
-/// of ≈12 + 14 px, which sum to the 26 px cover exactly. The layout splits
-/// the band in the same ratio (see `draw_slot`), so ink never clips.
-const TITLE_PX: f32 = 9.0;
-const PAIR_LYRIC_PX: f32 = 10.5;
-/// Corner radius of the album-art tile, in 96-DPI pixels.
+/// Text sizes from the design, in 96-DPI pixels at 1.0x design scale.
+const BADGE_PX: f32 = 8.0;
+/// Smooth squircle corner radius on the album cover (`5 px` at 24 px cover).
 const COVER_RADIUS: f32 = 5.0;
-/// Corner radius of the launcher's hover highlight.
-const LAUNCHER_RADIUS: f32 = 8.0;
 
 pub struct Painter {
     d2d: ID2D1Factory,
@@ -74,8 +64,9 @@ pub struct Painter {
     badge_scale: f32,
     /// The display lines fitted to the slot width, cached as one batch: they
     /// change together (new track, new lyric line), so a per-line cache would
-    /// just thrash against the spectrum's ~30 fps redraws.
-    fitted: Option<(String, f32, i32, Vec<String>)>,
+    /// just thrash against the spectrum's ~30 fps redraws. Storing exact `f32`
+    /// slot width avoids integer-rounding collisions across subtle width steps.
+    fitted: Option<(String, f32, f32, Vec<String>)>,
     /// The single brush every shape recolours before filling. Held across
     /// frames so a 30 fps spectrum does not allocate a COM object per frame.
     brush: Option<ID2D1SolidColorBrush>,
@@ -89,14 +80,15 @@ struct Frame {
     layer: ID2D1Layer,
 }
 
-/// Transport-control outlines, built once per DPI.
+/// Transport-control outlines, built once per scale using smooth Bezier
+/// rounded triangles and pill capsules.
 #[derive(Clone)]
 struct Glyphs {
     scale: f32,
-    previous: ID2D1PathGeometry,
-    next: ID2D1PathGeometry,
-    play: ID2D1PathGeometry,
-    pause: ID2D1PathGeometry,
+    previous: ID2D1Geometry,
+    next: ID2D1Geometry,
+    play: ID2D1Geometry,
+    pause: ID2D1Geometry,
 }
 
 /// Everything a frame needs, with no way back to `&mut Painter`.
@@ -108,30 +100,20 @@ struct Scene<'a> {
     artwork: Option<&'a ID2D1Bitmap>,
     badge_format: Option<&'a IDWriteTextFormat>,
     lyric_format: &'a IDWriteTextFormat,
-    /// The two-line pair's formats (title above, lyric below), present only
-    /// when 「歌名+歌词」 mode has two lines to draw.
-    pair: Option<PairText<'a>>,
     layout: &'a Layout,
     content: &'a Content,
     metrics: &'a Metrics,
     theme: &'a Theme,
     state: &'a WidgetState,
-    /// The lines to draw, already truncated to the slot width, each with
-    /// whether it is the dimmed fallback.
+    /// The single line to draw, already truncated to the slot width, with
+    /// whether it is the dimmed track fallback.
     lines: &'a [(String, bool)],
+    spectrum_bars: &'a [f32],
     hover: Option<Hit>,
     corner_radius: f32,
     /// Optical centring corrections, measured from the font's line metrics.
     lyric_optical_offset: f32,
     badge_optical_offset: f32,
-}
-
-/// The two-line pair's formats and their measured optical corrections.
-struct PairText<'a> {
-    title: &'a IDWriteTextFormat,
-    lyric: &'a IDWriteTextFormat,
-    title_optical_offset: f32,
-    lyric_optical_offset: f32,
 }
 
 impl Painter {
@@ -181,6 +163,7 @@ impl Painter {
     pub fn render(
         &mut self,
         state: &WidgetState,
+        spectrum_bars: &[f32],
         size: (u32, u32),
         dpi: u32,
         bar_width: f32,
@@ -188,19 +171,72 @@ impl Painter {
         hover: Option<Hit>,
         out: impl FnOnce(&[u8], usize) -> Result<()>,
     ) -> Result<()> {
+        let metrics = Metrics::with_scale(dpi, state.config.widget.scale);
+        self.render_with_metrics(
+            state,
+            spectrum_bars,
+            size,
+            &metrics,
+            bar_width,
+            align,
+            hover,
+            out,
+        )
+    }
+
+    /// Render one frame using caller-resolved adaptive [`Metrics`] so geometry,
+    /// hit-testing, and Direct2D painting never diverge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_metrics(
+        &mut self,
+        state: &WidgetState,
+        spectrum_bars: &[f32],
+        size: (u32, u32),
+        metrics: &Metrics,
+        bar_width: f32,
+        align: Align,
+        hover: Option<Hit>,
+        out: impl FnOnce(&[u8], usize) -> Result<()>,
+    ) -> Result<()> {
+        self.render_frame(
+            state,
+            spectrum_bars,
+            size,
+            metrics,
+            bar_width,
+            bar_width,
+            align,
+            hover,
+            out,
+        )
+    }
+
+    /// Render one frame at animated `bar_width`, fitting text against `fit_bar_width`
+    /// (typically the target width) so expanding pills smoothly reveal lyrics
+    /// inside their clip rectangle instead of flashing transient ellipses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame(
+        &mut self,
+        state: &WidgetState,
+        spectrum_bars: &[f32],
+        size: (u32, u32),
+        metrics: &Metrics,
+        bar_width: f32,
+        fit_bar_width: f32,
+        align: Align,
+        hover: Option<Hit>,
+        out: impl FnOnce(&[u8], usize) -> Result<()>,
+    ) -> Result<()> {
         self.ensure_frame(size)?;
-        let metrics = Metrics::new(dpi);
         self.ensure_badge_format(metrics.scale);
 
         // Every `&mut self` step happens here, before drawing borrows the frame.
         // Interfaces are refcounted, so cloning one is cheap.
-        let glyphs = self.glyphs(dpi)?.clone();
+        let glyphs = self.glyphs(metrics.scale)?.clone();
         let content = state.content();
-        let theme = Theme::resolve(&state.config);
+        let theme = crate::theme::resolve(&state.config);
         let display = state.display_lines();
         let lyric_format = self.lyric_format(metrics.scale)?;
-        let title_format = self.title_format(metrics.scale)?;
-        let pair_lyric_format = self.pair_lyric_format(metrics.scale)?;
 
         let (window, generation) = {
             let frame = self.frame.as_ref().expect("just ensured");
@@ -210,35 +246,36 @@ impl Painter {
             )
         };
         let layout =
-            layout::layout(window, bar_width, align, &content, &metrics);
+            layout::layout(window, bar_width, align, &content, metrics);
+        let fit_slot_width = if (fit_bar_width - bar_width).abs() <= f32::EPSILON {
+            layout.audio.map(|a| a.slot.width()).unwrap_or(0.0)
+        } else {
+            layout::layout(window, fit_bar_width, align, &content, metrics)
+                .audio
+                .map(|a| a.slot.width())
+                .unwrap_or(0.0)
+        };
 
         // Truncation needs DirectWrite metrics, i.e. `&self`, so it happens here
-        // rather than in the draw code. Each line is fitted in the format it
-        // will be drawn with — the pair's title and lyric run smaller than the
-        // single-line lyric, so their truncation points differ.
-        let fitted: Vec<(String, bool)> = match layout.audio.as_ref() {
-            Some(audio) => {
-                let lines: Vec<(&str, &IDWriteTextFormat)> = match display.len() {
-                    0 => Vec::new(),
-                    1 => vec![(display[0].0.as_str(), &lyric_format)],
-                    _ => vec![
-                        (display[0].0.as_str(), &title_format),
-                        (display[1].0.as_str(), &pair_lyric_format),
-                    ],
-                };
-                self.fit_batch(&lines, metrics.scale, audio.slot.width())
-                    .into_iter()
-                    .zip(display.iter().map(|(_, dim)| *dim))
-                    .collect()
-            }
-            None => Vec::new(),
+        // rather than in the draw code.
+        let fitted: Vec<(String, bool)> = if layout.audio.is_some() {
+            let lines: Vec<(&str, &IDWriteTextFormat)> = display
+                .iter()
+                .take(1)
+                .map(|(line, _)| (line.as_str(), &lyric_format))
+                .collect();
+            self.fit_batch(&lines, metrics.scale, fit_slot_width)
+                .into_iter()
+                .zip(display.iter().map(|(_, dim)| *dim))
+                .collect()
+        } else {
+            Vec::new()
         };
 
         let artwork = {
             let frame = self.frame.as_ref().expect("just ensured");
-            let url = state.media.artwork.clone();
             self.artwork
-                .get(&frame.target, &self.wic, generation, &url)
+                .get(&frame.target, &self.wic, generation, state.media.artwork.as_ref())
                 .cloned()
         };
 
@@ -255,18 +292,13 @@ impl Painter {
                 artwork: artwork.as_ref(),
                 badge_format: self.badge_format.as_ref(),
                 lyric_format: &lyric_format,
-                pair: (fitted.len() >= 2).then(|| PairText {
-                    title: &title_format,
-                    lyric: &pair_lyric_format,
-                    title_optical_offset: self.text.vertical_correction(&title_format),
-                    lyric_optical_offset: self.text.vertical_correction(&pair_lyric_format),
-                }),
                 layout: &layout,
                 content: &content,
-                metrics: &metrics,
+                metrics,
                 theme: &theme,
                 state,
                 lines: &fitted,
+                spectrum_bars,
                 hover,
                 corner_radius,
                 lyric_optical_offset: self.text.vertical_correction(&lyric_format),
@@ -375,52 +407,12 @@ impl Painter {
         )
     }
 
-    /// The two-line pair's formats for `scale`: the title is a small
-    /// left-aligned caption pinned to the slot's left edge, the lyric below
-    /// it left-aligned with it — the two lines read as one block.
-    fn title_format(&self, scale: f32) -> Result<IDWriteTextFormat> {
-        self.text.format_aligned(
-            (TITLE_PX * scale).max(1.0),
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )
-    }
-
-    fn pair_lyric_format(&self, scale: f32) -> Result<IDWriteTextFormat> {
-        self.text.format_aligned(
-            (PAIR_LYRIC_PX * scale).max(1.0),
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )
-    }
-
-    /// Width of the widest display line, each line measured in the format it
-    /// will actually be drawn with.
-    ///
-    /// The bar hugs this, so in 「歌名+歌词」 mode the title drives the width
-    /// too: a long track name widens the bar exactly as a long lyric does,
-    /// against the same configured maximum. The two pair lines run smaller
-    /// than the single-line lyric, so measuring them at the single-line size
-    /// would make the bar wider than what it shows.
+    /// Width of the single display line, measured in the format it will actually
+    /// be drawn with.
     pub fn measure_display(&self, lines: &[&str], scale: f32) -> f32 {
-        let fallback = |line: &str| line.chars().count() as f32 * 8.0 * scale;
-        match lines {
-            [] => 0.0,
-            [line] => match self.lyric_format(scale) {
-                Ok(format) => self.text.measure(line, &format, 4096.0),
-                Err(_) => fallback(line),
-            },
-            [title, lyric, ..] => {
-                let title_w = match self.title_format(scale) {
-                    Ok(format) => self.text.measure(title, &format, 4096.0),
-                    Err(_) => fallback(title),
-                };
-                let lyric_w = match self.pair_lyric_format(scale) {
-                    Ok(format) => self.text.measure(lyric, &format, 4096.0),
-                    Err(_) => fallback(lyric),
-                };
-                title_w.max(lyric_w)
-            }
+        match lines.first() {
+            Some(line) => self.measure_line(line, scale),
+            None => 0.0,
         }
     }
 
@@ -432,11 +424,6 @@ impl Painter {
         scale: f32,
         max_width: f32,
     ) -> Vec<String> {
-        // Rounded so sub-pixel jitter during the width animation does not miss
-        // the cache on every frame. The format choice is a pure function of the
-        // line count, which the joined key already fixes (one line has no
-        // separator), so the key needs no format component.
-        let key = max_width.round() as i32;
         let joined = lines
             .iter()
             .map(|(line, _)| *line)
@@ -444,17 +431,17 @@ impl Painter {
             .join("\u{1}");
         let hit = matches!(
             self.fitted.as_ref(),
-            Some((cached, cached_scale, cached_key, _))
+            Some((cached, cached_scale, cached_width, _))
                 if *cached == joined
                     && (cached_scale - scale).abs() < f32::EPSILON
-                    && *cached_key == key
+                    && (cached_width - max_width).abs() < 0.01
         );
         if !hit {
             let fitted = lines
                 .iter()
                 .map(|(line, format)| self.text.fit(line, format, max_width).to_string())
                 .collect();
-            self.fitted = Some((joined, scale, key, fitted));
+            self.fitted = Some((joined, scale, max_width, fitted));
         }
         self.fitted.as_ref().expect("just filled").3.clone()
     }
@@ -478,8 +465,7 @@ impl Painter {
         self.badge_scale = scale;
     }
 
-    fn glyphs(&mut self, dpi: u32) -> Result<&Glyphs> {
-        let scale = Metrics::new(dpi).scale;
+    fn glyphs(&mut self, scale: f32) -> Result<&Glyphs> {
         let rebuild = match self.glyphs.as_ref() {
             Some(glyphs) => (glyphs.scale - scale).abs() > f32::EPSILON,
             None => true,
@@ -503,18 +489,19 @@ fn draw_scene(scene: &Scene<'_>) -> Result<()> {
     unsafe { target.Clear(Some(&Rgba::TRANSPARENT.to_d2d())) };
 
     draw_pill(target, brush, scene);
-    draw_launcher(target, brush, scene);
+    if scene.content.show_launcher {
+        draw_launcher(target, brush, scene);
+    }
 
     if let Some(audio) = scene.layout.audio.as_ref() {
         draw_cover(target, brush, scene, audio)?;
         draw_slot(target, brush, scene, audio)?;
         if scene.content.show_spectrum && audio.spectrum.width() >= 2.0 {
-            let bands = scene.state.spectrum_bars();
             draw_spectrum(
                 target,
                 brush,
                 audio.spectrum,
-                &bands,
+                scene.spectrum_bars,
                 scene.theme.spectrum,
                 scene.metrics,
                 scene.state.config.media.spectrum_style,
@@ -563,26 +550,15 @@ fn draw_pill(target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, scene: &S
 fn draw_launcher(target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, scene: &Scene<'_>) {
     let rect = scene.layout.launcher;
     let theme = scene.theme;
-    let radius = LAUNCHER_RADIUS * scene.metrics.scale;
-    let open = scene.state.flyout_open;
+    let hovered = scene.hover == Some(Hit::Launcher);
+    let highlighted = scene.state.flyout_open || hovered;
+    let foreground = if highlighted {
+        theme.active
+    } else {
+        theme.foreground
+    };
 
-    // Hover gets a neutral wash, the open state gets *no* fill at all: a filled
-    // highlight reads as a heavy accent-coloured block, which is far too loud on
-    // a transparent bar. The glyph colour carries that state instead.
-    if !open && scene.hover == Some(Hit::Launcher) {
-        canvas::set_brush(brush, theme.hover);
-        unsafe { target.FillRoundedRectangle(&canvas::rounded(rect, radius), brush) };
-    }
-
-    let foreground = if open { theme.active } else { theme.foreground };
-    let span = 16.0 * scene.metrics.scale;
-    let bounds = Rect::new(
-        rect.left + (rect.width() - span) * 0.5,
-        rect.center_y() - span * 0.5,
-        rect.left + (rect.width() + span) * 0.5,
-        rect.center_y() + span * 0.5,
-    );
-    draw_menu_glyph(target, brush, bounds, foreground, scene.metrics.scale);
+    draw_bento_glyph(target, brush, rect, foreground, highlighted);
 
     let todo = &scene.state.config.todo;
     if todo.enabled && todo.show_badge && scene.state.open_tasks > 0 {
@@ -590,25 +566,42 @@ fn draw_launcher(target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, scene
     }
 }
 
-/// The three stacked bars of the launcher icon, drawn as shapes rather than
-/// text so the widget never depends on an icon font being installed.
-fn draw_menu_glyph(
+/// Asymmetric 2×2 rounded squircle bento icon: modern editorial widget-hub
+/// silhouette (tall card + compact tile on opposite diagonals) instead of stiff
+/// stacked horizontal stripes.
+fn draw_bento_glyph(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     bounds: Rect,
     color: Rgba,
-    scale: f32,
+    highlighted: bool,
 ) {
-    let unit = bounds.width() / 16.0;
-    for (top, height, alpha) in [(2.5f32, 3.2f32, 1.0f32), (6.9, 3.2, 0.62), (11.3, 2.2, 0.38)] {
-        let rect = Rect::new(
-            bounds.left + 1.5 * unit,
-            bounds.top + top * scale,
-            bounds.left + 14.5 * unit,
-            bounds.top + (top + height) * scale,
-        );
+    let side = bounds.width().min(bounds.height()) * 0.90;
+    if side <= 2.0 {
+        return;
+    }
+    let x0 = bounds.center_x() - side * 0.5;
+    let y0 = bounds.center_y() - side * 0.5;
+    let gap = (side * 0.14).max(1.6);
+    let col_w = (side - gap) * 0.5;
+    let tall_h = (side - gap) * 0.61;
+    let short_h = (side - gap) * 0.39;
+    let radius = (col_w * 0.42).max(1.4);
+
+    let tiles = [
+        // Top-left tall vertical pill (Todo / hub lead)
+        (Rect::new(x0, y0, x0 + col_w, y0 + tall_h), 1.0f32),
+        // Bottom-left compact squircle
+        (Rect::new(x0, y0 + tall_h + gap, x0 + col_w, y0 + side), if highlighted { 1.0 } else { 0.62 }),
+        // Top-right compact squircle (subtle tonal offset at rest)
+        (Rect::new(x0 + col_w + gap, y0, x0 + side, y0 + short_h), if highlighted { 1.0 } else { 0.62 }),
+        // Bottom-right tall vertical pill
+        (Rect::new(x0 + col_w + gap, y0 + short_h + gap, x0 + side, y0 + side), if highlighted { 1.0 } else { 0.88 }),
+    ];
+
+    for (tile, alpha) in tiles {
         canvas::set_brush(brush, color.with_alpha(color.a * alpha));
-        unsafe { target.FillRoundedRectangle(&canvas::rounded(rect, height * scale * 0.5), brush) };
+        unsafe { target.FillRoundedRectangle(&canvas::rounded(tile, radius), brush) };
     }
 }
 
@@ -626,13 +619,13 @@ fn draw_badge(
         count.to_string()
     };
 
-    let height = 14.0 * scale;
-    let width = (height + text.chars().count() as f32 * 5.0 * scale).max(height);
+    let height = 11.5 * scale;
+    let width = (height + text.chars().count() as f32 * 4.4 * scale).max(height);
     let rect = Rect::new(
-        launcher.right - width + 2.0 * scale,
-        launcher.top - 3.0 * scale,
-        launcher.right + 2.0 * scale,
-        launcher.top - 3.0 * scale + height,
+        launcher.right - width + 3.0 * scale,
+        launcher.top - 2.0 * scale,
+        launcher.right + 3.0 * scale,
+        launcher.top - 2.0 * scale + height,
     );
 
     canvas::set_brush(brush, scene.theme.accent);
@@ -704,85 +697,51 @@ fn draw_cover(
                 )
             };
             unsafe { target.PopLayer() };
+            // Hairline edge keeps bright or dark artwork edges visually crisp
+            // against the taskbar backdrop so top/bottom align with icons.
+            let border = (0.8 * scene.metrics.scale).max(0.75);
+            canvas::set_brush(brush, scene.theme.foreground.with_alpha(0.16));
+            unsafe { target.DrawRoundedRectangle(&shape, brush, border, None) };
         }
         None => {
             canvas::set_brush(brush, scene.theme.accent);
             unsafe { target.FillRoundedRectangle(&shape, brush) };
             draw_quaver(target, brush, rect, scene.theme.on_accent);
+            let border = (0.8 * scene.metrics.scale).max(0.75);
+            canvas::set_brush(brush, scene.theme.foreground.with_alpha(0.16));
+            unsafe { target.DrawRoundedRectangle(&shape, brush, border, None) };
         }
     }
     Ok(())
 }
 
-/// The lyric (with the track line above it in 「歌名+歌词」 mode), or the
-/// transport controls when the pointer is over them.
+/// The single-line lyric, or the transport controls (always when `show_controls`
+/// is set, or on hover in `lyrics` mode).
 fn draw_slot(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     scene: &Scene<'_>,
     audio: &AudioLayout,
 ) -> Result<()> {
-    if scene.hover.is_some_and(Hit::is_audio) {
+    if scene.content.show_controls
+        || (scene.content.show_lyrics && scene.hover.is_some_and(Hit::is_audio))
+    {
         return draw_controls(target, brush, scene);
     }
-    if scene.lines.is_empty() || audio.slot.width() <= 0.0 {
+    if !scene.content.show_lyrics || scene.lines.is_empty() || audio.slot.width() <= 0.0 {
         return Ok(());
     }
-    let slot = audio.slot;
-    match scene.lines {
-        // The historic single line: centred in the whole slot.
-        [(line, dim)] => {
-            draw_slot_line(
-                target,
-                brush,
-                line,
-                *dim,
-                slot,
-                scene.lyric_format,
-                scene.lyric_optical_offset,
-                scene.theme,
-            );
-        }
-        // 「歌名+歌词」: the two lines together occupy exactly the album
-        // cover's height band — the user-facing constraint — centred on the
-        // slot like the cover itself, so the text block lines up with the
-        // artwork. The band is split between the lines in proportion to their
-        // font sizes, which keeps the gap between them tight while leaving
-        // every glyph's ink comfortably inside its own row. Both lines are
-        // left-aligned against the cover. A third line never happens — the
-        // state layer produces at most two — and is dropped rather than
-        // squeezed in.
-        [title, lyric, ..] => {
-            let Some(pair) = &scene.pair else {
-                return Ok(());
-            };
-            let band = scene.metrics.cover();
-            let top = slot.center_y() - band * 0.5;
-            let title_h = band * TITLE_PX / (TITLE_PX + PAIR_LYRIC_PX);
-            let title_rect = Rect::new(slot.left, top, slot.right, top + title_h);
-            let lyric_rect = Rect::new(slot.left, top + title_h, slot.right, top + band);
-            draw_slot_line(
-                target,
-                brush,
-                &title.0,
-                title.1,
-                title_rect,
-                pair.title,
-                pair.title_optical_offset,
-                scene.theme,
-            );
-            draw_slot_line(
-                target,
-                brush,
-                &lyric.0,
-                lyric.1,
-                lyric_rect,
-                pair.lyric,
-                pair.lyric_optical_offset,
-                scene.theme,
-            );
-        }
-        [] => {}
+    if let Some((line, dim)) = scene.lines.first() {
+        draw_slot_line(
+            target,
+            brush,
+            line,
+            *dim,
+            audio.slot,
+            scene.lyric_format,
+            scene.lyric_optical_offset,
+            scene.theme,
+        );
     }
     Ok(())
 }
@@ -808,6 +767,10 @@ fn draw_slot_line(
         theme.foreground
     };
     canvas::set_brush(brush, color);
+    // Clip only horizontally to `rect` so CJK glyphs and Latin ascenders are
+    // never vertically shaved when shifted by `optical_offset` inside a tight
+    // 20 px slot.
+    let clip = Rect::new(rect.left, rect.top - 4.0, rect.right, rect.bottom + 4.0);
     let shifted = Rect::new(
         rect.left,
         rect.top + optical_offset,
@@ -815,14 +778,16 @@ fn draw_slot_line(
         rect.bottom + optical_offset,
     );
     unsafe {
+        target.PushAxisAlignedClip(&canvas::rect_f(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         let _ = target.DrawText(
             &line.encode_utf16().collect::<Vec<u16>>(),
             format,
             &canvas::rect_f(shifted),
             brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+        target.PopAxisAlignedClip();
     }
 }
 
@@ -835,7 +800,6 @@ fn draw_controls(
         return Ok(());
     };
     let state = scene.state;
-    let scale = scene.metrics.scale;
 
     let enabled = |transport: Transport| match transport {
         Transport::Previous => state.media.can_skip_previous,
@@ -849,35 +813,26 @@ fn draw_controls(
         }
     };
     let color = |transport: Transport| {
-        if enabled(transport) {
-            scene.theme.foreground
-        } else {
+        if !enabled(transport) {
             scene.theme.foreground.with_alpha(0.3)
+        } else if scene.hover == Some(Hit::Transport(transport)) {
+            scene.theme.active
+        } else {
+            scene.theme.foreground
         }
     };
 
-    for (transport, rect) in [
-        (Transport::Previous, controls.previous),
-        (Transport::Toggle, controls.toggle),
-        (Transport::Next, controls.next),
-    ] {
-        if scene.hover == Some(Hit::Transport(transport)) {
-            canvas::set_brush(brush, scene.theme.hover);
-            unsafe { target.FillRoundedRectangle(&canvas::rounded(rect, 6.0 * scale), brush) };
-        }
-    }
-
-    let draw_glyph = |geometry: &ID2D1PathGeometry, rect: Rect, tint: Rgba| {
-        // The geometry is authored with its origin at the centre of a 16-unit
-        // box, so one translate puts it on any button.
-        let half = 8.0 * scale;
+    // Each geometry is centered cleanly inside `(0..BUTTON, 0..BUTTON_HEIGHT)` /
+    // `(0..BUTTON_PRIMARY, 0..BUTTON_HEIGHT)`, so translating by `(rect.left,
+    // rect.top)` keeps rounded icons centered with zero hover box fill.
+    let draw_glyph = |geometry: &ID2D1Geometry, rect: Rect, tint: Rgba| {
         let translation = Matrix3x2 {
             M11: 1.0,
             M12: 0.0,
             M21: 0.0,
             M22: 1.0,
-            M31: rect.left + rect.width() * 0.5 - half,
-            M32: rect.center_y() - half,
+            M31: rect.left,
+            M32: rect.top,
         };
         canvas::set_brush(brush, tint);
         unsafe {
@@ -917,24 +872,23 @@ fn draw_spectrum(
     }
     // The band geometry comes from the same constants the layout reserved
     // space with, so the drawn bars fill that space exactly.
+    // Full semicircle ends turn resting bars into crisp circular dots at minimum height.
     let (bar, gap) = crate::layout::spectrum_band(metrics);
-    let radius = (bar * 0.5).min(1.5 * metrics.scale);
+    let radius = bar * 0.5;
     let middle = area.center_y();
+    let travel = (area.height() - bar).max(0.0);
 
     for (index, value) in bands.iter().enumerate() {
         let level = value.clamp(0.0, 1.0);
         let left = area.left + index as f32 * (bar + gap);
-        // Both styles draw the level as a length; only the end it grows from
-        // differs. The floor keeps a silent band as a dot rather than nothing,
-        // so the display does not blink out between beats.
-        let height = (level * area.height()).max(bar * 0.75);
+        let height = bar + level * travel;
         let rect = match style {
             // Standing on the bottom edge, like a level meter.
             beautify_core::config::SpectrumStyle::Bars => {
                 Rect::new(left, area.bottom - height, left + bar, area.bottom)
             }
             // Split about the centre line, so the display pulses upwards and
-            // downwards at once instead of rising from the floor.
+            // downwards at once like a fluid island waveform.
             beautify_core::config::SpectrumStyle::Bounce => Rect::new(
                 left,
                 middle - height * 0.5,
@@ -942,8 +896,7 @@ fn draw_spectrum(
                 middle + height * 0.5,
             ),
         };
-        // Quiet bars stay faint, so the display does not read as stuck noise.
-        canvas::set_brush(brush, color.with_alpha(0.28 + level * 0.72));
+        canvas::set_brush(brush, color.with_alpha(0.24 + level * 0.76));
         unsafe { target.FillRoundedRectangle(&canvas::rounded(rect, radius), brush) };
     }
 }
@@ -986,55 +939,160 @@ fn draw_quaver(
 }
 
 /// Merge several geometries into one path, so the caller fills a single shape.
-fn combine(factory: &ID2D1Factory, parts: &[ID2D1PathGeometry]) -> Result<ID2D1PathGeometry> {
-    let merged = unsafe { factory.CreatePathGeometry()? };
-    let sink = unsafe { merged.Open()? };
-    for part in parts {
-        unsafe { part.Stream(&sink)? };
+/// Build a closed polygon with smooth quadratic Bezier rounded corners so media
+/// play/skip triangles look soft and organic instead of razor-sharp wedges.
+fn rounded_polygon_path(
+    factory: &ID2D1Factory,
+    points: &[(f32, f32)],
+    corner: f32,
+) -> Result<ID2D1PathGeometry> {
+    let path = unsafe { factory.CreatePathGeometry()? };
+    let sink = unsafe { path.Open()? };
+    let n = points.len();
+    for i in 0..n {
+        let prev = points[(i + n - 1) % n];
+        let curr = points[i];
+        let next = points[(i + 1) % n];
+
+        let (dx_in, dy_in) = (prev.0 - curr.0, prev.1 - curr.1);
+        let len_in = (dx_in * dx_in + dy_in * dy_in).sqrt().max(1e-4);
+        let (dx_out, dy_out) = (next.0 - curr.0, next.1 - curr.1);
+        let len_out = (dx_out * dx_out + dy_out * dy_out).sqrt().max(1e-4);
+
+        let trim = corner.min(len_in * 0.42).min(len_out * 0.42);
+        let entry = Vector2 {
+            X: curr.0 + dx_in / len_in * trim,
+            Y: curr.1 + dy_in / len_in * trim,
+        };
+        let exit = Vector2 {
+            X: curr.0 + dx_out / len_out * trim,
+            Y: curr.1 + dy_out / len_out * trim,
+        };
+        let ctrl = Vector2 { X: curr.0, Y: curr.1 };
+
+        unsafe {
+            if i == 0 {
+                sink.BeginFigure(entry, D2D1_FIGURE_BEGIN_FILLED);
+            } else {
+                sink.AddLine(entry);
+            }
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: ctrl,
+                point2: exit,
+            });
+        }
     }
-    unsafe { sink.Close()? };
-    Ok(merged)
+    unsafe {
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+    }
+    Ok(path)
+}
+
+fn pill_capsule(factory: &ID2D1Factory, left: f32, top: f32, width: f32, height: f32) -> Result<ID2D1Geometry> {
+    let shape = canvas::rounded(
+        Rect::new(left, top, left + width, top + height),
+        width * 0.5,
+    );
+    let geom: ID2D1RoundedRectangleGeometry =
+        unsafe { factory.CreateRoundedRectangleGeometry(&shape)? };
+    geom.cast()
+}
+
+fn group_geometries(factory: &ID2D1Factory, parts: &[ID2D1Geometry]) -> Result<ID2D1Geometry> {
+    let raw: Vec<Option<ID2D1Geometry>> = parts.iter().map(|g| Some(g.clone())).collect();
+    let group: ID2D1GeometryGroup =
+        unsafe { factory.CreateGeometryGroup(D2D1_FILL_MODE_WINDING, &raw)? };
+    group.cast()
 }
 
 impl Glyphs {
     fn build(factory: &ID2D1Factory, scale: f32) -> Result<Self> {
         let s = |v: f32| v * scale;
-        let previous_bar = canvas::build_path(
+        let cx = layout::BUTTON * 0.5;
+        let cpx = layout::BUTTON_PRIMARY * 0.5;
+        let cy = layout::BUTTON_HEIGHT * 0.5;
+
+        // Skip Previous / Next: slender pill vertical bar + smooth rounded triangle,
+        // optically balanced inside the 18 × 24 button rect (~14.5 px visual height).
+        let skip_h = 14.5;
+        let bar_w = 2.6;
+        let bar_h = 13.6;
+        let gap = 1.6;
+        let tri_w = 10.6;
+        let total_skip_w = bar_w + gap + tri_w;
+        let skip_left = cx - total_skip_w * 0.5;
+        let skip_top = cy - skip_h * 0.5;
+
+        let previous_bar = pill_capsule(factory, s(skip_left), s(cy - bar_h * 0.5), s(bar_w), s(bar_h))?;
+        let prev_tri_left = skip_left + bar_w + gap;
+        let previous_triangle: ID2D1Geometry = rounded_polygon_path(
             factory,
-            &[(s(4.0), s(3.0)), (s(5.6), s(3.0)), (s(5.6), s(13.0)), (s(4.0), s(13.0))],
-            (0.0, 0.0),
+            &[
+                (s(prev_tri_left + tri_w), s(skip_top)),
+                (s(prev_tri_left + tri_w), s(skip_top + skip_h)),
+                (s(prev_tri_left), s(cy)),
+            ],
+            s(2.4),
+        )?
+        .cast()?;
+
+        let next_tri_left = skip_left;
+        let next_triangle: ID2D1Geometry = rounded_polygon_path(
+            factory,
+            &[
+                (s(next_tri_left), s(skip_top)),
+                (s(next_tri_left), s(skip_top + skip_h)),
+                (s(next_tri_left + tri_w), s(cy)),
+            ],
+            s(2.4),
+        )?
+        .cast()?;
+        let next_bar = pill_capsule(
+            factory,
+            s(next_tri_left + tri_w + gap),
+            s(cy - bar_h * 0.5),
+            s(bar_w),
+            s(bar_h),
         )?;
-        let previous_triangle =
-            canvas::build_path(factory, &[(s(13.0), s(3.4)), (s(13.0), s(12.6)), (s(6.4), s(8.0))], (0.0, 0.0))?;
-        let next_bar = canvas::build_path(
+
+        // Play: plump smooth Apple Music style rounded triangle.
+        let play_h = 16.0;
+        let play_w = 13.8;
+        let play_left = cpx - play_w * 0.44;
+        let play_top = cy - play_h * 0.5;
+        let play: ID2D1Geometry = rounded_polygon_path(
             factory,
-            &[(s(10.4), s(3.0)), (s(12.0), s(3.0)), (s(12.0), s(13.0)), (s(10.4), s(13.0))],
-            (0.0, 0.0),
-        )?;
-        let next_triangle =
-            canvas::build_path(factory, &[(s(3.0), s(3.4)), (s(3.0), s(12.6)), (s(9.6), s(8.0))], (0.0, 0.0))?;
-        let play = canvas::build_path(
+            &[
+                (s(play_left), s(play_top)),
+                (s(play_left + play_w), s(cy)),
+                (s(play_left), s(play_top + play_h)),
+            ],
+            s(2.8),
+        )?
+        .cast()?;
+
+        // Pause: twin slender semicircular-cap pill bars.
+        let pause_h = 15.6;
+        let pause_bar_w = 3.8;
+        let pause_gap = 4.0;
+        let pause_left_x = cpx - (pause_bar_w * 2.0 + pause_gap) * 0.5;
+        let pause_top = cy - pause_h * 0.5;
+        let pause_left = pill_capsule(factory, s(pause_left_x), s(pause_top), s(pause_bar_w), s(pause_h))?;
+        let pause_right = pill_capsule(
             factory,
-            &[(s(4.6), s(3.1)), (s(12.4), s(8.0)), (s(4.6), s(12.9))],
-            (0.0, 0.0),
-        )?;
-        let pause_left = canvas::build_path(
-            factory,
-            &[(s(4.4), s(3.0)), (s(6.8), s(3.0)), (s(6.8), s(13.0)), (s(4.4), s(13.0))],
-            (0.0, 0.0),
-        )?;
-        let pause_right = canvas::build_path(
-            factory,
-            &[(s(9.2), s(3.0)), (s(11.6), s(3.0)), (s(11.6), s(13.0)), (s(9.2), s(13.0))],
-            (0.0, 0.0),
+            s(pause_left_x + pause_bar_w + pause_gap),
+            s(pause_top),
+            s(pause_bar_w),
+            s(pause_h),
         )?;
 
         Ok(Self {
             scale,
-            previous: combine(factory, &[previous_bar, previous_triangle])?,
-            next: combine(factory, &[next_bar, next_triangle])?,
+            previous: group_geometries(factory, &[previous_bar, previous_triangle])?,
+            next: group_geometries(factory, &[next_triangle, next_bar])?,
             play,
-            pause: combine(factory, &[pause_left, pause_right])?,
+            pause: group_geometries(factory, &[pause_left, pause_right])?,
         })
     }
 }
@@ -1062,5 +1120,292 @@ mod tests {
         let converted = canvas::rect_f(source);
         assert_eq!(converted.left, 1.5);
         assert_eq!(converted.bottom, 4.5);
+    }
+
+    #[test]
+    fn rendered_slot_lyric_is_vertically_centred_at_96_and_144_dpi() {
+        use beautify_core::config::{Config, MediaSlotMode, Theme, WidgetColorMode};
+        use beautify_core::model::{MediaSnapshot, PlaybackStatus};
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        for dpi in [96u32, 144] {
+            let mut painter = Painter::new().expect("Direct2D/DirectWrite available");
+            let mut cfg = Config::default();
+            cfg.ui.theme = Theme::Dark;
+            cfg.widget.color_mode = WidgetColorMode::Custom;
+            cfg.widget.foreground = beautify_core::Color::rgb(255, 255, 255);
+            cfg.widget.opacity = 0.0;
+            cfg.media.enabled = true;
+            cfg.media.slot_mode = MediaSlotMode::Lyrics;
+            cfg.media.show_spectrum = false;
+            cfg.todo.enabled = false;
+            cfg.clipboard.enabled = false;
+
+            let mut state = WidgetState::new(cfg);
+            state.media = Arc::new(MediaSnapshot {
+                has_session: true,
+                title: "测试居中标题 - ABC123".into(),
+                artist: String::new(),
+                status: PlaybackStatus::Playing,
+                ..Default::default()
+            });
+
+            let metrics = Metrics::new(dpi);
+            let content = state.content();
+            let limits = state.limits(&metrics);
+            let line = state.display_lines()[0].0.clone();
+            let lyric_w = painter.measure_line(&line, metrics.scale);
+            let bar_w = layout::bar_width(&content, &limits, &metrics, lyric_w, false);
+            let height = (44.0 * metrics.scale).round() as u32;
+            let width = ((bar_w + 2.0 * metrics.inset()).ceil() as u32).max(200);
+            let window = Rect::new(0.0, 0.0, width as f32, height as f32);
+            let lay = layout::layout(window, bar_w, Align::End, &content, &metrics);
+            let slot = lay.audio.unwrap().slot;
+
+            let mut slot_center_delta = f32::MAX;
+            let mut ink_height = 0.0f32;
+            painter
+                .render(
+                    &state,
+                    &[0.0; layout::SPECTRUM_BARS],
+                    (width, height),
+                    dpi,
+                    bar_w,
+                    Align::End,
+                    None,
+                    |pixels, stride| {
+                        let x0 = (slot.left.ceil() as usize).min(width as usize);
+                        let x1 = (slot.right.floor() as usize).min(width as usize);
+                        let y0 = ((slot.top - 4.0).max(0.0).floor() as usize).min(height as usize);
+                        let y1 = ((slot.bottom + 4.0).ceil() as usize).min(height as usize);
+                        let (mut min_y, mut max_y) = (usize::MAX, 0usize);
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let a = pixels[y * stride + x * 4 + 3];
+                                if a > 48 {
+                                    min_y = min_y.min(y);
+                                    max_y = max_y.max(y);
+                                }
+                            }
+                        }
+                        assert!(
+                            min_y <= max_y,
+                            "at {dpi} DPI no visible glyph pixels rendered in slot {slot:?}"
+                        );
+                        ink_height = (max_y - min_y + 1) as f32;
+                        let ink_center = (min_y as f32 + max_y as f32 + 1.0) * 0.5;
+                        slot_center_delta = (ink_center - slot.center_y()).abs();
+                        Ok(())
+                    },
+                )
+                .expect("render succeeds");
+
+            assert!(
+                slot_center_delta <= 1.25 * metrics.scale,
+                "at {dpi} DPI slot glyph ink deviated from center by {slot_center_delta}px (slot center {})",
+                slot.center_y()
+            );
+            assert!(
+                ink_height >= slot.height() * 0.52,
+                "at {dpi} DPI lyric ink height {ink_height}px looked too faint for {}px row",
+                slot.height()
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_cover_and_controls_render_clean_proportions_without_hover_box() {
+        use beautify_core::config::{Config, MediaSlotMode, Theme, WidgetColorMode};
+        use beautify_core::model::{MediaSnapshot, PlaybackStatus};
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let mut painter = Painter::new().expect("Direct2D/DirectWrite available");
+        let mut cfg = Config::default();
+        cfg.ui.theme = Theme::Dark;
+        cfg.ui.accent = beautify_core::Color::rgb(0x4C, 0xAF, 0x50);
+        cfg.widget.color_mode = WidgetColorMode::Custom;
+        cfg.widget.foreground = beautify_core::Color::rgb(0xFF, 0xFF, 0xFF);
+        cfg.widget.opacity = 0.0;
+        cfg.widget.scale = 1.0;
+        cfg.media.enabled = true;
+        cfg.media.slot_mode = MediaSlotMode::Controls;
+        cfg.media.show_spectrum = true;
+        cfg.todo.enabled = true;
+        cfg.todo.show_badge = false;
+
+        let mut state = WidgetState::new(cfg);
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            title: "Song".into(),
+            status: PlaybackStatus::Playing,
+            can_pause: true,
+            can_skip_previous: true,
+            can_skip_next: true,
+            ..Default::default()
+        });
+
+        // Simulate 125% DPI (120) desktop where SM_CXSMICON = 20px and taskbar = 48px.
+        let metrics = Metrics::adaptive(120, Some(20.0), Some(48), state.config.widget.scale);
+        let content = state.content();
+        let limits = state.limits(&metrics);
+        let bar_w = layout::bar_width(&content, &limits, &metrics, 0.0, false);
+        let width = ((bar_w + 2.0 * metrics.inset()).ceil() as u32).max(200);
+        let height = 48u32;
+        let window = Rect::new(0.0, 0.0, width as f32, height as f32);
+        let lay = layout::layout(window, bar_w, Align::End, &content, &metrics);
+        let controls = lay.controls(&metrics).unwrap();
+        let cover = lay.audio.unwrap().cover;
+
+        let y_span = |pixels: &[u8], stride: usize, r: Rect| -> (usize, usize) {
+            let x0 = (r.left.floor() as usize).min(width as usize);
+            let x1 = (r.right.ceil() as usize).min(width as usize);
+            let (mut min_y, mut max_y) = (usize::MAX, 0usize);
+            for y in 0..height as usize {
+                for x in x0..x1 {
+                    let a = pixels[y * stride + x * 4 + 3];
+                    if a > 32 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (min_y, max_y)
+        };
+
+        painter
+            .render_with_metrics(
+                &state,
+                &[1.0; layout::SPECTRUM_BARS],
+                (width, height),
+                &metrics,
+                bar_w,
+                Align::End,
+                Some(Hit::Launcher),
+                |pixels, stride| {
+                    let l_span = y_span(pixels, stride, lay.launcher);
+                    let c_span = y_span(pixels, stride, cover);
+                    let p_span = y_span(pixels, stride, controls.previous);
+                    let t_span = y_span(pixels, stride, controls.toggle);
+                    let n_span = y_span(pixels, stride, controls.next);
+                    let c_h = c_span.1 - c_span.0 + 1;
+                    let l_h = l_span.1 - l_span.0 + 1;
+                    let p_h = p_span.1 - p_span.0 + 1;
+                    let t_h = t_span.1 - t_span.0 + 1;
+                    let n_h = n_span.1 - n_span.0 + 1;
+
+                    // Cover fills the full ~28px adaptive artwork height; Bento
+                    // launcher & rounded controls stay optically smaller and centered
+                    // inside the same horizontal band so Cover stands out cleanly.
+                    assert!((c_h as i32 - 28).abs() <= 1, "cover height {c_h}");
+                    assert!(l_h >= 21 && l_h <= c_h, "bento launcher height {l_h}");
+                    assert!(p_h >= 15 && p_h < c_h, "previous height {p_h}");
+                    assert!(t_h >= 16 && t_h < c_h, "toggle height {t_h}");
+                    assert!(n_h >= 15 && n_h < c_h, "next height {n_h}");
+
+                    let center = |span: (usize, usize)| (span.0 as f32 + span.1 as f32 + 1.0) * 0.5;
+                    let c_mid = center(c_span);
+                    assert!((center(l_span) - c_mid).abs() <= 1.2);
+                    assert!((center(t_span) - c_mid).abs() <= 1.2);
+                    assert!((center(p_span) - c_mid).abs() <= 1.2);
+
+                    // Hovering Launcher illuminates its bento tiles without drawing
+                    // a grey rectangle backdrop in the center gap.
+                    let gap_x = lay.launcher.center_x() as usize;
+                    let gap_y = lay.launcher.center_y() as usize;
+                    let gap_alpha = pixels[gap_y * stride + gap_x * 4 + 3];
+                    assert!(
+                        gap_alpha <= 2,
+                        "hovered launcher must have zero transparent box fill, got alpha {gap_alpha}"
+                    );
+                    Ok(())
+                },
+            )
+            .expect("render succeeds");
+    }
+
+    #[test]
+    fn fit_batch_ignores_stale_integer_bucket_and_expanding_frame_keeps_full_text() {
+        use beautify_core::config::MediaSlotMode;
+        use beautify_core::model::{LyricLine, Lyrics, MediaSnapshot, PlaybackStatus};
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut painter = Painter::new().expect("Direct2D/DirectWrite available");
+        let scale = 1.158_f32;
+        let sample = "想不起当年模样";
+        let lyric_format = painter.lyric_format(scale).expect("lyric format");
+        let exact_w = painter.measure_line(sample, scale);
+
+        // Step 1: Fit at a width that forces truncation (`exact_w - 0.4`) and verify
+        // growing to `exact_w` (within the same rounded integer bucket) does not
+        // return the stale truncated string.
+        let slightly_short = exact_w - 0.4;
+        let first = painter.fit_batch(&[(sample, &lyric_format)], scale, slightly_short);
+        assert!(
+            first[0].ends_with('…'),
+            "materially shorter width must truncate, got {:?}",
+            first[0]
+        );
+        let exact = painter.fit_batch(&[(sample, &lyric_format)], scale, exact_w);
+        assert_eq!(
+            exact[0], sample,
+            "growing across sub-pixel threshold must invalidate truncated cache"
+        );
+
+        // Step 2: While bar_width expands toward target_width, render_frame fits
+        // against target_width instead of prematurely adding `…`.
+        let mut cfg = beautify_core::Config::default();
+        cfg.media.enabled = true;
+        cfg.media.slot_mode = MediaSlotMode::Lyrics;
+        let mut state = WidgetState::new(cfg);
+        state.lyrics = Arc::new(Lyrics {
+            lines: vec![LyricLine {
+                time_ms: 0,
+                text: sample.into(),
+            }],
+            ..Default::default()
+        });
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            status: PlaybackStatus::Playing,
+            ..Default::default()
+        });
+        state.lyric_index = Some(0);
+
+        let metrics = Metrics::adaptive(120, Some(20.0), Some(48), 1.0);
+        let content = state.content();
+        let limits = state.limits(&metrics);
+        let lyric_w = painter.measure_line(sample, metrics.scale);
+        let target_w = layout::bar_width(&content, &limits, &metrics, lyric_w, false);
+        let mid_w = target_w - 30.0;
+        let width = ((target_w + 2.0 * metrics.inset()).ceil() as u32).max(200);
+        let height = 48u32;
+
+        painter
+            .render_frame(
+                &state,
+                &[0.0; layout::SPECTRUM_BARS],
+                (width, height),
+                &metrics,
+                mid_w,
+                target_w,
+                Align::End,
+                None,
+                |_, _| Ok(()),
+            )
+            .expect("render_frame succeeds");
+
+        let cached_line = &painter.fitted.as_ref().expect("fitted line cached").3[0];
+        assert_eq!(
+            cached_line, sample,
+            "mid-animation frame must fit to target_width without transient ellipsis"
+        );
     }
 }

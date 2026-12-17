@@ -19,13 +19,45 @@ use std::sync::Arc;
 use beautify_flyout::{ClipFilter, ClipKind, ClipRow, Host, Panel, Tab, TodoRow};
 use beautify_todo::{TaskFilter, TaskPatch};
 use parking_lot::Mutex;
-use tauri::{AppHandle, Manager};
-
+use crate::host::AppContext;
 use crate::state::AppState;
 
+/// Whether a given flyout tab is allowed under the current configuration.
+pub fn is_tab_enabled(
+    config: &beautify_core::Config,
+    tab: beautify_core::model::FlyoutTab,
+) -> bool {
+    config.widget.enabled
+        && match tab {
+            beautify_core::model::FlyoutTab::Todo => config.todo.enabled,
+            beautify_core::model::FlyoutTab::Clipboard => config.clipboard.enabled,
+        }
+}
+
+/// Resolve the active flyout tab onto an enabled tab, or `None` if neither is active.
+pub fn resolve_tab(
+    config: &beautify_core::Config,
+    preferred: beautify_core::model::FlyoutTab,
+) -> Option<beautify_core::model::FlyoutTab> {
+    use beautify_core::model::FlyoutTab;
+    if is_tab_enabled(config, preferred) {
+        Some(preferred)
+    } else if is_tab_enabled(config, FlyoutTab::Todo) {
+        Some(FlyoutTab::Todo)
+    } else if is_tab_enabled(config, FlyoutTab::Clipboard) {
+        Some(FlyoutTab::Clipboard)
+    } else {
+        None
+    }
+}
+
 /// Build (once) and show the panel.
-pub fn show(app: &AppHandle, tab: beautify_core::model::FlyoutTab) {
-    let state = app.state::<Arc<AppState>>();
+pub fn show(app: &AppContext, tab: beautify_core::model::FlyoutTab) {
+    let state = app.state();
+    let config = state.config.get();
+    if !is_tab_enabled(&config, tab) {
+        return;
+    }
     *state.flyout_tab.write() = tab;
 
     let mut panel = state.flyout_panel.lock();
@@ -36,9 +68,8 @@ pub fn show(app: &AppHandle, tab: beautify_core::model::FlyoutTab) {
         }))
     });
 
-    let config = state.config.get();
     let logical = (config.widget.flyout_width, config.widget.flyout_height);
-    let bar = crate::win::bar_rect(app, &config);
+    let bar = crate::win::bar_rect(state, &config);
     // Scale first, then place: the flip and the screen clamp compare the panel's
     // real height against the monitor edge, and the panel is created in physical
     // pixels while the config is in logical ones.
@@ -53,8 +84,8 @@ pub fn show(app: &AppHandle, tab: beautify_core::model::FlyoutTab) {
 }
 
 /// Take the panel down.
-pub fn hide(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
+pub fn hide(app: &AppContext) {
+    let state = app.state();
     let guard = state.flyout_panel.lock();
     if let Some(panel) = guard.as_ref() {
         panel.hide();
@@ -66,23 +97,47 @@ pub fn hide(app: &AppHandle) {
 }
 
 /// Tell the panel its data changed, if it is up.
-pub fn refresh(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
+pub fn refresh(app: &AppContext) {
+    let state = app.state();
     let guard = state.flyout_panel.lock();
     if let Some(panel) = guard.as_ref() {
         panel.refresh();
     }
 }
 
+/// Sync open flyout visibility and active tab against the latest config.
+pub fn sync_with_config(app: &AppContext, config: &beautify_core::Config) {
+    let state = app.state();
+    let current = *state.flyout_tab.read();
+    match resolve_tab(config, current) {
+        Some(next) => {
+            if next != current {
+                *state.flyout_tab.write() = next;
+            }
+            if state.flyout_visible.load(std::sync::atomic::Ordering::Acquire) {
+                let logical = (config.widget.flyout_width, config.widget.flyout_height);
+                let bar = crate::win::bar_rect(state, config);
+                let (width, height) = beautify_flyout::scaled_size(bar.left, bar.top, logical);
+                let (x, y) = crate::win::flyout_position(config, bar, (width, height));
+                let guard = state.flyout_panel.lock();
+                if let Some(panel) = guard.as_ref() {
+                    panel.reposition(x, y, width, height);
+                }
+            }
+        }
+        None => hide(app),
+    }
+}
+
 struct FlyoutHost {
-    app: AppHandle,
+    app: AppContext,
     /// Entry id to image fingerprint, filled in as rows are asked about.
     fingerprints: Mutex<HashMap<i64, u64>>,
 }
 
 impl FlyoutHost {
-    fn state(&self) -> tauri::State<'_, Arc<AppState>> {
-        self.app.state::<Arc<AppState>>()
+    fn state(&self) -> &Arc<AppState> {
+        self.app.state()
     }
 
     /// The fingerprint of a stored image, decoding it only once.
@@ -97,17 +152,18 @@ impl FlyoutHost {
     }
 }
 
-/// Decode a stored `.bmp` into a shot.
-///
-/// The store writes a real BMP file — a 14-byte `BITMAPFILEHEADER` in front of a
-/// `CF_DIB` — so the decoding is the DIB path with the header stepped over.
+/// Decode a stored `.png` or legacy `.bmp` clip into a shot.
 fn shot_from_file(path: &str) -> Option<beautify_snip::Shot> {
     let bytes = std::fs::read(path).ok()?;
-    let dib = bytes
-        .strip_prefix(b"BM")
-        .filter(|_| bytes.len() > 14)
-        .map(|_| &bytes[14..])?;
-    beautify_snip::Shot::from_dib(dib)
+    if bytes.starts_with(b"BM") && bytes.len() > 14 {
+        return beautify_snip::Shot::from_dib(&bytes[14..]);
+    }
+    let (width, height, bgra) = beautify_clipboard::image::decode_image_bytes_to_bgra(&bytes)?;
+    Some(beautify_snip::Shot {
+        width,
+        height,
+        bgra,
+    })
 }
 
 impl Host for FlyoutHost {
@@ -133,6 +189,7 @@ impl Host for FlyoutHost {
                 return Vec::new();
             }
         };
+        let has_pins = !beautify_snip::pinned_images().is_empty();
         let now = beautify_clipboard::store::now_millis();
         entries
             .into_iter()
@@ -171,7 +228,7 @@ impl Host for FlyoutHost {
                 // The detail after the time is whatever a reader would use to
                 // tell two entries of this kind apart.
                 let meta = match entry.kind {
-                    Kind::Image => format!("{when} · {}", human_bytes(entry.bytes)),
+                    Kind::Image => format!("{when} · {}", beautify_core::human_bytes(entry.bytes.max(0) as u64)),
                     Kind::Files => format!(
                         "{when} · {} 个文件",
                         entry.text.lines().filter(|line| !line.trim().is_empty()).count()
@@ -179,7 +236,8 @@ impl Host for FlyoutHost {
                     Kind::Link => format!("{when} · {}", link_host(&entry.text)),
                     Kind::Text => format!("{when} · {} 字符", entry.text.chars().count()),
                 };
-                let pinned_to_screen = entry.kind == Kind::Image
+                let pinned_to_screen = has_pins
+                    && entry.kind == Kind::Image
                     && self
                         .fingerprint(entry.id, &entry.image_path)
                         .is_some_and(beautify_snip::is_pinned);
@@ -376,6 +434,15 @@ impl Host for FlyoutHost {
         }
     }
 
+    fn enabled_tabs(&self) -> (bool, bool) {
+        self.state().config.read(|c| {
+            (
+                c.widget.enabled && c.todo.enabled,
+                c.widget.enabled && c.clipboard.enabled,
+            )
+        })
+    }
+
     fn remember_tab(&self, tab: Tab) {
         let state = self.state();
         *state.flyout_tab.write() = match tab {
@@ -406,6 +473,19 @@ impl Host for FlyoutHost {
             .flyout_visible
             .store(false, std::sync::atomic::Ordering::Release);
         self.state().widget.set_flyout_open(false);
+    }
+
+    fn copy_text(&self, text: &str) {
+        let _ = beautify_clipboard::writeback::put(
+            windows::Win32::Foundation::HWND::default(),
+            beautify_clipboard::store::ClipKind::Text,
+            text,
+            "",
+        );
+    }
+
+    fn paste_text(&self) -> Option<String> {
+        beautify_clipboard::capture::clipboard_text()
     }
 }
 
@@ -453,22 +533,6 @@ fn link_host(text: &str) -> String {
     }
 }
 
-/// Bytes as something a person reads.
-fn human_bytes(bytes: i64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes.max(0) as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{} {}", bytes.max(0), UNITS[0])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,8 +551,28 @@ mod tests {
 
     #[test]
     fn sizes_read_the_way_people_write_them() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(2048), "2.0 KB");
-        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(beautify_core::human_bytes(0), "0 B");
+        assert_eq!(beautify_core::human_bytes(2048), "2.0 KB");
+        assert_eq!(beautify_core::human_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn resolve_tab_skips_disabled_modules_and_respects_widget_master_switch() {
+        use beautify_core::model::FlyoutTab;
+        let mut cfg = beautify_core::Config::default();
+        cfg.widget.enabled = true;
+        cfg.todo.enabled = false;
+        cfg.clipboard.enabled = true;
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), Some(FlyoutTab::Clipboard));
+        assert!(!is_tab_enabled(&cfg, FlyoutTab::Todo));
+        assert!(is_tab_enabled(&cfg, FlyoutTab::Clipboard));
+
+        cfg.todo.enabled = true;
+        cfg.clipboard.enabled = false;
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::Clipboard), Some(FlyoutTab::Todo));
+
+        cfg.widget.enabled = false;
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), None);
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::Clipboard), None);
     }
 }

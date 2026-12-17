@@ -6,12 +6,14 @@
 //! opens the database and reports health.
 
 use beautify_core::config::Config;
+use beautify_core::event::{Event, EventBus};
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use beautify_core::paths;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
 /// Priority buckets shown as coloured dots in the UI.
@@ -121,6 +123,9 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 pub struct TaskStore {
     conn: Mutex<Connection>,
+    carry_over_enabled: AtomicBool,
+    last_day_key: AtomicI64,
+    bus: RwLock<Option<EventBus>>,
 }
 
 /// Which slice of the list to fetch.
@@ -152,6 +157,9 @@ impl TaskStore {
         Self::prepare(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            carry_over_enabled: AtomicBool::new(false),
+            last_day_key: AtomicI64::new(local_day_key(now_millis(), local_utc_offset_millis())),
+            bus: RwLock::new(None),
         })
     }
 
@@ -160,10 +168,42 @@ impl TaskStore {
         Self::prepare(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            carry_over_enabled: AtomicBool::new(false),
+            last_day_key: AtomicI64::new(local_day_key(now_millis(), local_utc_offset_millis())),
+            bus: RwLock::new(None),
         })
     }
 
+    pub fn configure_rollover(&self, enabled: bool, bus: Option<EventBus>) {
+        self.carry_over_enabled.store(enabled, Ordering::Release);
+        *self.bus.write() = bus;
+        self.last_day_key.store(
+            local_day_key(now_millis(), local_utc_offset_millis()),
+            Ordering::Release,
+        );
+    }
+
+    pub fn set_carry_over(&self, enabled: bool) {
+        self.carry_over_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Carry unfinished backlog items into today when the local calendar day advances.
+    pub fn rollover_if_day_changed(&self, day_key: i64) -> Result<u32> {
+        let prev = self.last_day_key.swap(day_key, Ordering::AcqRel);
+        if day_key <= prev || !self.carry_over_enabled.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let moved = self.carry_over()?;
+        if moved > 0 {
+            if let Some(bus) = self.bus.read().clone() {
+                bus.publish(&Event::TodoChanged);
+            }
+        }
+        Ok(moved)
+    }
+
     fn prepare(conn: &Connection) -> Result<()> {
+        conn.busy_timeout(std::time::Duration::from_millis(3000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
@@ -235,6 +275,11 @@ impl TaskStore {
     }
 
     pub fn list(&self, filter: TaskFilter) -> Result<Vec<Task>> {
+        if matches!(filter, TaskFilter::Today | TaskFilter::TodayAll) {
+            let today = local_day_key(now_millis(), local_utc_offset_millis());
+            let _ = self.rollover_if_day_changed(today);
+        }
+
         /// Shared column list; every variant returns the same shape.
         const COLUMNS: &str = "id, title, note, done, priority, due_at, list, position, created_at, completed_at";
 
@@ -480,10 +525,12 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
 }
 
 pub fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    beautify_core::now_millis()
+}
+
+pub fn local_day_key(now_ms: i64, local_offset_ms: i64) -> i64 {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    (now_ms + local_offset_ms).div_euclid(DAY)
 }
 
 /// Unix millis for the last instant of today, local time.
@@ -510,8 +557,13 @@ fn local_utc_offset_millis() -> i64 {
         if result == 0xFFFF_FFFF {
             return 0;
         }
-        // `Bias` is minutes *west* of UTC, so negate it.
-        -(tz.Bias as i64) * 60_000
+        // Account for StandardBias (1) / DaylightBias (2) alongside base Bias.
+        let bias = match result {
+            1 => tz.Bias.saturating_add(tz.StandardBias),
+            2 => tz.Bias.saturating_add(tz.DaylightBias),
+            _ => tz.Bias,
+        };
+        -(bias as i64) * 60_000
     }
 }
 
@@ -527,8 +579,9 @@ fn local_utc_offset_millis() -> i64 {
 /// Owns the shared [`TaskStore`] for the host process.
 pub struct TodoModule {
     store: parking_lot::RwLock<Option<Arc<TaskStore>>>,
-    enabled: std::sync::atomic::AtomicBool,
-    carry_over: std::sync::atomic::AtomicBool,
+    bus: RwLock<Option<EventBus>>,
+    enabled: AtomicBool,
+    carry_over: AtomicBool,
 }
 
 impl Default for TodoModule {
@@ -539,9 +592,9 @@ impl Default for TodoModule {
 
 impl TodoModule {
     pub fn new() -> Self {
-        use std::sync::atomic::AtomicBool;
         Self {
             store: parking_lot::RwLock::new(None),
+            bus: RwLock::new(None),
             enabled: AtomicBool::new(false),
             carry_over: AtomicBool::new(true),
         }
@@ -554,6 +607,10 @@ impl TodoModule {
             return Some(existing);
         }
         let opened = Arc::new(TaskStore::open(&paths::database_path()).ok()?);
+        opened.configure_rollover(
+            self.carry_over.load(Ordering::Acquire),
+            self.bus.read().clone(),
+        );
         *self.store.write() = Some(Arc::clone(&opened));
         Some(opened)
     }
@@ -565,22 +622,21 @@ impl Module for TodoModule {
     }
 
     fn is_enabled(&self, config: &Config) -> bool {
-        config.todo.enabled
+        config.widget.enabled && config.todo.enabled
     }
 
     fn start(&self, ctx: ModuleContext) -> ModuleResult {
-        use std::sync::atomic::Ordering;
         let cfg = ctx.config.get();
+        *self.bus.write() = Some(ctx.bus.clone());
         self.enabled.store(cfg.todo.enabled, Ordering::Release);
         self.carry_over.store(cfg.todo.carry_over, Ordering::Release);
-        // The registry re-runs start() when a config change re-enables the
-        // module. Reopening the store then would drop the live one, and
-        // carry-over moving tasks twice is worse than skipping it.
         let mut guard = self.store.write();
-        if guard.is_some() {
+        if let Some(existing) = guard.as_ref() {
+            existing.configure_rollover(cfg.todo.carry_over, Some(ctx.bus.clone()));
             return Ok(());
         }
         let store = Arc::new(TaskStore::open(&paths::database_path())?);
+        store.configure_rollover(cfg.todo.carry_over, Some(ctx.bus.clone()));
         if cfg.todo.carry_over {
             let moved = store.carry_over()?;
             if moved > 0 {
@@ -592,12 +648,15 @@ impl Module for TodoModule {
     }
 
     fn apply(&self, config: &Config) -> ModuleResult {
-        use std::sync::atomic::Ordering;
         self.enabled.store(config.todo.enabled, Ordering::Release);
         self.carry_over
             .store(config.todo.carry_over, Ordering::Release);
-        if self.store.read().is_none() && config.todo.enabled {
-            *self.store.write() = Some(Arc::new(TaskStore::open(&paths::database_path())?));
+        if let Some(existing) = self.store.read().as_ref() {
+            existing.set_carry_over(config.todo.carry_over);
+        } else if config.todo.enabled {
+            let opened = Arc::new(TaskStore::open(&paths::database_path())?);
+            opened.configure_rollover(config.todo.carry_over, self.bus.read().clone());
+            *self.store.write() = Some(opened);
         }
         Ok(())
     }
@@ -766,5 +825,30 @@ mod tests {
         let now = now_millis();
         assert!(end > now);
         assert!(end - now <= 24 * 60 * 60 * 1000);
+    }
+
+    #[test]
+    fn midnight_rollover_carries_over_backlog_tasks_once_per_day() {
+        let store = TaskStore::open_in_memory().unwrap();
+        store.configure_rollover(true, None);
+        store.create("昨天遗留", "inbox").unwrap();
+        assert_eq!(store.list(TaskFilter::Today).unwrap().len(), 1);
+        // Simulate advancing past local midnight.
+        let today = local_day_key(now_millis(), local_utc_offset_millis());
+        let moved = store.rollover_if_day_changed(today + 1).unwrap();
+        assert_eq!(moved, 1);
+        // Calling again on the same day key does nothing.
+        assert_eq!(store.rollover_if_day_changed(today + 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn widget_master_switch_gates_todo_module() {
+        let m = TodoModule::new();
+        let mut cfg = Config::default();
+        cfg.widget.enabled = false;
+        cfg.todo.enabled = true;
+        assert!(!m.is_enabled(&cfg));
+        cfg.widget.enabled = true;
+        assert!(m.is_enabled(&cfg));
     }
 }

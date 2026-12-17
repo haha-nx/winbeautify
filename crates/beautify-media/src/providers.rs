@@ -174,14 +174,23 @@ fn clean_title(title: &str) -> String {
     // part of the title. Only a tail that carries one of the known annotation
     // words is stripped, so a genuine two-part title survives; the raw-title
     // retry catches whatever this misses.
-    const ANNOTATIONS: [&str; 16] = [
-        "mv", "official", "live", "remaster", "version", "lyrics", "lyric", "video", "audio",
-        "hd", "4k", "cover", "instrumental", "字幕", "伴奏", "翻唱",
+    const ASCII_ANNOTATIONS: [&str; 13] = [
+        "mv", "official", "live", "remaster", "remastered", "version", "lyrics", "lyric", "video",
+        "audio", "hd", "4k", "cover",
     ];
+    const EXTRA_ASCII_ANNOTATIONS: [&str; 1] = ["instrumental"];
+    const CJK_ANNOTATIONS: [&str; 3] = ["字幕", "伴奏", "翻唱"];
     for dash in [" - ", " – ", " — ", " － "] {
         if let Some((head, tail)) = out.split_once(dash) {
             let tail_lower = tail.to_lowercase();
-            if ANNOTATIONS.iter().any(|kw| tail_lower.contains(kw)) {
+            let has_cjk = CJK_ANNOTATIONS.iter().any(|kw| tail_lower.contains(kw));
+            let has_word = tail_lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| {
+                    !w.is_empty()
+                        && (ASCII_ANNOTATIONS.contains(&w) || EXTRA_ASCII_ANNOTATIONS.contains(&w))
+                });
+            if has_cjk || has_word {
                 out = head.to_string();
             }
         }
@@ -665,6 +674,9 @@ mod tests {
         assert_eq!(clean_title("爱 - Love"), "爱 - Love");
         // Everything stripped degenerates back to the raw title.
         assert_eq!(clean_title("(())"), "(())");
+        // Annotation words embedded inside real words must not strip legitimate titles.
+        assert_eq!(clean_title("Discovery - Recovery"), "Discovery - Recovery");
+        assert_eq!(clean_title("Night - Alive Forever"), "Night - Alive Forever");
     }
 
     #[test]

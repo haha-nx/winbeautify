@@ -29,9 +29,9 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapCacheOnLoad, WICBitmapLockRead,
 };
 
-use beautify_widget::canvas::{Canvas, TextEngine};
-use beautify_widget::layout::Rect;
-use beautify_widget::theme::Rgba;
+use beautify_ui::canvas::{Canvas, TextEngine};
+use beautify_ui::theme::Rgba;
+use beautify_ui::Rect;
 
 use crate::layout::{self, Lines, Metrics, Panel};
 
@@ -86,7 +86,7 @@ impl Painter {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             Ok(Self {
                 d2d,
-                wic: beautify_widget::images::create_wic_factory()?,
+                wic: beautify_ui::images::create_wic_factory()?,
                 text: TextEngine::new()?,
                 frame: None,
             })

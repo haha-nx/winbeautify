@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -45,28 +45,36 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
     VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SWP_NOZORDER, SW_SHOW,
-    SW_SHOWMINIMIZED, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    ASFW_ANY, CW_USEDEFAULT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, WINDOW_EX_STYLE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use beautify_core::config::Config;
-use beautify_widget::scrollbar::ScrollDrag;
+use beautify_ui::scrollbar::ScrollDrag;
 
 use crate::access::{self, Value};
 use crate::controls;
@@ -82,6 +90,8 @@ use beautify_core::hotkey::Modifiers;
 pub const WM_APP_REFRESH: u32 = WM_APP + 81;
 /// Posted to close the window from another thread.
 pub const WM_APP_CLOSE: u32 = WM_APP + 82;
+/// Posted to restore and bring an already-open window to the front on its UI thread.
+pub const WM_APP_RAISE: u32 = WM_APP + 83;
 
 /// The class name, so other code can find the window.
 pub const CLASS_NAME: PCWSTR = w!("WinBeautify.Settings");
@@ -216,8 +226,8 @@ impl SettingsWindow {
     /// Show a window that already exists and put it in front.
     fn raise(&self, hwnd: HWND) {
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            let _ = ShowWindow(hwnd, restore_show_command(IsIconic(hwnd).as_bool()));
+            let _ = PostMessageW(Some(hwnd), WM_APP_RAISE, WPARAM(0), LPARAM(0));
             let _ = PostMessageW(Some(hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
         }
     }
@@ -440,18 +450,80 @@ impl Window {
         }
 
         if let Some(painter) = self.painter.as_mut() {
-            if let Err(e) = painter.render(
+            let res = painter.render(
                 &layout,
                 &self.metrics,
                 &self.palette,
                 &self.config,
                 &self.interaction,
                 &self.status,
-            ) {
-                tracing::warn!("settings repaint failed: {e}");
+            );
+            if let Err(e) = res {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    painter.detach();
+                    if painter.attach(self.hwnd, width, height).is_ok() {
+                        if let Err(retry_err) = painter.render(
+                            &layout,
+                            &self.metrics,
+                            &self.palette,
+                            &self.config,
+                            &self.interaction,
+                            &self.status,
+                        ) {
+                            tracing::warn!("settings repaint recovery failed: {retry_err}");
+                        }
+                    }
+                } else {
+                    tracing::warn!("settings repaint failed: {e}");
+                }
             }
         }
         self.layout = Some(layout);
+    }
+
+    fn place_ime(&self) {
+        let Some(row_index) = self.interaction.focused_row else {
+            return;
+        };
+        let Some(row) = self.row(row_index) else {
+            return;
+        };
+        let rect = row.control;
+        let typed = self
+            .painter
+            .as_ref()
+            .and_then(|p| {
+                p.text
+                    .format(self.metrics.label_size(), DWRITE_FONT_WEIGHT_NORMAL)
+                    .ok()
+                    .map(|fmt| p.text.measure(&self.interaction.editing, &fmt, rect.width()))
+            })
+            .unwrap_or(0.0)
+            .min(rect.width());
+        let at = POINT {
+            x: (rect.left + typed) as i32,
+            y: rect.bottom as i32,
+        };
+        unsafe {
+            let himc = ImmGetContext(self.hwnd);
+            if himc.is_invalid() {
+                return;
+            }
+            let composition = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: at,
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCompositionWindow(himc, &composition);
+            let candidate = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: at,
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCandidateWindow(himc, &candidate);
+            let _ = ImmReleaseContext(self.hwnd, himc);
+        }
     }
 
     /// The row index under a point, if any.
@@ -777,7 +849,7 @@ impl Window {
             }
             (Kind::Slider(slider), controls::Part::SliderTrack) => {
                 if let Some(fraction) = parts.slider_fraction(x) {
-                    let value = slider.min + (slider.max - slider.min) * fraction as f64;
+                    let value = snap_slider_value(slider, fraction);
                     self.drag_row = Some(row_index);
                     self.interaction.dragging_row = Some(row_index);
                     unsafe {
@@ -838,10 +910,14 @@ impl Window {
         let Some(fraction) = parts.slider_fraction(x) else {
             return;
         };
-        let raw = slider.min + (slider.max - slider.min) * fraction as f64;
-        // Snap to the step, so the read-out shows the value that will be stored.
-        let steps = ((raw - slider.min) / slider.step).round();
-        let value = (slider.min + steps * slider.step).clamp(slider.min, slider.max);
+        let value = snap_slider_value(slider, fraction);
+        if let Some(current) =
+            access::read(&self.config, row.field.path).and_then(|v| v.as_number())
+        {
+            if (current - value).abs() < 1e-6 {
+                return;
+            }
+        }
         self.preview_value(row_index, Value::Float(value));
     }
 
@@ -1100,6 +1176,7 @@ impl Window {
         self.commit_edit();
         self.interaction.focused_row = Some(row_index);
         self.interaction.editing = current;
+        self.place_ime();
         self.repaint();
     }
 
@@ -1367,6 +1444,7 @@ impl Window {
             return;
         }
         self.interaction.editing.push(ch);
+        self.place_ime();
         self.repaint();
     }
 
@@ -1577,6 +1655,10 @@ impl Window {
                 self.scroll_by(notches);
                 Some(LRESULT(0))
             }
+            WM_IME_STARTCOMPOSITION => {
+                self.place_ime();
+                None
+            }
             WM_KEYDOWN => {
                 let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -1591,6 +1673,10 @@ impl Window {
             }
             WM_APP_REFRESH => {
                 self.refresh();
+                Some(LRESULT(0))
+            }
+            WM_APP_RAISE => {
+                bring_to_front(self.hwnd);
                 Some(LRESULT(0))
             }
             WM_APP_CLOSE | WM_CLOSE => {
@@ -1685,7 +1771,7 @@ fn run(
             std::mem::size_of::<i32>() as u32,
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        bring_to_front(hwnd);
     }
 
     let mut message = MSG::default();
@@ -1738,6 +1824,64 @@ fn clamp_maximised_to_work_area(hwnd: HWND, lparam: LPARAM) {
     let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
     if !params.is_null() {
         unsafe { (*params).rgrc[0] = work };
+    }
+}
+
+fn restore_show_command(minimized: bool) -> SHOW_WINDOW_CMD {
+    if minimized {
+        SW_RESTORE
+    } else {
+        SW_SHOW
+    }
+}
+
+/// Reliably unminimize, raise to the top of Z-order, and focus the settings window.
+///
+/// Windows' foreground lock often suppresses a bare `SetForegroundWindow` when
+/// triggered from the tray or single-instance IPC while another window holds
+/// focus. Attaching to the current foreground thread and bouncing through a
+/// non-sticky topmost Z-order raise handles minimized, background, and covered
+/// windows reliably.
+fn bring_to_front(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, restore_show_command(IsIconic(hwnd).as_bool()));
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        let fg = GetForegroundWindow();
+        let fg_thread = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != cur_thread
+            && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
     }
 }
 
@@ -1837,6 +1981,12 @@ unsafe extern "system" fn window_proc(
         Some(Some(result)) => result,
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+fn snap_slider_value(slider: crate::schema::Slider, fraction: f32) -> f64 {
+    let raw = slider.min + (slider.max - slider.min) * fraction as f64;
+    let steps = ((raw - slider.min) / slider.step.max(f64::EPSILON)).round();
+    (slider.min + steps * slider.step).clamp(slider.min, slider.max)
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
-use crate::layout::Rect;
+use crate::geom::Rect;
 use crate::theme::Rgba;
 
 pub fn rect_f(rect: Rect) -> D2D_RECT_F {
@@ -50,6 +50,10 @@ impl<'a> Canvas<'a> {
     pub fn new(target: &'a ID2D1RenderTarget) -> Result<Self> {
         let brush = unsafe { target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)? };
         Ok(Self { target, brush })
+    }
+
+    pub fn with_brush(target: &'a ID2D1RenderTarget, brush: ID2D1SolidColorBrush) -> Self {
+        Self { target, brush }
     }
 
     pub fn target(&self) -> &ID2D1RenderTarget {
@@ -375,12 +379,109 @@ pub fn render_probe_ink(format: &IDWriteTextFormat, width: u32, height: u32) -> 
 /// The glyph the optical correction is measured from.
 pub const PROBE: &str = "国";
 
+const MISANS_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/MiSans-Regular.otf");
+const MISANS_SEMIBOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/MiSans-Semibold.otf");
+
+struct EmbeddedFonts {
+    /// Kept alive and registered for the process lifetime on `DWRITE_FACTORY_TYPE_SHARED`.
+    _loader: IDWriteInMemoryFontFileLoader,
+    collection: IDWriteFontCollection,
+    fallback: Option<IDWriteFontFallback>,
+}
+
+// SAFETY: `DWRITE_FACTORY_TYPE_SHARED` creates a free-threaded DirectWrite
+// factory, and its in-memory font loader, immutable font collection and font
+// fallback objects are process-wide thread-safe COM objects.
+unsafe impl Send for EmbeddedFonts {}
+unsafe impl Sync for EmbeddedFonts {}
+
+fn shared_embedded_fonts(factory: &IDWriteFactory) -> Option<&'static EmbeddedFonts> {
+    static EMBEDDED: std::sync::OnceLock<Option<EmbeddedFonts>> = std::sync::OnceLock::new();
+    EMBEDDED
+        .get_or_init(|| match init_embedded_fonts(factory) {
+            Ok(fonts) => Some(fonts),
+            Err(e) => {
+                tracing::warn!("embedded MiSans unavailable, falling back to system fonts: {e}");
+                None
+            }
+        })
+        .as_ref()
+}
+
+fn init_embedded_fonts(factory: &IDWriteFactory) -> Result<EmbeddedFonts> {
+    let factory5: IDWriteFactory5 = factory.cast()?;
+    let loader = unsafe { factory5.CreateInMemoryFontFileLoader()? };
+    let base_loader: IDWriteFontFileLoader = loader.cast()?;
+    unsafe { factory.RegisterFontFileLoader(&base_loader)? };
+
+    let build = (|| -> Result<EmbeddedFonts> {
+        let set_builder = unsafe { factory5.CreateFontSetBuilder()? };
+        for bytes in [MISANS_REGULAR_BYTES, MISANS_SEMIBOLD_BYTES] {
+            let file = unsafe {
+                loader.CreateInMemoryFontFileReference(
+                    factory,
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    None,
+                )?
+            };
+            unsafe { set_builder.AddFontFile(&file)? };
+        }
+        let font_set = unsafe { set_builder.CreateFontSet()? };
+        let collection = unsafe { factory5.CreateFontCollectionFromFontSet(&font_set)? };
+        let collection: IDWriteFontCollection = collection.cast()?;
+
+        let fallback = factory
+            .cast::<IDWriteFactory2>()
+            .ok()
+            .and_then(|f2| build_font_fallback(&f2, &collection).ok());
+
+        Ok(EmbeddedFonts {
+            _loader: loader,
+            collection,
+            fallback,
+        })
+    })();
+
+    if build.is_err() {
+        let _ = unsafe { factory.UnregisterFontFileLoader(&base_loader) };
+    }
+    build
+}
+
+fn build_font_fallback(
+    factory2: &IDWriteFactory2,
+    private_col: &IDWriteFontCollection,
+) -> Result<IDWriteFontFallback> {
+    let system_fallback = unsafe { factory2.GetSystemFontFallback()? };
+    let builder = unsafe { factory2.CreateFontFallbackBuilder()? };
+    let full_range = [DWRITE_UNICODE_RANGE {
+        first: 0,
+        last: 0x10_FFFF,
+    }];
+    let misans = w!("MiSans");
+    let family_ptrs = [misans.as_ptr()];
+    unsafe {
+        builder.AddMapping(
+            &full_range,
+            &family_ptrs,
+            private_col,
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            1.0,
+        )?;
+        builder.AddMappings(&system_fallback)?;
+        builder.CreateFontFallback()
+    }
+}
+
 /// Font selection and text measurement.
 ///
 /// Measure and draw must go through the same object, or the bar can be sized
 /// for a string it then renders differently.
 pub struct TextEngine {
     factory: IDWriteFactory,
+    embedded: Option<&'static EmbeddedFonts>,
     /// `(pixels, weight) -> (format, optical correction)`.
     ///
     /// Behind a `RefCell` because the engine lives on a single pump thread and
@@ -403,14 +504,20 @@ struct CachedFormat {
 impl TextEngine {
     pub fn new() -> Result<Self> {
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let embedded = shared_embedded_fonts(&factory);
         Ok(Self {
             factory,
+            embedded,
             cache: std::cell::RefCell::new(Vec::new()),
         })
     }
 
-    /// "Segoe UI Variable Text" is the Windows 11 face; plain "Segoe UI" is the
-    /// fallback on 10. DirectWrite handles CJK fallback on its own.
+    pub fn private_font_collection(&self) -> Option<IDWriteFontCollection> {
+        self.embedded.map(|e| e.collection.clone())
+    }
+
+    /// Embedded MiSans with Windows system fallback; falls back to
+    /// "Segoe UI Variable Text" / "Segoe UI" if private font loading fails.
     pub fn format(&self, px: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
         self.format_aligned(px, weight, DWRITE_TEXT_ALIGNMENT_LEADING)
     }
@@ -477,10 +584,10 @@ impl TextEngine {
             return Ok(entry.format.clone());
         }
 
-        let build = |family| unsafe {
+        let build = |family, collection: Option<&IDWriteFontCollection>| unsafe {
             self.factory.CreateTextFormat(
                 family,
-                None,
+                collection,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -488,7 +595,20 @@ impl TextEngine {
                 w!("zh-cn"),
             )
         };
-        let format = build(w!("Segoe UI Variable Text")).or_else(|_| build(w!("Segoe UI")))?;
+        let format = if let Some(embedded) = self.embedded {
+            build(w!("MiSans"), Some(&embedded.collection)).or_else(|_| {
+                build(w!("Segoe UI Variable Text"), None)
+                    .or_else(|_| build(w!("Segoe UI"), None))
+            })?
+        } else {
+            build(w!("Segoe UI Variable Text"), None)
+                .or_else(|_| build(w!("Segoe UI"), None))?
+        };
+        if let Some(fallback) = self.embedded.and_then(|e| e.fallback.as_ref()) {
+            if let Ok(format1) = format.cast::<IDWriteTextFormat1>() {
+                let _ = unsafe { format1.SetFontFallback(fallback) };
+            }
+        }
         unsafe {
             format.SetWordWrapping(wrapping)?;
             format.SetTextAlignment(alignment)?;
@@ -560,7 +680,9 @@ impl TextEngine {
             // no correction beats a guessed one.
             return 0.0;
         };
-        height * 0.5 - (top + bottom) * 0.5
+        // Pixel row `r` covers `[r, r + 1.0)`, so the true ink midpoint is
+        // `(top + bottom + 1.0) * 0.5`.
+        height * 0.5 - (top + bottom + 1.0) * 0.5
     }
 
     /// Natural width of `text` on a single line.
@@ -586,6 +708,11 @@ impl TextEngine {
         metrics.widthIncludingTrailingWhitespace
     }
 
+    /// Tolerance (in physical px) when comparing measured text width against
+    /// `max_width`, absorbing tiny `f32` subtraction loss between layout sizing
+    /// and slot reconstruction so text that fits never turns into `…`.
+    const FIT_EPSILON: f32 = 0.05;
+
     /// Longest prefix of `text` that fits in `max_width`, with an ellipsis.
     ///
     /// Truncating by hand avoids implementing a COM trimmer callback for what
@@ -594,7 +721,7 @@ impl TextEngine {
         if text.is_empty() || max_width <= 0.0 {
             return String::new();
         }
-        if self.measure(text, format, 4096.0) <= max_width {
+        if self.measure(text, format, 4096.0) <= max_width + Self::FIT_EPSILON {
             return text.to_string();
         }
 
@@ -788,7 +915,7 @@ mod tests {
     }
 
     /// Every size the app draws text at, in pixels.
-    const UI_SIZES: [f32; 5] = [9.0, 10.5, 11.0, 12.5, 20.0];
+    const UI_SIZES: [f32; 6] = [9.0, 10.5, 11.0, 12.5, 13.0, 20.0];
 
     #[test]
     fn text_is_centred_at_every_size_the_app_draws_at() {
@@ -857,5 +984,226 @@ mod tests {
         let converted = rect_f(Rect::new(1.5, 2.5, 3.5, 4.5));
         assert_eq!(converted.left, 1.5);
         assert_eq!(converted.bottom, 4.5);
+    }
+
+    #[test]
+    fn embedded_misans_is_active_for_normal_and_semibold() {
+        init_com();
+        let engine = TextEngine::new().expect("DirectWrite is available");
+        let collection = engine
+            .private_font_collection()
+            .expect("embedded MiSans font collection must be loaded");
+
+        let mut family_index = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        unsafe {
+            collection
+                .FindFamilyName(w!("MiSans"), &mut family_index, &mut exists)
+                .expect("FindFamilyName succeeds");
+        }
+        assert!(exists.as_bool(), "MiSans family must exist in private collection");
+        let family = unsafe { collection.GetFontFamily(family_index) }.expect("MiSans family");
+        assert!(
+            unsafe { family.GetFontCount() } >= 2,
+            "both Regular and Semibold weights should be registered"
+        );
+
+        for weight in [DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD] {
+            let format = engine.format(14.0, weight).expect("MiSans format builds");
+            let len = unsafe { format.GetFontFamilyNameLength() } as usize;
+            let mut buf = vec![0u16; len + 1];
+            unsafe { format.GetFontFamilyName(&mut buf) }.expect("GetFontFamilyName succeeds");
+            let name = String::from_utf16_lossy(&buf[..len]);
+            assert_eq!(name, "MiSans");
+        }
+    }
+
+    #[test]
+    fn misans_renders_both_weights_and_falls_back_on_mixed_scripts() {
+        use std::cell::RefCell;
+        use windows::core::{implement, Ref};
+
+        #[derive(Default)]
+        struct RecordedRuns {
+            weights_in_private: Vec<u32>,
+            faces_outside_private: usize,
+            total_glyphs: usize,
+            missing_glyphs: usize,
+        }
+
+        #[implement(IDWriteTextRenderer, IDWritePixelSnapping)]
+        struct SpyRenderer {
+            private_col: IDWriteFontCollection,
+            runs: RefCell<RecordedRuns>,
+        }
+
+        impl IDWritePixelSnapping_Impl for SpyRenderer_Impl {
+            fn IsPixelSnappingDisabled(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+            ) -> Result<windows::core::BOOL> {
+                Ok(windows::core::BOOL(0))
+            }
+
+            fn GetCurrentTransform(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+                transform: *mut DWRITE_MATRIX,
+            ) -> Result<()> {
+                unsafe {
+                    *transform = DWRITE_MATRIX {
+                        m11: 1.0,
+                        m22: 1.0,
+                        ..Default::default()
+                    };
+                }
+                Ok(())
+            }
+
+            fn GetPixelsPerDip(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+            ) -> Result<f32> {
+                Ok(1.0)
+            }
+        }
+
+        impl IDWriteTextRenderer_Impl for SpyRenderer_Impl {
+            fn DrawGlyphRun(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+                _baselineoriginx: f32,
+                _baselineoriginy: f32,
+                _measuringmode: DWRITE_MEASURING_MODE,
+                glyphrun: *const DWRITE_GLYPH_RUN,
+                _glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+                _clientdrawingeffect: Ref<'_, windows::core::IUnknown>,
+            ) -> Result<()> {
+                let run = unsafe { &*glyphrun };
+                let indices = if run.glyphCount > 0 && !run.glyphIndices.is_null() {
+                    unsafe { std::slice::from_raw_parts(run.glyphIndices, run.glyphCount as usize) }
+                } else {
+                    &[]
+                };
+                let mut rec = self.runs.borrow_mut();
+                rec.total_glyphs += indices.len();
+                rec.missing_glyphs += indices.iter().filter(|&&g| g == 0).count();
+                if let Some(face) = run.fontFace.as_ref() {
+                    match unsafe { self.private_col.GetFontFromFontFace(face) } {
+                        Ok(font) => {
+                            let weight = unsafe { font.GetWeight() }.0 as u32;
+                            rec.weights_in_private.push(weight);
+                        }
+                        Err(_) => {
+                            rec.faces_outside_private += 1;
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn DrawUnderline(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+                _baselineoriginx: f32,
+                _baselineoriginy: f32,
+                _underline: *const DWRITE_UNDERLINE,
+                _clientdrawingeffect: Ref<'_, windows::core::IUnknown>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn DrawStrikethrough(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+                _baselineoriginx: f32,
+                _baselineoriginy: f32,
+                _strikethrough: *const DWRITE_STRIKETHROUGH,
+                _clientdrawingeffect: Ref<'_, windows::core::IUnknown>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn DrawInlineObject(
+                &self,
+                _clientdrawingcontext: *const core::ffi::c_void,
+                _originx: f32,
+                _originy: f32,
+                _inlineobject: Ref<'_, IDWriteInlineObject>,
+                _issideways: windows::core::BOOL,
+                _isrighttoleft: windows::core::BOOL,
+                _clientdrawingeffect: Ref<'_, windows::core::IUnknown>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        init_com();
+        let engine = TextEngine::new().expect("DirectWrite is available");
+        let private_col = engine
+            .private_font_collection()
+            .expect("embedded MiSans font collection must be loaded");
+
+        let draw_text = |text: &str, weight: DWRITE_FONT_WEIGHT| -> RecordedRuns {
+            let format = engine.format(14.0, weight).expect("format builds");
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let layout = unsafe {
+                engine
+                    .factory
+                    .CreateTextLayout(&utf16, &format, 1024.0, 200.0)
+            }
+            .expect("text layout builds");
+            let spy = SpyRenderer {
+                private_col: private_col.clone(),
+                runs: RefCell::new(RecordedRuns::default()),
+            };
+            let renderer: IDWriteTextRenderer = spy.into();
+            unsafe { layout.Draw(None, &renderer, 0.0, 0.0) }.expect("layout draws cleanly");
+            let impl_ref = unsafe { windows::core::AsImpl::as_impl(&renderer) };
+            let recorded = std::mem::take(&mut *impl_ref.runs.borrow_mut());
+            recorded
+        };
+
+        let normal_probe = draw_text("国", DWRITE_FONT_WEIGHT_NORMAL);
+        let semi_probe = draw_text("国", DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        assert_eq!(normal_probe.missing_glyphs, 0);
+        assert_eq!(semi_probe.missing_glyphs, 0);
+        assert_ne!(
+            normal_probe.weights_in_private, semi_probe.weights_in_private,
+            "Normal and SemiBold must select distinct MiSans font weights (got {:?} vs {:?})",
+            normal_probe.weights_in_private, semi_probe.weights_in_private
+        );
+
+        let mixed = draw_text("测试 MiSans 123 こんにちは 안녕하세요 🎵", DWRITE_FONT_WEIGHT_NORMAL);
+        assert!(mixed.total_glyphs > 10);
+        assert_eq!(
+            mixed.missing_glyphs, 0,
+            "system font fallback must avoid missing .notdef glyphs"
+        );
+        assert!(
+            !mixed.weights_in_private.is_empty(),
+            "MiSans must render the core CJK/Latin glyphs"
+        );
+        assert!(
+            mixed.faces_outside_private > 0,
+            "Hangul/Emoji should fall back to Windows system fonts cleanly"
+        );
+    }
+
+    #[test]
+    fn fit_tolerates_subpixel_layout_rounding_without_false_ellipsis() {
+        init_com();
+        let engine = TextEngine::new().expect("DirectWrite is available");
+        let format = engine
+            .format(16.5, DWRITE_FONT_WEIGHT_NORMAL)
+            .expect("format builds");
+        let sample = "想不起当年模样";
+        let exact_w = engine.measure(sample, &format, 4096.0);
+
+        // Sub-pixel `f32` loss from layout rectangle arithmetic must not ellipsize.
+        assert_eq!(engine.fit(sample, &format, exact_w - 0.01), sample);
+        // Materially narrower slots still truncate with an ellipsis.
+        let truncated = engine.fit(sample, &format, exact_w - 4.0);
+        assert!(truncated.ends_with('…'), "expected ellipsis, got {truncated:?}");
     }
 }

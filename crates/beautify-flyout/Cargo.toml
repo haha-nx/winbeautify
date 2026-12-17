@@ -8,10 +8,8 @@ license.workspace = true
 
 [dependencies]
 beautify-core.workspace = true
-# The panel draws with the same Direct2D primitives and text engine as the
-# widget bar and the settings window; a second text cache would be a second set
-# of font fallbacks to keep in step.
-beautify-widget.workspace = true
+# Shared Direct2D primitives, text engine, WIC helpers, and scrollbar math.
+beautify-ui.workspace = true
 tracing.workspace = true
 
 [dependencies.windows]

@@ -45,6 +45,75 @@ pub fn payload_is_valid(payload: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copy the payload over the install directory, and if this copy was installed
+/// via the NSIS installer, keep Windows' `DisplayVersion` registry value in sync.
+pub fn apply_payload_with_version(
+    payload: &Path,
+    install_dir: &Path,
+    version: Option<&str>,
+) -> Result<(), String> {
+    apply_payload(payload, install_dir)?;
+    if let Some(ver) = version.map(str::trim).filter(|v| !v.is_empty()) {
+        sync_uninstall_display_version(ver);
+    }
+    Ok(())
+}
+
+/// Update `DisplayVersion` under the existing HKCU Uninstall key, if present.
+/// Does nothing for portable copies that were never installed with NSIS.
+pub fn sync_uninstall_display_version(version: &str) {
+    const UNINST_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinBeautify";
+    sync_uninstall_display_version_at(UNINST_SUBKEY, version);
+}
+
+fn sync_uninstall_display_version_at(subkey: &str, version: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
+    };
+
+    let key_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key_wide.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return;
+    }
+
+    let name_wide: Vec<u16> = "DisplayVersion"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_wide: Vec<u16> = version.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(val_wide.as_ptr() as *const u8, val_wide.len() * 2)
+    };
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(name_wide.as_ptr()),
+            None,
+            REG_SZ,
+            Some(bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if set_status != ERROR_SUCCESS {
+        tracing::debug!(?set_status, "could not update DisplayVersion");
+    }
+}
+
 /// Copy the payload over the install directory.
 ///
 /// The exe is copied *last*: if anything in the payload fails to apply, the
@@ -70,6 +139,19 @@ pub fn apply_payload(payload: &Path, install_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn files_identical(src: &Path, dest: &Path) -> bool {
+    let (Ok(src_meta), Ok(dest_meta)) = (std::fs::metadata(src), std::fs::metadata(dest)) else {
+        return false;
+    };
+    if !dest_meta.is_file() || src_meta.len() != dest_meta.len() {
+        return false;
+    }
+    match (crate::stage::sha256_hex(src), crate::stage::sha256_hex(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Copy `src` to `dest`, moving an in-use `dest` aside first.
 ///
 /// The first attempt is a plain copy. When that fails — the overwhelming
@@ -77,6 +159,10 @@ pub fn apply_payload(payload: &Path, install_dir: &Path) -> Result<(), String> {
 /// renamed to `<name>.old`, `<name>.old.1`, … until one rename sticks, and
 /// the copy is retried onto the now-free path.
 fn copy_with_rename_fallback(src: &Path, dest: &Path) -> Result<(), String> {
+    if files_identical(src, dest) {
+        tracing::debug!(file = %dest.display(), "identical hash; skipped overwrite");
+        return Ok(());
+    }
     if std::fs::copy(src, dest).is_ok() {
         return Ok(());
     }
@@ -348,5 +434,90 @@ mod tests {
         assert!(!install.join("beautify_taskbar_tap.dll.old.1").exists());
         assert!(install.join("unrelated.old").exists());
         assert!(install.join("notes.old.bak").exists());
+    }
+
+    #[test]
+    fn skips_identical_file_even_under_exclusive_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let payload = temp_dir("same-payload");
+        let install = temp_dir("same-install");
+        let dll_bytes = b"identical-tap-binary-content";
+        std::fs::write(payload.join("beautify_taskbar_tap.dll"), dll_bytes).unwrap();
+        std::fs::write(payload.join(EXE_FILE_NAME), b"new exe").unwrap();
+        std::fs::write(install.join("beautify_taskbar_tap.dll"), dll_bytes).unwrap();
+        std::fs::write(install.join(EXE_FILE_NAME), b"old exe").unwrap();
+
+        // `FILE_SHARE_READ` without write/delete forbids both overwriting and
+        // renaming; only the SHA-256 identical-skip check lets apply succeed.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(install.join("beautify_taskbar_tap.dll"))
+            .unwrap();
+
+        apply_payload_with_version(&payload, &install, None).unwrap();
+        assert!(!install.join("beautify_taskbar_tap.dll.old").exists());
+        assert_eq!(std::fs::read(install.join(EXE_FILE_NAME)).unwrap(), b"new exe");
+    }
+
+    #[test]
+    fn sync_uninstall_version_ignores_missing_and_updates_existing_key() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+            REG_OPTION_NON_VOLATILE, RRF_RT_REG_SZ,
+        };
+
+        let missing = format!(r"Software\WinBeautifyTestMissing_{}", std::process::id());
+        sync_uninstall_display_version_at(&missing, "9.9.9");
+
+        let subkey = format!(r"Software\WinBeautifyTest_{}", std::process::id());
+        let wide_key: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        let st = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_key.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        assert_eq!(st, ERROR_SUCCESS);
+        unsafe {
+            let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
+        }
+
+        sync_uninstall_display_version_at(&subkey, "0.2.2");
+
+        let wide_val: Vec<u16> = "DisplayVersion".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 32];
+        let mut sz = std::mem::size_of_val(&buf) as u32;
+        let qst = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_key.as_ptr()),
+                PCWSTR(wide_val.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut sz),
+            )
+        };
+        assert_eq!(qst, ERROR_SUCCESS);
+        let read_ver = String::from_utf16_lossy(&buf[..(sz as usize / 2)])
+            .trim_matches('\0')
+            .to_string();
+        assert_eq!(read_ver, "0.2.2");
+
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide_key.as_ptr()));
+        }
     }
 }

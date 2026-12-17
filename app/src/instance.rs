@@ -26,8 +26,8 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::host::AppContext;
 use beautify_core::APP_NAME;
-use tauri::AppHandle;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
@@ -142,7 +142,7 @@ pub fn activate_running() {
 /// Show the settings window whenever another launch asks this copy to.
 ///
 /// Called once the app handle exists; the thread lives as long as the process.
-pub fn watch(app: &AppHandle) {
+pub fn watch(app: &AppContext) {
     let Some(event) = INSTANCE.get().and_then(|instance| instance.event) else {
         return;
     };
@@ -156,7 +156,7 @@ pub fn watch(app: &AppHandle) {
                 break;
             }
             tracing::info!("another launch asked for the settings window");
-            crate::settings::open(&app);
+            app.dispatch(|c| crate::settings::open(c));
         });
     if let Err(e) = spawned {
         tracing::warn!("could not watch for other launches: {e}");

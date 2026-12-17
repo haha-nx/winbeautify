@@ -7,6 +7,7 @@
 pub mod capture;
 pub mod ocr;
 pub mod dib;
+pub mod image;
 pub mod store;
 pub mod writeback;
 
@@ -15,6 +16,7 @@ use beautify_core::event::Event;
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use beautify_core::paths;
 use parking_lot::{Mutex, RwLock};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use store::{ClipStore, NewClip};
@@ -44,6 +46,7 @@ struct Options {
     capture_images: bool,
     max_image_bytes: u32,
     max_entries: u32,
+    max_total_bytes: u64,
 }
 
 impl Options {
@@ -54,6 +57,7 @@ impl Options {
             capture_images: cfg.clipboard.capture_images,
             max_image_bytes: cfg.clipboard.max_image_bytes,
             max_entries: cfg.clipboard.max_entries,
+            max_total_bytes: cfg.clipboard.max_total_bytes,
         }
     }
 }
@@ -73,7 +77,7 @@ struct Shared {
     /// Images waiting to be recognised. A queue rather than a call into the
     /// engine, because recognition takes long enough that doing it here would
     /// stall the listener and block whichever application is copying.
-    ocr_queue: Mutex<Vec<(i64, std::path::PathBuf)>>,
+    ocr_queue: Mutex<VecDeque<(i64, std::path::PathBuf)>>,
     /// Poked whenever something is pushed onto `ocr_queue`.
     ocr_wake: parking_lot::Condvar,
     /// Set on stop, so the recognition thread can leave its wait.
@@ -84,6 +88,7 @@ struct Shared {
 pub struct ClipboardModule {
     shared: Arc<Shared>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ocr_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for ClipboardModule {
@@ -102,16 +107,18 @@ impl ClipboardModule {
                     capture_images: true,
                     max_image_bytes: 8 * 1024 * 1024,
                     max_entries: 500,
+                    max_total_bytes: 512 * 1024 * 1024,
                 }),
                 bus: RwLock::new(None),
                 store: RwLock::new(None),
                 hwnd: AtomicIsize::new(0),
-                ocr_queue: Mutex::new(Vec::new()),
+                ocr_queue: Mutex::new(VecDeque::new()),
                 ocr_wake: parking_lot::Condvar::new(),
                 shutdown: std::sync::atomic::AtomicBool::new(false),
                 self_written: Mutex::new(None),
             }),
             thread: Mutex::new(None),
+            ocr_thread: Mutex::new(None),
         }
     }
 
@@ -126,13 +133,41 @@ impl ClipboardModule {
         text: &str,
         image_path: &str,
     ) -> Result<(), writeback::WriteError> {
-        let payload: &[u8] = if kind.is_textual() {
-            text.as_bytes()
+        let prepared_dib = if !kind.is_textual() && !image_path.is_empty() {
+            std::fs::read(image_path)
+                .ok()
+                .and_then(|bytes| writeback::image_bytes_to_dib(&bytes))
         } else {
-            b""
+            None
         };
-        *self.shared.self_written.lock() = Some(store::content_hash(kind, payload));
-        match writeback::put(HWND::default(), kind, text, image_path) {
+
+        let hash = if kind.is_textual() {
+            Some(store::content_hash(kind, text.as_bytes()))
+        } else if let Some(ref dib) = prepared_dib {
+            dib::dib_to_bmp(dib)
+                .map(|(bmp, _, _)| store::content_hash(kind, &bmp))
+                .or_else(|| {
+                    self.shared
+                        .store
+                        .read()
+                        .as_ref()
+                        .and_then(|s| s.hash_by_path(image_path).ok().flatten())
+                })
+        } else if !image_path.is_empty() {
+            self.shared
+                .store
+                .read()
+                .as_ref()
+                .and_then(|s| s.hash_by_path(image_path).ok().flatten())
+        } else {
+            None
+        };
+        *self.shared.self_written.lock() = hash;
+        let result = match prepared_dib {
+            Some(ref dib) => writeback::put_dib(HWND::default(), dib),
+            None => writeback::put(HWND::default(), kind, text, image_path),
+        };
+        match result {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Nothing was written, so clear the guard rather than swallow
@@ -185,7 +220,7 @@ impl Module for ClipboardModule {
     }
 
     fn is_enabled(&self, config: &Config) -> bool {
-        config.clipboard.enabled
+        config.widget.enabled && config.clipboard.enabled
     }
 
     fn start(&self, ctx: ModuleContext) -> ModuleResult {
@@ -195,6 +230,8 @@ impl Module for ClipboardModule {
         }
         *self.shared.bus.write() = Some(ctx.bus.clone());
         *self.shared.options.write() = Options::from_config(&ctx.config.get());
+        self.shared.shutdown.store(false, Ordering::Release);
+        self.shared.ocr_queue.lock().clear();
         // A failure to open the database must not stop the listener: the user
         // can still paste, they just lose history.
         if let Err(e) = self.open_store() {
@@ -229,9 +266,10 @@ impl Module for ClipboardModule {
                     }
                 })?,
         );
-        std::thread::Builder::new()
+        let ocr_handle = std::thread::Builder::new()
             .name("wb-clipboard-ocr".into())
             .spawn(move || run_ocr(ocr_shared))?;
+        *self.ocr_thread.lock() = Some(ocr_handle);
         Ok(())
     }
 
@@ -248,15 +286,17 @@ impl Module for ClipboardModule {
     }
 
     fn stop(&self) -> ModuleResult {
-        let Some(handle) = self.thread.lock().take() else {
-            return Ok(());
-        };
+        let handle = self.thread.lock().take();
+        let ocr_handle = self.ocr_thread.lock().take();
         self.post(WM_APP_SHUTDOWN);
-        self.shared
-            .shutdown
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::Release);
         self.shared.ocr_wake.notify_all();
-        let _ = handle.join();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        if let Some(oh) = ocr_handle {
+            let _ = oh.join();
+        }
         Ok(())
     }
 }
@@ -387,7 +427,7 @@ fn handle_update(shared: &Arc<Shared>, hwnd: HWND) {
         }
     }
 
-    match store.insert(&clip, options.max_entries) {
+    match store.insert_with_quota(&clip, options.max_entries, options.max_total_bytes) {
         Ok(id) => {
             // Recognition is queued rather than run here: this is the clipboard
             // listener's message loop, and the copying application is waiting on
@@ -395,7 +435,7 @@ fn handle_update(shared: &Arc<Shared>, hwnd: HWND) {
             // so only rows that actually have a file are queued.
             if clip.kind == store::ClipKind::Image {
                 if let Some(path) = store.image_path(id).ok().flatten() {
-                    shared.ocr_queue.lock().push((id, path.into()));
+                    shared.ocr_queue.lock().push_back((id, path.into()));
                     shared.ocr_wake.notify_one();
                 }
             }
@@ -436,22 +476,28 @@ fn run_ocr(shared: Arc<Shared>) {
                 }
                 shared.ocr_wake.wait_for(&mut queue, std::time::Duration::from_millis(500));
             }
-            queue.remove(0)
+            queue.pop_front()
         };
 
-        let (id, path) = next;
+        let Some((id, path)) = next else {
+            continue;
+        };
         let Some(store) = shared.store.read().clone() else {
             continue;
         };
         let Some(recognised) = ocr::recognise_file(&path) else {
             tracing::debug!(id, "image could not be decoded for OCR");
+            let _ = store.mark_ocr_done(id, None);
             continue;
         };
         if recognised.is_empty() {
             tracing::debug!(id, engine = recognised.engine_available, "no text found");
+            if recognised.engine_available {
+                let _ = store.mark_ocr_done(id, None);
+            }
             continue;
         }
-        match store.set_ocr_text(id, &recognised.text) {
+        match store.mark_ocr_done(id, Some(&recognised.text)) {
             Ok(()) => {
                 tracing::debug!(id, chars = recognised.text.chars().count(), "recognised image text");
                 if let Some(bus) = shared.bus.read().clone() {
@@ -470,4 +516,20 @@ fn capture_clip(hwnd: HWND, options: &Options, max_image_bytes: u32) -> Option<N
         return None;
     }
     Some(clip)
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+
+    #[test]
+    fn widget_master_switch_gates_clipboard_module() {
+        let m = ClipboardModule::new();
+        let mut cfg = Config::default();
+        cfg.widget.enabled = false;
+        cfg.clipboard.enabled = true;
+        assert!(!m.is_enabled(&cfg));
+        cfg.widget.enabled = true;
+        assert!(m.is_enabled(&cfg));
+    }
 }

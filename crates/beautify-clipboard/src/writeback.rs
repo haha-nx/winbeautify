@@ -139,6 +139,17 @@ fn bmp_to_dib(bmp: &[u8]) -> Option<&[u8]> {
     Some(&bmp[14..])
 }
 
+/// Decode either a `.bmp` (stepping over its 14-byte header) or a `.png`
+/// stored image file into a clipboard-ready `CF_DIB` payload.
+pub fn image_bytes_to_dib(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.starts_with(b"BM") {
+        return bmp_to_dib(bytes).map(ToOwned::to_owned);
+    }
+    let (width, height, bgra) = crate::image::decode_image_bytes_to_bgra(bytes)?;
+    let dib = crate::image::bgra_to_dib(width, height, &bgra);
+    (!dib.is_empty()).then_some(dib)
+}
+
 /// Place a stored entry on the clipboard.
 ///
 /// `image_bmp_path` is read lazily so text and file copies never touch the disk.
@@ -177,9 +188,9 @@ pub fn put(hwnd: HWND, kind: ClipKind, text: &str, image_bmp_path: &str) -> Resu
             }
         }
         ClipKind::Image => {
-            let bmp = std::fs::read(image_bmp_path).map_err(|_| WriteError::Win32("read image"))?;
-            let dib = bmp_to_dib(&bmp).ok_or(WriteError::Win32("decode image"))?;
-            let handle = unsafe { alloc_and_fill(dib)? };
+            let bytes = std::fs::read(image_bmp_path).map_err(|_| WriteError::Win32("read image"))?;
+            let dib = image_bytes_to_dib(&bytes).ok_or(WriteError::Win32("decode image"))?;
+            let handle = unsafe { alloc_and_fill(&dib)? };
             unsafe { SetClipboardData(CF_DIB.0 as u32, Some(handle)) }
                 .map_err(|_| WriteError::Win32("SetClipboardData(CF_DIB)"))?;
         }

@@ -15,11 +15,11 @@
 //! `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` popup, and "click elsewhere" falls out of
 //! `WM_ACTIVATE`: losing the foreground *is* the click elsewhere.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
@@ -38,28 +38,31 @@ use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::layout::{self, FooterAction, Hit, Metrics, RowTarget, Scene, Segment};
 use crate::paint::{Icon, Interaction, Painter, Palette};
 use crate::{ClipFilter, ClipRow, Host, Tab, TodoPage, TodoRow};
-use beautify_widget::scrollbar::ScrollDrag;
+use beautify_ui::scrollbar::ScrollDrag;
 
 /// Posted to make the panel redraw.
 pub const WM_APP_REFRESH: u32 = WM_APP + 91;
 /// Posted to take the panel down from another thread.
 pub const WM_APP_HIDE: u32 = WM_APP + 92;
+/// Posted on re-show to sync remembered tab & monitor DPI.
+pub const WM_APP_SHOW: u32 = WM_APP + 93;
 
 /// The id of the timer that beats a scrollbar glide after a fast release.
 const SCROLL_TIMER_ID: usize = 1;
@@ -97,6 +100,7 @@ pub fn scaled_size(x: i32, y: i32, logical: (i32, i32)) -> (i32, i32) {
 pub struct FlyoutWindow {
     /// The window, once it exists. Zero until it does.
     hwnd: Arc<AtomicIsize>,
+    starting: Arc<AtomicBool>,
     host: Arc<dyn Host>,
 }
 
@@ -104,6 +108,7 @@ impl FlyoutWindow {
     pub fn new(host: Arc<dyn Host>) -> Self {
         Self {
             hwnd: Arc::new(AtomicIsize::new(0)),
+            starting: Arc::new(AtomicBool::new(false)),
             host,
         }
     }
@@ -125,32 +130,43 @@ impl FlyoutWindow {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = PostMessageW(Some(hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
+            return;
+        }
+        if self
+            .starting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
 
         let host = Arc::clone(&self.host);
         let slot = Arc::clone(&self.hwnd);
-        // The failure of a thread spawn used to be swallowed by `.ok()`, which
-        // is how a panel that never appeared produced no diagnostic at all.
+        let starting = Arc::clone(&self.starting);
         match std::thread::Builder::new()
             .name("wb-flyout".into())
             .spawn(move || {
-                if let Err(e) = run(host, slot, (x, y, width, height)) {
+                if let Err(e) = run(host, slot, Arc::clone(&starting), (x, y, width, height)) {
                     tracing::error!("flyout panel exited: {e}");
                 }
+                starting.store(false, Ordering::Release);
             }) {
             Ok(_) => {}
-            Err(e) => tracing::error!("could not start the flyout panel thread: {e}"),
+            Err(e) => {
+                self.starting.store(false, Ordering::Release);
+                tracing::error!("could not start the flyout panel thread: {e}");
+            }
         }
     }
 
-    /// Take the panel down. The window is reused next time it is opened.
+    /// Take the panel down. Posted to the owning thread so the scroll glide
+    /// timer stops cleanly and `ShowWindow` runs on the window's own thread.
     pub fn hide(&self) {
         if let Some(hwnd) = self.handle() {
             unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = PostMessageW(Some(hwnd), WM_APP_HIDE, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -170,6 +186,24 @@ impl FlyoutWindow {
         }
     }
 
+    /// Update position and dimensions of an already-shown panel without activating it.
+    pub fn reposition(&self, x: i32, y: i32, width: i32, height: i32) {
+        if let Some(hwnd) = self.handle() {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = PostMessageW(Some(hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     fn handle(&self) -> Option<HWND> {
         let raw = self.hwnd.load(Ordering::Acquire);
         (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
@@ -184,6 +218,7 @@ struct Panel {
     metrics: Metrics,
     palette: Palette,
     tab: Tab,
+    enabled_tabs: (bool, bool),
     /// Which clipboard kinds are showing.
     filter: ClipFilter,
     /// Which half of the task list is showing.
@@ -194,6 +229,10 @@ struct Panel {
     field_focused: bool,
     /// The task whose title is being edited in place, with the text so far.
     editing_todo: Option<(i64, String)>,
+    /// Char offset within `interaction.editing_text`.
+    editing_cursor: usize,
+    /// True after Ctrl+A so the next edit replaces all text.
+    editing_select_all: bool,
     scroll: f32,
     /// The scrollbar thumb drag, and the glide a fast release starts.
     scroll_drag: ScrollDrag,
@@ -211,6 +250,7 @@ struct Panel {
 
 impl Panel {
     fn new(host: Arc<dyn Host>, hwnd: HWND, tab: Tab) -> Self {
+        let enabled_tabs = host.enabled_tabs();
         Self {
             host,
             hwnd,
@@ -220,11 +260,14 @@ impl Panel {
             // window shows for the few milliseconds before that.
             palette: Palette::resolve(beautify_core::geometry::Color::rgb(0x6C, 0x8C, 0xFF), false),
             tab,
+            enabled_tabs,
             filter: ClipFilter::default(),
             page: TodoPage::default(),
             field_text: String::new(),
             field_focused: false,
             editing_todo: None,
+            editing_cursor: 0,
+            editing_select_all: false,
             scroll: 0.0,
             scroll_drag: ScrollDrag::default(),
             scene: None,
@@ -249,6 +292,25 @@ impl Panel {
 
     /// Re-read the rows and draw a frame.
     fn refresh(&mut self) {
+        self.enabled_tabs = self.host.enabled_tabs();
+        let Some(active) = resolve_active_tab(self.tab, self.enabled_tabs) else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            return;
+        };
+        if active != self.tab {
+            self.commit_edit();
+            self.tab = active;
+            self.field_text.clear();
+            self.interaction.editing_text.clear();
+            self.editing_cursor = 0;
+            self.editing_select_all = false;
+            self.field_focused = false;
+            self.interaction.editing = false;
+            self.scroll = 0.0;
+            self.stop_scroll();
+        }
         // The colours are read every frame, so changing the theme or the accent
         // shows up the moment the panel is redrawn — which the app asks for when
         // the configuration changes.
@@ -269,7 +331,7 @@ impl Panel {
         self.stats = self.host.clipboard_stats();
 
         let scene = layout::layout(
-            beautify_widget::layout::Rect::new(0.0, 0.0, width as f32, height as f32),
+            beautify_ui::Rect::new(0.0, 0.0, width as f32, height as f32),
             &self.metrics,
             &layout::Rows::new(
                 self.tab,
@@ -279,11 +341,35 @@ impl Panel {
                 self.page,
                 self.stats,
                 &|text, width, px, max_lines| self.text_height(text, width, px, max_lines),
-            ),
+            )
+            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1),
             self.scroll,
         );
         // The clamp inside the layout is authoritative, so the offset cannot
         // drift past the end of the list.
+        self.scroll = scene.scroll;
+        self.draw(&scene);
+        self.scene = Some(scene);
+    }
+
+    /// Re-run pure layout against cached rows without re-querying SQLite.
+    fn relayout_and_repaint(&mut self) {
+        let (width, height) = self.client_size();
+        let scene = layout::layout(
+            beautify_ui::Rect::new(0.0, 0.0, width as f32, height as f32),
+            &self.metrics,
+            &layout::Rows::new(
+                self.tab,
+                &self.clips,
+                &self.todos,
+                self.filter,
+                self.page,
+                self.stats,
+                &|text, width, px, max_lines| self.text_height(text, width, px, max_lines),
+            )
+            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1),
+            self.scroll,
+        );
         self.scroll = scene.scroll;
         self.draw(&scene);
         self.scene = Some(scene);
@@ -326,7 +412,26 @@ impl Panel {
             self.stats,
             empty,
         ) {
-            tracing::warn!("flyout frame failed: {e}");
+            if e.code() == D2DERR_RECREATE_TARGET {
+                painter.detach();
+                if painter.attach(self.hwnd, width, height).is_ok() {
+                    if let Err(retry_err) = painter.render(
+                        scene,
+                        &self.clips,
+                        &self.todos,
+                        &self.metrics,
+                        &self.palette,
+                        &self.interaction,
+                        placeholder,
+                        self.stats,
+                        empty,
+                    ) {
+                        tracing::warn!("flyout frame recovery failed: {retry_err}");
+                    }
+                }
+            } else {
+                tracing::warn!("flyout frame failed: {e}");
+            }
         }
     }
 
@@ -370,7 +475,7 @@ impl Panel {
         // before the rows: the thumb grabs and drags, and the track jumps the
         // thumb to the press and then grabs it there.
         if scene.scroll_max > 0.0 {
-            let track = beautify_widget::layout::Rect::new(
+            let track = beautify_ui::Rect::new(
                 scene.scrollbar.left,
                 scene.list.top,
                 scene.scrollbar.right,
@@ -416,6 +521,8 @@ impl Panel {
                 self.field_focused = true;
                 self.interaction.editing = true;
                 self.interaction.editing_text = self.field_text.clone();
+                self.editing_cursor = self.field_text.chars().count();
+                self.editing_select_all = false;
                 self.place_ime();
                 self.repaint();
             }
@@ -505,6 +612,8 @@ impl Panel {
                 self.interaction.editing = false;
                 self.interaction.editing_row = Some(target);
                 self.interaction.editing_text = task.title.clone();
+                self.editing_cursor = task.title.chars().count();
+                self.editing_select_all = false;
                 self.editing_todo = Some((task.id, task.title));
                 self.place_ime();
                 self.repaint();
@@ -533,7 +642,12 @@ impl Panel {
     }
 
     fn switch_tab(&mut self, tab: Tab) {
-        if self.tab == tab {
+        let enabled = self.host.enabled_tabs();
+        let allowed = match tab {
+            Tab::Todo => enabled.0,
+            Tab::Clipboard => enabled.1,
+        };
+        if !allowed || self.tab == tab {
             return;
         }
         self.commit_edit();
@@ -542,6 +656,8 @@ impl Panel {
         // The field means something different on each tab, so it starts empty.
         self.field_text.clear();
         self.interaction.editing_text.clear();
+        self.editing_cursor = 0;
+        self.editing_select_all = false;
         self.field_focused = false;
         self.interaction.editing = false;
         self.scroll = 0.0;
@@ -663,7 +779,7 @@ impl Panel {
             .unwrap_or_else(|| self.metrics.nominal_row());
         // Two rows a notch: one is too slow to be worth a wheel.
         self.scroll = (self.scroll - notches * step * 2.0).clamp(0.0, max);
-        self.refresh();
+        self.relayout_and_repaint();
     }
 
     /// A press on the scrollbar: grab the thumb, or jump it under the press
@@ -704,7 +820,7 @@ impl Panel {
         unsafe {
             let _ = SetCapture(self.hwnd);
         }
-        self.refresh();
+        self.relayout_and_repaint();
     }
 
     /// Follow a scrollbar drag to `y`.
@@ -729,7 +845,7 @@ impl Panel {
             .scroll_drag
             .drag_to(y, track_top, track_height, thumb_height, scroll_max);
         self.scroll = scroll;
-        self.refresh();
+        self.relayout_and_repaint();
     }
 
     /// Finish a scrollbar drag. A fast release hands its speed to the glide,
@@ -742,7 +858,7 @@ impl Panel {
         if self.scroll_drag.release() {
             self.start_glide();
         }
-        self.refresh();
+        self.relayout_and_repaint();
     }
 
     /// Beat the glide from a timer. Each tick repaints while it moves.
@@ -772,7 +888,7 @@ impl Panel {
         let moving = self.scroll_drag.tick(&mut scroll, max);
         if (scroll - self.scroll).abs() > 0.01 {
             self.scroll = scroll;
-            self.refresh();
+            self.relayout_and_repaint();
         }
         if !moving {
             self.stop_scroll();
@@ -780,34 +896,63 @@ impl Panel {
     }
 
     /// A key press that is not text.
-    fn key(&mut self, key: u32) {
-        // Escape closes the panel, except while something is being edited, where
-        // it abandons the edit — the same rule as the settings window, and what
-        // a form does.
-        if self.editing_todo.is_some() {
+    fn key(&mut self, key: u32, control: bool) {
+        if self.editing_todo.is_some() || self.field_focused {
             match key {
                 0x1B => {
-                    self.editing_todo = None;
-                    self.interaction.editing_row = None;
-                    self.interaction.editing_text.clear();
-                    self.refresh();
+                    self.editing_select_all = false;
+                    self.editing_cursor = 0;
+                    if self.editing_todo.take().is_some() {
+                        self.interaction.editing_row = None;
+                        self.interaction.editing_text.clear();
+                        self.refresh();
+                    } else {
+                        self.field_focused = false;
+                        self.interaction.editing = false;
+                        self.interaction.editing_text.clear();
+                        self.repaint();
+                    }
                 }
                 0x0D => self.commit_edit(),
                 0x08 => self.backspace(),
-                _ => {}
-            }
-            return;
-        }
-        if self.field_focused {
-            match key {
-                0x1B => {
-                    self.field_focused = false;
-                    self.interaction.editing = false;
-                    self.interaction.editing_text.clear();
-                    self.repaint();
+                k if k == VK_DELETE.0 as u32 => self.delete_forward(),
+                k if k == VK_LEFT.0 as u32 => {
+                    let len = self.interaction.editing_text.chars().count();
+                    self.editing_cursor = self.editing_cursor.min(len).saturating_sub(1);
+                    self.editing_select_all = false;
+                    self.place_ime();
                 }
-                0x0D => self.commit_edit(),
-                0x08 => self.backspace(),
+                k if k == VK_RIGHT.0 as u32 => {
+                    let len = self.interaction.editing_text.chars().count();
+                    self.editing_cursor = (self.editing_cursor + 1).min(len);
+                    self.editing_select_all = false;
+                    self.place_ime();
+                }
+                k if k == VK_HOME.0 as u32 => {
+                    self.editing_cursor = 0;
+                    self.editing_select_all = false;
+                    self.place_ime();
+                }
+                k if k == VK_END.0 as u32 => {
+                    self.editing_cursor = self.interaction.editing_text.chars().count();
+                    self.editing_select_all = false;
+                    self.place_ime();
+                }
+                0x41 if control => {
+                    self.editing_select_all = true;
+                }
+                0x43 if control => {
+                    let text = self.interaction.editing_text.clone();
+                    self.host.copy_text(&text);
+                }
+                0x56 if control => {
+                    if let Some(pasted) = self.host.paste_text() {
+                        let line = pasted.trim().lines().next().unwrap_or("");
+                        if !line.is_empty() {
+                            self.insert_str(line);
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -832,7 +977,7 @@ impl Panel {
 
     /// The rectangle the text being typed goes in: the field, or the title of
     /// the task being renamed.
-    fn editing_rect(&self) -> Option<beautify_widget::layout::Rect> {
+    fn editing_rect(&self) -> Option<beautify_ui::Rect> {
         let scene = self.scene.as_ref()?;
         if let Some(target) = self.interaction.editing_row {
             return scene.row(target).map(|row| row.title);
@@ -893,15 +1038,13 @@ impl Panel {
         }
     }
 
-    fn backspace(&mut self) {
-        self.interaction.editing_text.pop();
+    fn sync_edited_text(&mut self) {
         self.place_ime();
         if let Some((_, text)) = self.editing_todo.as_mut() {
             *text = self.interaction.editing_text.clone();
             self.repaint();
         } else {
             self.field_text = self.interaction.editing_text.clone();
-            // The clipboard field is a filter, so the list follows the typing.
             if self.tab == Tab::Clipboard {
                 self.refresh();
             } else {
@@ -910,24 +1053,70 @@ impl Panel {
         }
     }
 
+    fn byte_index_at_char(s: &str, char_idx: usize) -> usize {
+        s.char_indices()
+            .nth(char_idx)
+            .map(|(idx, _)| idx)
+            .unwrap_or(s.len())
+    }
+
+    fn insert_str(&mut self, added: &str) {
+        if self.editing_select_all {
+            self.interaction.editing_text.clear();
+            self.editing_cursor = 0;
+            self.editing_select_all = false;
+        }
+        let len = self.interaction.editing_text.chars().count();
+        self.editing_cursor = self.editing_cursor.min(len);
+        let byte_pos = Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor);
+        self.interaction.editing_text.insert_str(byte_pos, added);
+        self.editing_cursor += added.chars().count();
+        self.sync_edited_text();
+    }
+
+    fn backspace(&mut self) {
+        if self.editing_select_all {
+            self.interaction.editing_text.clear();
+            self.editing_cursor = 0;
+            self.editing_select_all = false;
+            self.sync_edited_text();
+            return;
+        }
+        let len = self.interaction.editing_text.chars().count();
+        self.editing_cursor = self.editing_cursor.min(len);
+        if self.editing_cursor > 0 {
+            let remove_at = Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor - 1);
+            self.interaction.editing_text.remove(remove_at);
+            self.editing_cursor -= 1;
+        }
+        self.sync_edited_text();
+    }
+
+    fn delete_forward(&mut self) {
+        if self.editing_select_all {
+            self.interaction.editing_text.clear();
+            self.editing_cursor = 0;
+            self.editing_select_all = false;
+            self.sync_edited_text();
+            return;
+        }
+        let len = self.interaction.editing_text.chars().count();
+        self.editing_cursor = self.editing_cursor.min(len);
+        if self.editing_cursor < len {
+            let remove_at = Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor);
+            self.interaction.editing_text.remove(remove_at);
+            self.sync_edited_text();
+        }
+    }
+
     /// A typed character.
     fn character(&mut self, ch: char) {
         if ch.is_control() || (self.editing_todo.is_none() && !self.field_focused) {
             return;
         }
-        self.interaction.editing_text.push(ch);
-        self.place_ime();
-        if let Some((_, text)) = self.editing_todo.as_mut() {
-            *text = self.interaction.editing_text.clone();
-            self.repaint();
-        } else {
-            self.field_text = self.interaction.editing_text.clone();
-            if self.tab == Tab::Clipboard {
-                self.refresh();
-            } else {
-                self.repaint();
-            }
-        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        self.insert_str(s);
     }
 
     /// Answer one message. `None` means "not handled".
@@ -1008,7 +1197,8 @@ impl Panel {
                 Some(LRESULT(0))
             }
             WM_KEYDOWN => {
-                self.key(wparam.0 as u32);
+                let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                self.key(wparam.0 as u32, control);
                 Some(LRESULT(0))
             }
             WM_CHAR => {
@@ -1052,6 +1242,43 @@ impl Panel {
                 }
                 Some(LRESULT(0))
             }
+            WM_DPICHANGED => {
+                self.metrics = Metrics::new(unsafe { GetDpiForWindow(self.hwnd) });
+                self.painter = Painter::new().ok();
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    let rect = unsafe { *suggested };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                self.refresh();
+                Some(LRESULT(0))
+            }
+            WM_APP_SHOW => {
+                self.metrics = Metrics::new(unsafe { GetDpiForWindow(self.hwnd) });
+                let enabled = self.host.enabled_tabs();
+                let Some(wanted) = resolve_active_tab(self.host.remembered_tab(), enabled) else {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                    return Some(LRESULT(0));
+                };
+                if wanted != self.tab {
+                    self.switch_tab(wanted);
+                } else {
+                    self.refresh();
+                }
+                Some(LRESULT(0))
+            }
             WM_APP_REFRESH => {
                 self.refresh();
                 Some(LRESULT(0))
@@ -1069,6 +1296,7 @@ impl Panel {
 fn run(
     host: Arc<dyn Host>,
     slot: Arc<AtomicIsize>,
+    starting: Arc<AtomicBool>,
     geometry: (i32, i32, i32, i32),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     unsafe {
@@ -1089,7 +1317,10 @@ fn run(
     unsafe { RegisterClassExW(&class) };
 
     let (x, y, width, height) = geometry;
-    let tab = host.remembered_tab();
+    let enabled = host.enabled_tabs();
+    let Some(tab) = resolve_active_tab(host.remembered_tab(), enabled) else {
+        return Ok(());
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             // No activation flag: the panel must not take the foreground from
@@ -1117,6 +1348,7 @@ fn run(
     panel.refresh();
     PUMP.with(|pump| *pump.borrow_mut() = Some(panel));
     slot.store(hwnd.0 as isize, Ordering::Release);
+    starting.store(false, Ordering::Release);
 
     unsafe {
         let preference: i32 = DWMWCP_ROUND.0;
@@ -1228,6 +1460,22 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+fn resolve_active_tab(requested: Tab, enabled: (bool, bool)) -> Option<Tab> {
+    let is_enabled = |tab| match tab {
+        Tab::Todo => enabled.0,
+        Tab::Clipboard => enabled.1,
+    };
+    if is_enabled(requested) {
+        Some(requested)
+    } else if enabled.0 {
+        Some(Tab::Todo)
+    } else if enabled.1 {
+        Some(Tab::Clipboard)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,5 +1485,22 @@ mod tests {
         let expected: Vec<u16> = "WinBeautify.Flyout\0".encode_utf16().collect();
         let actual = unsafe { std::slice::from_raw_parts(CLASS_NAME.as_ptr(), expected.len()) };
         assert_eq!(actual, expected.as_slice());
+    }
+
+    #[test]
+    fn resolve_active_tab_falls_back_or_returns_none() {
+        assert_eq!(
+            resolve_active_tab(Tab::Clipboard, (true, true)),
+            Some(Tab::Clipboard)
+        );
+        assert_eq!(
+            resolve_active_tab(Tab::Clipboard, (true, false)),
+            Some(Tab::Todo)
+        );
+        assert_eq!(
+            resolve_active_tab(Tab::Todo, (false, true)),
+            Some(Tab::Clipboard)
+        );
+        assert_eq!(resolve_active_tab(Tab::Todo, (false, false)), None);
     }
 }

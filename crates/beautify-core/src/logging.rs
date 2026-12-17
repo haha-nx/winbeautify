@@ -31,13 +31,96 @@ pub fn directives(level: &str) -> String {
     directives
 }
 
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const LOG_MAX_BACKUPS: usize = 2;
+
+struct RollingFileWriter {
+    path: std::path::PathBuf,
+    max_bytes: u64,
+    max_backups: usize,
+    written: u64,
+    file: Option<std::fs::File>,
+}
+
+impl RollingFileWriter {
+    fn open(path: std::path::PathBuf, max_bytes: u64, max_backups: usize) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            max_bytes,
+            max_backups,
+            written,
+            file: Some(file),
+        })
+    }
+
+    fn archive_path(base: &std::path::Path, index: usize) -> std::path::PathBuf {
+        let stem = base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("winbeautify");
+        let ext = base.extension().and_then(|e| e.to_str()).unwrap_or("log");
+        base.with_file_name(format!("{stem}.{index}.{ext}"))
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        self.file = None;
+        for idx in (1..=self.max_backups).rev() {
+            let dst = Self::archive_path(&self.path, idx);
+            if idx == self.max_backups {
+                let _ = std::fs::remove_file(&dst);
+            }
+            let src = if idx == 1 {
+                self.path.clone()
+            } else {
+                Self::archive_path(&self.path, idx - 1)
+            };
+            if src.exists() {
+                let _ = std::fs::remove_file(&dst);
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+        let fresh = std::fs::File::create(&self.path)?;
+        self.file = Some(fresh);
+        self.written = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for RollingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written > 0 && self.written + buf.len() as u64 > self.max_bytes {
+            let _ = self.rotate();
+        }
+        let file = match self.file.as_mut() {
+            Some(f) => f,
+            None => {
+                self.file = Some(std::fs::File::create(&self.path)?);
+                self.written = 0;
+                self.file.as_mut().unwrap()
+            }
+        };
+        let n = file.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = self.file.as_mut() {
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+
 /// Install the global subscriber.
 ///
-/// The console layer is unconditional but only reaches a screen in debug builds,
-/// where the host keeps the console subsystem; the release binary is a GUI image
-/// with no console to write to, so `file_logging` is how a release build gets a
-/// log at all. The file sink stays opt-in because writing a log every few
-/// seconds would burn through SSD writes for no benefit on a healthy install.
+/// File logging rotates at 2 MB (keeping `.1.log` and `.2.log` archives). In
+/// debug builds logs also mirror to stderr so console launches remain readable.
 pub fn init(level: &str, to_file: bool) {
     use tracing_subscriber::prelude::*;
     use tracing_subscriber::EnvFilter;
@@ -51,11 +134,21 @@ pub fn init(level: &str, to_file: bool) {
     if to_file {
         let dir = paths::logs_dir();
         if std::fs::create_dir_all(&dir).is_ok() {
-            match std::fs::File::create(dir.join("winbeautify.log")) {
-                Ok(file) => {
+            match RollingFileWriter::open(
+                dir.join("winbeautify.log"),
+                LOG_MAX_BYTES,
+                LOG_MAX_BACKUPS,
+            ) {
+                Ok(writer) => {
                     let file_layer = tracing_subscriber::fmt::layer()
                         .with_ansi(false)
-                        .with_writer(std::sync::Mutex::new(file));
+                        .with_writer(std::sync::Mutex::new(writer));
+                    #[cfg(debug_assertions)]
+                    let _ = registry
+                        .with(file_layer)
+                        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+                        .try_init();
+                    #[cfg(not(debug_assertions))]
                     let _ = registry.with(file_layer).try_init();
                     return;
                 }
@@ -96,5 +189,30 @@ mod tests {
     fn the_configured_level_is_the_one_used() {
         assert!(directives("info").starts_with("info,"));
         assert!(directives("warn").starts_with("warn,"));
+    }
+
+    #[test]
+    fn rolling_file_rotates_when_exceeding_max_bytes() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("wb-roll-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let log = dir.join("winbeautify.log");
+        let mut writer = RollingFileWriter::open(log.clone(), 64, 2).unwrap();
+        writer.write_all(&[b'a'; 40]).unwrap();
+        writer.write_all(&[b'b'; 40]).unwrap();
+        writer.write_all(&[b'c'; 40]).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        assert!(log.exists());
+        assert!(dir.join("winbeautify.1.log").exists());
+        assert!(dir.join("winbeautify.2.log").exists());
+        assert_eq!(std::fs::read(&log).unwrap().len(), 40);
+        assert_eq!(std::fs::read(dir.join("winbeautify.1.log")).unwrap().len(), 40);
+        assert_eq!(std::fs::read(dir.join("winbeautify.2.log")).unwrap().len(), 40);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

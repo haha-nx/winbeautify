@@ -6,7 +6,6 @@
 //! handling completely independent of whichever window happens to have focus.
 
 use beautify_core::hotkey::{Binding, Modifier, Modifiers};
-use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -17,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_NOREMOVE, WM_APP, WM_HOTKEY,
 };
 
-use crate::win;
+use crate::host::AppContext;
 
 /// Posted to the hotkey thread to make it quit.
 const WM_APP_SHUTDOWN: u32 = WM_APP + 31;
@@ -84,7 +83,7 @@ impl HotkeyRegistry {
     ///
     /// Returns `None` when every binding failed to parse or register — which is
     /// not an error worth surfacing: the user simply has no hotkey.
-    pub fn start(bindings: Vec<(HotkeyAction, String)>, app: AppHandle) -> Option<Self> {
+    pub fn start(bindings: Vec<(HotkeyAction, String)>, app: AppContext) -> Option<Self> {
         let parsed: Vec<(HotkeyAction, Binding)> = bindings
             .into_iter()
             .filter_map(|(action, spec)| match beautify_core::hotkey::parse(&spec) {
@@ -137,7 +136,7 @@ impl Drop for HotkeyRegistry {
 
 fn run(
     bindings: Vec<(HotkeyAction, Binding)>,
-    app: AppHandle,
+    app: AppContext,
     ready: &std::sync::mpsc::Sender<Option<u32>>,
 ) -> Option<u32> {
     // Force the message queue into existence before registering: a hotkey with
@@ -206,7 +205,29 @@ fn run(
     Some(thread_id)
 }
 
-fn dispatch(app: &AppHandle, action: HotkeyAction) {
+/// Re-register all global hotkeys from `config`.
+pub fn collect_hotkeys(config: &beautify_core::Config) -> Vec<(HotkeyAction, String)> {
+    let mut entries = Vec::with_capacity(4);
+    if config.widget.enabled && config.clipboard.enabled {
+        entries.push((HotkeyAction::OpenClipboard, config.clipboard.hotkey.clone()));
+    }
+    if config.widget.enabled && config.todo.enabled {
+        entries.push((HotkeyAction::OpenTodo, config.todo.hotkey.clone()));
+    }
+    if config.snip.enabled {
+        entries.push((HotkeyAction::Snip, config.snip.hotkey.clone()));
+        entries.push((HotkeyAction::PinClipboard, config.clipboard.pin_hotkey.clone()));
+    }
+    entries
+}
+
+pub fn refresh(ctx: &AppContext, config: &beautify_core::Config) {
+    let mut guard = ctx.state().hotkeys.lock();
+    *guard = None;
+    *guard = HotkeyRegistry::start(collect_hotkeys(config), ctx.clone());
+}
+
+fn dispatch(app: &AppContext, action: HotkeyAction) {
     // Neither of these is a flyout: one takes the screen over, the other puts a
     // window on the desktop.
     if action == HotkeyAction::Snip {
@@ -227,18 +248,23 @@ fn dispatch(app: &AppHandle, action: HotkeyAction) {
         HotkeyAction::OpenTodo => beautify_core::model::FlyoutTab::Todo,
         HotkeyAction::Snip | HotkeyAction::PinClipboard => unreachable!("handled above"),
     };
-    // Toggle: pressing the hotkey while the panel is up should put it away. The
-    // flag is the authoritative answer, because asking a window whether it is
-    // visible round-trips to the main thread.
-    let visible = app
-        .state::<std::sync::Arc<crate::state::AppState>>()
-        .flyout_visible
-        .load(std::sync::atomic::Ordering::Acquire);
-    if visible {
-        win::hide_flyout(app);
-    } else if let Err(e) = win::show_flyout(app, tab) {
-        tracing::error!("could not show the flyout from a hotkey: {e}");
-    }
+    let dispatch_ctx = app.clone();
+    app.dispatch(move |ctx| {
+        let config = ctx.state().config.get();
+        if !crate::flyout::is_tab_enabled(&config, tab) {
+            return;
+        }
+        let visible = ctx
+            .state()
+            .flyout_visible
+            .load(std::sync::atomic::Ordering::Acquire);
+        if visible {
+            crate::flyout::hide(ctx);
+        } else {
+            crate::flyout::show(ctx, tab);
+        }
+        let _ = dispatch_ctx;
+    });
 }
 
 #[cfg(test)]
@@ -256,6 +282,22 @@ mod tests {
             assert_eq!(HotkeyAction::from_id(action.id()), Some(action));
         }
         assert_eq!(HotkeyAction::from_id(99), None);
+    }
+
+    #[test]
+    fn collect_hotkeys_filters_disabled_modules() {
+        let mut cfg = beautify_core::Config::default();
+        cfg.widget.enabled = true;
+        cfg.clipboard.enabled = false;
+        cfg.todo.enabled = true;
+        cfg.snip.enabled = false;
+        let ids: Vec<_> = collect_hotkeys(&cfg).into_iter().map(|(a, _)| a).collect();
+        assert_eq!(ids, vec![HotkeyAction::OpenTodo]);
+
+        cfg.widget.enabled = false;
+        cfg.snip.enabled = true;
+        let ids: Vec<_> = collect_hotkeys(&cfg).into_iter().map(|(a, _)| a).collect();
+        assert_eq!(ids, vec![HotkeyAction::Snip, HotkeyAction::PinClipboard]);
     }
 
     #[test]

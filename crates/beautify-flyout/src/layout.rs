@@ -20,7 +20,7 @@
 use crate::paint::Icon;
 use crate::{ClipFilter, ClipRow, Tab, TodoPage, TodoRow};
 
-use beautify_widget::layout::Rect;
+use beautify_ui::Rect;
 
 /// Shared with the painter: a text block of `n` lines at `size` pixels is
 /// `n * size * LINE_SPACING` tall, in the layout and on the screen.
@@ -383,6 +383,7 @@ pub enum Hit {
 /// `tab`, because the two have their own shapes.
 pub struct Rows<'a> {
     pub tab: Tab,
+    pub enabled_tabs: (bool, bool),
     pub clips: &'a [ClipRow],
     pub todos: &'a [TodoRow],
     /// Which clipboard kinds the list shows.
@@ -409,6 +410,7 @@ impl<'a> Rows<'a> {
     ) -> Self {
         Self {
             tab,
+            enabled_tabs: (true, true),
             clips,
             todos,
             filter,
@@ -416,6 +418,12 @@ impl<'a> Rows<'a> {
             stats,
             text_height,
         }
+    }
+
+    /// Restrict visible header tabs to `(todo, clipboard)`.
+    pub fn with_enabled_tabs(mut self, todo: bool, clipboard: bool) -> Self {
+        self.enabled_tabs = (todo, clipboard);
+        self
     }
 
     /// A measurer that gives every text block exactly one line.
@@ -588,10 +596,18 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
         window.top + metrics.header_height(),
     );
 
-    // Two tabs, left to right, of equal width.
+    // Enabled tabs only, left to right, of equal width.
+    let (todo_enabled, clipboard_enabled) = rows.enabled_tabs;
     let mut tabs = Vec::new();
     let mut left = header.left + metrics.padding();
     for tab in Tab::ALL {
+        let enabled = match tab {
+            Tab::Todo => todo_enabled,
+            Tab::Clipboard => clipboard_enabled,
+        };
+        if !enabled {
+            continue;
+        }
         let rect = Rect::new(
             left,
             header.center_y() - metrics.tab_height() * 0.5,
@@ -1409,5 +1425,72 @@ mod tests {
         let mut short = vec!["one".to_string()];
         clamp_lines(&mut short, 2);
         assert_eq!(short, vec!["one".to_string()]);
+    }
+
+    #[test]
+    fn single_enabled_tab_hides_disabled_tab_from_header_and_hit_testing() {
+        let m = metrics();
+        let clips = clips(1);
+        let clip_only = layout(
+            window(),
+            &m,
+            &Rows::new(
+                Tab::Clipboard,
+                &clips,
+                &[],
+                ClipFilter::All,
+                TodoPage::Open,
+                (1, 0),
+                &flat,
+            )
+            .with_enabled_tabs(false, true),
+            0.0,
+        );
+        assert_eq!(clip_only.tabs.len(), 1);
+        assert_eq!(clip_only.tabs[0].0, Tab::Clipboard);
+        let first_tab = clip_only.tabs[0].1;
+        assert_eq!(
+            clip_only.tab_at(first_tab.center_x(), first_tab.center_y()),
+            Some(Tab::Clipboard)
+        );
+        assert_eq!(
+            clip_only.tab_at(first_tab.right + m.px(12.0), first_tab.center_y()),
+            None
+        );
+
+        let todo_only = layout(
+            window(),
+            &m,
+            &Rows::new(
+                Tab::Todo,
+                &[],
+                &todos(1),
+                ClipFilter::All,
+                TodoPage::Open,
+                (0, 0),
+                &flat,
+            )
+            .with_enabled_tabs(true, false),
+            0.0,
+        );
+        assert_eq!(todo_only.tabs.len(), 1);
+        assert_eq!(todo_only.tabs[0].0, Tab::Todo);
+
+        let neither = layout(
+            window(),
+            &m,
+            &Rows::new(
+                Tab::Todo,
+                &[],
+                &[],
+                ClipFilter::All,
+                TodoPage::Open,
+                (0, 0),
+                &flat,
+            )
+            .with_enabled_tabs(false, false),
+            0.0,
+        );
+        assert!(neither.tabs.is_empty());
     }
 }

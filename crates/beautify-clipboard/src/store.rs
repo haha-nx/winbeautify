@@ -254,6 +254,7 @@ impl ClipStore {
     }
 
     fn prepare(conn: &Connection) -> Result<()> {
+        conn.busy_timeout(std::time::Duration::from_millis(3000))?;
         // WAL keeps the reader (UI) from blocking on the writer (listener).
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -347,11 +348,40 @@ impl ClipStore {
             }
         }
 
-        conn.pragma_update(None, "user_version", 3i64)?;
+        if version < 4 {
+            let has_column: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('clips') WHERE name = 'ocr_done'")?
+                .exists([])?;
+            if !has_column {
+                conn.execute(
+                    "ALTER TABLE clips ADD COLUMN ocr_done INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            conn.execute(
+                "UPDATE clips SET ocr_done = 1 WHERE ocr_text <> ''",
+                [],
+            )?;
+        }
+
+        conn.pragma_update(None, "user_version", 4i64)?;
         Ok(())
     }
 
-    /// Where an image row's `.bmp` lives, if it has one.
+    /// Look up content hash by stored blob path.
+    pub fn hash_by_path(&self, blob_path: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let hash: Option<String> = conn
+            .query_row(
+                "SELECT hash FROM clips WHERE blob_path = ?1",
+                params![blob_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hash)
+    }
+
+    /// Where an image row's blob lives, if it has one.
     pub fn image_path(&self, id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock();
         let path: Option<String> = conn
@@ -364,13 +394,21 @@ impl ClipStore {
         Ok(path.filter(|p| !p.is_empty()))
     }
 
-    /// Record the text recognised inside an image.
+    /// Record the text recognised inside an image and mark OCR finished.
     pub fn set_ocr_text(&self, id: i64, text: &str) -> Result<()> {
+        self.mark_ocr_done(id, Some(text))
+    }
+
+    /// Mark an image as processed by OCR so empty results are not retried on every boot.
+    pub fn mark_ocr_done(&self, id: i64, text: Option<&str>) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE clips SET ocr_text = ?1 WHERE id = ?2",
-            params![text, id],
-        )?;
+        match text {
+            Some(t) => conn.execute(
+                "UPDATE clips SET ocr_text = ?1, ocr_done = 1 WHERE id = ?2",
+                params![t, id],
+            )?,
+            None => conn.execute("UPDATE clips SET ocr_done = 1 WHERE id = ?1", params![id])?,
+        };
         Ok(())
     }
 
@@ -382,7 +420,7 @@ impl ClipStore {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, blob_path FROM clips
-             WHERE kind = 'image' AND ocr_text = '' AND blob_path <> ''
+             WHERE kind = 'image' AND ocr_done = 0 AND blob_path <> ''
              ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -393,45 +431,89 @@ impl ClipStore {
         &self.blob_dir
     }
 
-    /// Store a clip, de-duplicating against existing history.
-    ///
-    /// Returns the row id. The `max_entries` cap is enforced after the insert
-    /// so re-copying an old entry cannot evict itself.
-    ///
-    /// # Eviction
-    ///
-    /// `max_entries` caps the *total* row count, but pinned rows are never
-    /// evicted — the newest unpinned rows are dropped first. A user who pins
-    /// more than `max_entries` items therefore keeps all of them; pinning is
-    /// the explicit "do not throw this away" gesture, so it wins.
-    pub fn insert(&self, clip: &NewClip, max_entries: u32) -> Result<i64> {
-        let hash = clip.hash();
-        let now = now_millis();
-
-        let blob_path = match &clip.image_bmp {
-            Some(bytes) => {
-                std::fs::create_dir_all(self.blob_dir())?;
-                let path = self.blob_dir().join(format!("{now}-{hash}.bmp"));
-                std::fs::write(&path, bytes)?;
-                path.to_string_lossy().into_owned()
-            }
-            None => String::new(),
-        };
-
+    /// Look up whether a clip with this content hash already exists.
+    pub fn has_hash(&self, hash: &str) -> Result<Option<i64>> {
         let conn = self.conn.lock();
-        // Re-copying an existing clip just moves it back to the top.
-        let existing: Option<i64> = conn
+        Ok(conn
             .query_row("SELECT id FROM clips WHERE hash = ?1", params![hash], |r| {
                 r.get(0)
             })
-            .optional()?;
+            .optional()?)
+    }
 
-        if let Some(id) = existing {
+    /// Bump an existing clip to the top of history without rewriting its payload.
+    pub fn bump_timestamp(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE clips SET created_at = ?1 WHERE id = ?2",
+            params![now_millis(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Store a clip, de-duplicating against existing history.
+    pub fn insert(&self, clip: &NewClip, max_entries: u32) -> Result<i64> {
+        self.insert_with_quota(clip, max_entries, u64::MAX)
+    }
+
+    /// Store a clip, checking deduplication before encoding/writing to disk
+    /// and enforcing both `max_entries` and `max_total_bytes` caps afterwards.
+    pub fn insert_with_quota(
+        &self,
+        clip: &NewClip,
+        max_entries: u32,
+        max_total_bytes: u64,
+    ) -> Result<i64> {
+        let hash = clip.hash();
+        let now = now_millis();
+
+        // Check deduplication first so repeated copies of screenshots avoid
+        // any PNG encoding or disk I/O.
+        {
+            let conn = self.conn.lock();
+            if let Some(id) = conn
+                .query_row("SELECT id FROM clips WHERE hash = ?1", params![&hash], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+            {
+                conn.execute(
+                    "UPDATE clips SET created_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+                return Ok(id);
+            }
+        }
+
+        let (blob_path, stored_bytes) = match &clip.image_bmp {
+            Some(bytes) => {
+                std::fs::create_dir_all(self.blob_dir())?;
+                let (encoded, ext) = match crate::image::bmp_to_png(bytes) {
+                    Some(png) => (png, "png"),
+                    None => (bytes.clone(), "bmp"),
+                };
+                let path = self.blob_dir().join(format!("{now}-{hash}.{ext}"));
+                std::fs::write(&path, &encoded)?;
+                let len = encoded.len() as i64;
+                (path.to_string_lossy().into_owned(), len)
+            }
+            None => (String::new(), clip.bytes),
+        };
+
+        let conn = self.conn.lock();
+        // Re-check inside the write lock in case a concurrent thread inserted
+        // the same hash while the image was encoding.
+        if let Some(id) = conn
+            .query_row("SELECT id FROM clips WHERE hash = ?1", params![&hash], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+        {
             conn.execute(
                 "UPDATE clips SET created_at = ?1 WHERE id = ?2",
                 params![now, id],
             )?;
-            // The freshly written blob would otherwise be orphaned.
+            drop(conn);
             if !blob_path.is_empty() {
                 let _ = std::fs::remove_file(&blob_path);
             }
@@ -449,13 +531,13 @@ impl ClipStore {
                 blob_path,
                 clip.width,
                 clip.height,
-                clip.bytes,
+                stored_bytes,
                 now
             ],
         )?;
         let id = conn.last_insert_rowid();
         drop(conn);
-        self.evict(max_entries)?;
+        self.evict_with_limit(max_entries, max_total_bytes, Some(id))?;
         Ok(id)
     }
 
@@ -487,7 +569,7 @@ impl ClipStore {
             // One parameter, two columns: a screenshot is found by either
             // the words drawn in it or the label we generated for it.
             conditions.push(format!(
-                "(preview LIKE ?{index} ESCAPE '\\' OR ocr_text LIKE ?{index} ESCAPE '\\')",
+                "(preview LIKE ?{index} ESCAPE '\\' OR text LIKE ?{index} ESCAPE '\\' OR ocr_text LIKE ?{index} ESCAPE '\\')",
                 index = values.len(),
             ));
         }
@@ -575,29 +657,100 @@ impl ClipStore {
     }
 
     /// Drop the oldest unpinned rows past `max_entries`, deleting their blobs.
-    fn evict(&self, max_entries: u32) -> Result<()> {
-        let conn = self.conn.lock();
+    pub fn evict(&self, max_entries: u32) -> Result<()> {
+        self.evict_with_limit(max_entries, u64::MAX, None)
+    }
+
+    /// Enforce both `max_entries` and `max_total_bytes` on unpinned rows while
+    /// preserving all pinned rows and the newly inserted `protect_id`.
+    pub fn evict_with_limit(
+        &self,
+        max_entries: u32,
+        max_total_bytes: u64,
+        protect_id: Option<i64>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))?;
-        if total <= max_entries as i64 {
-            return Ok(());
-        }
-        let excess = total - max_entries as i64;
-        let paths: Vec<String> = {
+        let mut removed_paths: Vec<String> = Vec::new();
+        let mut to_delete: Vec<(i64, String, i64)> = Vec::new();
+
+        if total > max_entries as i64 {
+            let excess = total - max_entries as i64;
             let mut stmt = conn.prepare(
-                "SELECT blob_path FROM clips WHERE pinned = 0
-                 ORDER BY created_at ASC LIMIT ?1",
+                "SELECT id, blob_path, bytes FROM clips
+                 WHERE pinned = 0 AND (?1 IS NULL OR id <> ?1)
+                 ORDER BY created_at ASC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![excess], |r| r.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        conn.execute(
-            "DELETE FROM clips WHERE id IN (
-                 SELECT id FROM clips WHERE pinned = 0 ORDER BY created_at ASC LIMIT ?1
-             )",
-            params![excess],
-        )?;
+            let rows = stmt.query_map(params![protect_id, excess], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })?;
+            for row in rows {
+                to_delete.push(row?);
+            }
+        }
+
+        if !to_delete.is_empty() {
+            let tx = conn.transaction()?;
+            {
+                let mut del = tx.prepare("DELETE FROM clips WHERE id = ?1")?;
+                for (id, path, _) in to_delete.drain(..) {
+                    del.execute(params![id])?;
+                    if !path.is_empty() {
+                        removed_paths.push(path);
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+
+        if max_total_bytes < u64::MAX {
+            let mut total_bytes: u64 = conn
+                .query_row("SELECT COALESCE(SUM(bytes), 0) FROM clips", [], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .max(0) as u64;
+            if total_bytes > max_total_bytes {
+                let candidates: Vec<(i64, String, u64)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, blob_path, bytes FROM clips
+                         WHERE pinned = 0 AND (?1 IS NULL OR id <> ?1)
+                         ORDER BY created_at ASC",
+                    )?;
+                    let rows = stmt.query_map(params![protect_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?.max(0) as u64,
+                        ))
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let mut bye_ids = Vec::new();
+                for (id, path, b) in candidates {
+                    if total_bytes <= max_total_bytes {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_sub(b);
+                    bye_ids.push(id);
+                    if !path.is_empty() {
+                        removed_paths.push(path);
+                    }
+                }
+                if !bye_ids.is_empty() {
+                    let tx = conn.transaction()?;
+                    {
+                        let mut del = tx.prepare("DELETE FROM clips WHERE id = ?1")?;
+                        for id in bye_ids {
+                            del.execute(params![id])?;
+                        }
+                    }
+                    tx.commit()?;
+                }
+            }
+        }
+
         drop(conn);
-        for p in paths.iter().filter(|p| !p.is_empty()) {
+        for p in removed_paths {
             let _ = std::fs::remove_file(p);
         }
         Ok(())
@@ -657,10 +810,7 @@ fn escape_like(s: &str) -> String {
 }
 
 pub fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    beautify_core::now_millis()
 }
 
 #[cfg(test)]
@@ -914,5 +1064,74 @@ and more"));
         let rows = store.list("", ClipFilter::All, 10, 0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "a");
+    }
+
+    #[test]
+    fn empty_ocr_result_marks_done_and_stops_requeueing() {
+        let store = ClipStore::open_in_memory().unwrap();
+        let id = store
+            .insert(
+                &NewClip {
+                    kind: ClipKind::Image,
+                    text: String::new(),
+                    image_bmp: Some(vec![b'B', b'M', 1, 2, 3, 4]),
+                    width: 10,
+                    height: 10,
+                    bytes: 6,
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(store.images_without_ocr(10).unwrap().len(), 1);
+        store.mark_ocr_done(id, None).unwrap();
+        assert!(store.images_without_ocr(10).unwrap().is_empty());
+        let _ = store.delete(id);
+    }
+
+    #[test]
+    fn evict_preserves_pinned_and_newly_inserted_when_pinned_exceeds_max_entries() {
+        let store = ClipStore::open_in_memory().unwrap();
+        for i in 0..5 {
+            let id = store
+                .insert_with_quota(&text_clip(&format!("pin-{i}")), 3, u64::MAX)
+                .unwrap();
+            store.set_pinned(id, true).unwrap();
+        }
+        let fresh = store
+            .insert_with_quota(&text_clip("fresh-unpinned"), 3, u64::MAX)
+            .unwrap();
+        assert!(store.get(fresh).unwrap().is_some());
+        assert_eq!(store.list("", ClipFilter::All, 20, 0).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn search_matches_text_after_200_chars_and_ocr_text() {
+        let store = ClipStore::open_in_memory().unwrap();
+        let long = format!("{}NEEDLE_TAIL", "x".repeat(250));
+        store
+            .insert_with_quota(&text_clip(&long), 50, u64::MAX)
+            .unwrap();
+        let rows = store.list("NEEDLE_TAIL", ClipFilter::All, 10, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn decodes_both_png_and_legacy_bmp_headers() {
+        let bgra = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let png = crate::image::encode_bgra_to_png(2, 2, &bgra).expect("png encoding");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let (pw, ph, p_bgra) =
+            crate::image::decode_image_bytes_to_bgra(&png).expect("png decoding");
+        assert_eq!((pw, ph), (2, 2));
+        assert_eq!(p_bgra, bgra);
+
+        let dib = crate::image::bgra_to_dib(2, 2, &bgra);
+        let (bmp, _, _) = crate::dib::dib_to_bmp(&dib).expect("bmp");
+        let (bw, bh, b_bgra) =
+            crate::image::decode_image_bytes_to_bgra(&bmp).expect("bmp decoding");
+        assert_eq!((bw, bh), (2, 2));
+        assert_eq!(b_bgra, bgra);
     }
 }

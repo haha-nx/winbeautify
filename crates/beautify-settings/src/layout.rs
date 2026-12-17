@@ -164,9 +164,9 @@ impl Metrics {
         self.px(8.0)
     }
 
-    /// Room reserved for a slider's numeric read-out.
+    /// Room reserved for a slider's numeric read-out (`-5000 ms`, `2000 条`, `-200 px`).
     pub fn slider_readout_width(&self) -> f32 {
-        self.px(56.0)
+        self.px(70.0)
     }
 
     /// Width of a colour swatch.
@@ -849,11 +849,50 @@ mod tests {
         );
     }
 
+    /// Build a synthetic page to exercise row hint placement cleanly even though
+    /// production settings pages keep hints hidden.
+    fn build_synthetic_section(
+        section: &'static Section,
+        config: &Config,
+        devices: &Devices,
+    ) -> Layout {
+        let metrics = Metrics::new(96);
+        layout(
+            window(),
+            &metrics,
+            section,
+            config,
+            devices,
+            0.0,
+            &fake_measure,
+        )
+    }
+
     /// The hint must not be drawn through the first device line: the list has
     /// to start below it.
     #[test]
     fn the_checkbox_list_starts_below_its_hint() {
         use beautify_core::config::AudioSwitchMode;
+        use crate::devices::DeviceListKind;
+        use crate::schema::{Card, Field, Kind, Section};
+
+        const CARDS: &[Card] = &[Card {
+            title: Some("播放设备"),
+            fields: &[Field {
+                path: "audio_switch.speakers",
+                label: "扬声器",
+                hint: Some("合成测试说明。"),
+                kind: Kind::CheckboxList(DeviceListKind::Speakers),
+                when: None,
+            }],
+        }];
+        const SECTION: Section = Section {
+            id: "audio",
+            title: "音频切换",
+            description: "",
+            cards: CARDS,
+            is_about: false,
+        };
 
         let mut config = Config::default();
         config.audio_switch.enabled = true;
@@ -863,7 +902,7 @@ mod tests {
             microphones: Vec::new(),
         };
 
-        let layout = build_with("audio", &config, &devices, 0.0);
+        let layout = build_synthetic_section(&SECTION, &config, &devices);
         let row = row_for(&layout, "audio_switch.speakers").expect("the row");
         assert!(!row.hint.is_empty(), "the row has a hint to place");
         assert!(
@@ -986,8 +1025,37 @@ mod tests {
 
     #[test]
     fn a_row_with_a_hint_is_taller_than_one_without() {
+        use crate::schema::{Card, Field, Kind, Section};
+
+        const CARDS: &[Card] = &[Card {
+            title: None,
+            fields: &[
+                Field {
+                    path: "widget.enabled",
+                    label: "开关 A",
+                    hint: Some("合成提示"),
+                    kind: Kind::Switch,
+                    when: None,
+                },
+                Field {
+                    path: "taskbar.enabled",
+                    label: "开关 B",
+                    hint: None,
+                    kind: Kind::Switch,
+                    when: None,
+                },
+            ],
+        }];
+        const SECTION: Section = Section {
+            id: "test",
+            title: "测试",
+            description: "",
+            cards: CARDS,
+            is_about: false,
+        };
+
         let config = Config::default();
-        let layout = build("appearance", &config, 0.0);
+        let layout = build_synthetic_section(&SECTION, &config, &Devices::default());
         let rows: Vec<&Row> = layout
             .content
             .cards
@@ -1006,8 +1074,28 @@ mod tests {
     /// its own hint. This is the assertion that catches that.
     #[test]
     fn a_label_gets_one_line_and_its_hint_the_next() {
+        use crate::schema::{Card, Field, Kind, Section};
+
+        const CARDS: &[Card] = &[Card {
+            title: None,
+            fields: &[Field {
+                path: "widget.enabled",
+                label: "开关 A",
+                hint: Some("合成提示"),
+                kind: Kind::Switch,
+                when: None,
+            }],
+        }];
+        const SECTION: Section = Section {
+            id: "test",
+            title: "测试",
+            description: "",
+            cards: CARDS,
+            is_about: false,
+        };
+
         let metrics = Metrics::new(96);
-        let layout = build("appearance", &Config::default(), 0.0);
+        let layout = build_synthetic_section(&SECTION, &Config::default(), &Devices::default());
         let line = metrics.label_size() * LINE_SPACING;
         let rows: Vec<&Row> = layout
             .content

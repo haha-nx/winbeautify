@@ -1,58 +1,93 @@
-#Requires -Version 7
-<#
+﻿<#
 .SYNOPSIS
-    Build the release package the self-updater consumes.
+    Build both the Windows NSIS installer and the seamless self-update payload.
 
 .DESCRIPTION
-    Builds the app and the TAP DLL, stages exactly the files an install
-    directory needs (winbeautify.exe + beautify_taskbar_tap.dll), zips them,
-    and writes the `.sha256` sidecar the updater verifies the download
-    against.
-
-    Asset naming is a contract with crates/beautify-update/src/release.rs:
-    `WinBeautify-v<version>-x64.zip` + `.sha256`, uploaded to a GitHub release
-    tagged `v<version>`.
+    Builds `winbeautify.exe` and `beautify_taskbar_tap.dll` in release mode,
+    packs:
+      1. `WinBeautify_<version>_x64-setup.exe` + `.sha256` (for GitHub Release downloads)
+      2. `WinBeautify-v<version>-x64.zip` + `.sha256` (for in-app seamless self-update)
 
 .EXAMPLE
-    pwsh tools/make-release.ps1            # → target/release/dist/
+    pwsh tools/make-release.ps1            # -> target/release/dist/
 #>
 param(
-    # Where the zip and its sidecar land (relative to the repo root).
+    # Where the installer, zip and sha256 sidecars land (relative to repo root).
     [string]$OutDir = "target/release/dist"
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
-# The workspace version from [workspace.package] — the same value the exe
-# reports, which is what the updater compares the release feed against.
 $version = (Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
 $tag = "v$version"
 $zipName = "WinBeautify-$tag-x64.zip"
+$setupName = "WinBeautify_${version}_x64-setup.exe"
+
+function Resolve-Makensis {
+    if ($env:MAKENSIS -and (Test-Path $env:MAKENSIS)) {
+        return $env:MAKENSIS
+    }
+    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "tauri\NSIS\makensis.exe"),
+        "C:\Program Files (x86)\NSIS\makensis.exe",
+        "C:\Program Files\NSIS\makensis.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) {
+            return $candidate
+        }
+    }
+    throw "Could not locate makensis.exe. Install NSIS 3.x or set `$env:MAKENSIS."
+}
+
+$makensis = Resolve-Makensis
 
 Write-Host "== building winbeautify $tag =="
 cargo build --release -p winbeautify -p beautify-taskbar-tap
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-# Stage exactly the payload layout apply_payload expects: flat, exe at the
-# root, nothing else — the install directory must not inherit build noise.
+# Stage the runtime payload and font notice so neither archive nor installer picks up build noise.
 $stage = Join-Path ([IO.Path]::GetTempPath()) "winbeautify-release-$version"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item "target/release/winbeautify.exe" $stage
 Copy-Item "target/release/beautify_taskbar_tap.dll" $stage
+Copy-Item "crates/beautify-ui/assets/fonts/NOTICE-MiSans.txt" $stage
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-$zip = Join-Path $OutDir $zipName
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+$outAbs = (Resolve-Path $OutDir).Path
+$zip = Join-Path $outAbs $zipName
+$setup = Join-Path $outAbs $setupName
 
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -Path "$zip.sha256" -Value "$hash  $zipName"
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+$zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path "$zip.sha256" -Value "$zipHash  $zipName"
+
+$iconAbs = (Resolve-Path "app/icons/icon.ico").Path
+& $makensis `
+    /V3 `
+    /INPUTCHARSET UTF8 `
+    "/DVERSION=$version" `
+    "/DBINARY_DIR=$stage" `
+    "/DICON_PATH=$iconAbs" `
+    "/DOUTPUT_FILE=$setup" `
+    "tools\installer.nsi"
+if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+$setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path "$setup.sha256" -Value "$setupHash  $setupName"
 
 Remove-Item $stage -Recurse -Force
 
 Write-Host ""
-Write-Host "发布包就绪:"
-Write-Host "  $zip"
-Write-Host "  $zip.sha256  ($hash)"
-Write-Host "把这两个文件传到 GitHub Release(tag $tag)的附件里,更新器即可发现它。"
+Write-Host "发布产物就绪:"
+Write-Host "  安装包: $setup"
+Write-Host "  安装包校验: $setup.sha256 ($setupHash)"
+Write-Host "  自更新包: $zip"
+Write-Host "  自更新校验: $zip.sha256 ($zipHash)"
+Write-Host "上传以上文件至 GitHub Release (tag $tag) 即可。"

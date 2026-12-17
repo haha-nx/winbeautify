@@ -9,13 +9,14 @@
 use beautify_core::model::{MediaSnapshot, PlaybackStatus};
 use std::sync::Arc;
 use std::time::Instant;
-use windows::core::{Interface, Result as WinResult};
+use windows::core::{IUnknown, Interface, Result as WinResult};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as WinStatus,
 };
+use windows::Media::MediaPlaybackType;
 use windows::Storage::Streams::{DataReader, IInputStream};
 
 /// A transport command issued by the widget.
@@ -112,6 +113,8 @@ pub struct GsmtcSession {
     /// back.
     tokens: Vec<i64>,
     manager_token: Option<i64>,
+    sessions_token: Option<i64>,
+    wake: Option<WakeEvent>,
     /// Last reported position and when we read it, for interpolation.
     anchor: Option<(i64, Instant)>,
     /// The position Windows reported on the previous refresh.
@@ -122,7 +125,7 @@ pub struct GsmtcSession {
     last_reported_ms: i64,
     /// Artwork for the track it belongs to, so we only decode it once.
     artwork_key: String,
-    artwork: String,
+    artwork: Option<Arc<[u8]>>,
     /// Album art often is not ready when the metadata arrives, so a failed
     /// fetch is retried a few times before the track is given up on.
     artwork_attempts: u32,
@@ -139,10 +142,12 @@ impl GsmtcSession {
             session: None,
             tokens: Vec::new(),
             manager_token: None,
+            sessions_token: None,
+            wake: None,
             anchor: None,
             last_reported_ms: 0,
             artwork_key: String::new(),
-            artwork: String::new(),
+            artwork: None,
             artwork_attempts: 0,
             artwork_next_try: None,
             last: MediaSnapshot::default(),
@@ -155,6 +160,7 @@ impl GsmtcSession {
     /// Callbacks run on RPC threads and must not touch the session objects, so
     /// signalling the event is the entire body of every handler.
     pub fn subscribe(&mut self, wake: WakeEvent) {
+        self.wake = Some(wake.clone());
         if self.manager_token.is_none() {
             let w = wake.clone();
             let handler = TypedEventHandler::new(move |_, _| {
@@ -165,7 +171,19 @@ impl GsmtcSession {
                 self.manager_token = Some(token);
             }
         }
-        self.attach_session_handlers(wake);
+        if self.sessions_token.is_none() {
+            let w = wake.clone();
+            let handler = TypedEventHandler::new(move |_, _| {
+                w.signal();
+                Ok(())
+            });
+            if let Ok(token) = self.manager.SessionsChanged(&handler) {
+                self.sessions_token = Some(token);
+            }
+        }
+        if self.tokens.is_empty() && self.session.is_some() {
+            self.attach_session_handlers(wake);
+        }
     }
 
     fn attach_session_handlers(&mut self, wake: WakeEvent) {
@@ -221,30 +239,28 @@ impl GsmtcSession {
     /// `artwork_budget` caps how many bytes of album art we are willing to
     /// base64 into the snapshot.
     pub fn refresh(&mut self, artwork_budget: usize) -> MediaSnapshot {
-        // Re-resolve the session first: apps come and go constantly, and
-        // `GetCurrentSession` is the only way to notice.
-        match self.manager.GetCurrentSession() {
-            Ok(session) => {
-                let id = session
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or_default();
-                let changed = id != self.session_id || self.session.is_none();
+        // Re-resolve across all active sessions, keeping only Music sessions so
+        // video players or browser videos never hijack lyrics or spectrum.
+        let picked = self.pick_music_session();
+        match picked {
+            Some((session, id)) => {
+                let changed = !same_session(self.session.as_ref(), &session) || id != self.session_id;
                 if changed {
                     self.detach_session_handlers();
-                    self.session_id = id.clone();
+                    self.session_id = id;
                     self.session = Some(session);
                     self.anchor = None;
                     self.last_reported_ms = 0;
                     self.artwork_key.clear();
-                    self.artwork.clear();
+                    self.artwork = None;
                     self.artwork_attempts = 0;
                     self.artwork_next_try = None;
+                    if let Some(wake) = self.wake.clone() {
+                        self.attach_session_handlers(wake);
+                    }
                 }
             }
-            Err(_) => {
-                // No session at all: `GetCurrentSession` reports a null pointer
-                // as an error, which is the normal "nothing is playing" path.
+            None => {
                 if self.session.is_some() {
                     self.detach_session_handlers();
                     self.session = None;
@@ -252,7 +268,7 @@ impl GsmtcSession {
                     self.anchor = None;
                     self.last_reported_ms = 0;
                     self.artwork_key.clear();
-                    self.artwork.clear();
+                    self.artwork = None;
                     self.artwork_attempts = 0;
                     self.artwork_next_try = None;
                 }
@@ -335,7 +351,7 @@ impl GsmtcSession {
         );
         if key != self.artwork_key {
             self.artwork_key = key;
-            self.artwork.clear();
+            self.artwork = None;
             self.artwork_attempts = 0;
             // Media apps publish the metadata before the artwork is readable, so
             // the first attempt usually fails. Give it a moment, then retry.
@@ -346,26 +362,25 @@ impl GsmtcSession {
             .artwork_next_try
             .map(|at| Instant::now() >= at)
             .unwrap_or(false);
-        if self.artwork.is_empty() && due && self.artwork_attempts < ARTWORK_MAX_ATTEMPTS {
+        if self.artwork.is_none() && due && self.artwork_attempts < ARTWORK_MAX_ATTEMPTS {
             self.artwork_attempts += 1;
             self.artwork = artwork_source
-                .and_then(|reference| read_artwork(&reference, artwork_budget))
-                .unwrap_or_default();
-            self.artwork_next_try = if self.artwork.is_empty() {
+                .and_then(|reference| read_artwork(&reference, artwork_budget));
+            self.artwork_next_try = if self.artwork.is_none() {
                 Some(Instant::now() + ARTWORK_RETRY_DELAY)
             } else {
                 None
             };
-            if self.artwork.is_empty() {
+            if let Some(bytes) = self.artwork.as_ref() {
                 tracing::debug!(
                     attempt = self.artwork_attempts,
-                    "album art not readable yet; will retry"
+                    bytes = bytes.len(),
+                    "album art resolved"
                 );
             } else {
                 tracing::debug!(
                     attempt = self.artwork_attempts,
-                    encoded_bytes = self.artwork.len(),
-                    "album art resolved"
+                    "album art not readable yet; will retry"
                 );
             }
         }
@@ -413,6 +428,72 @@ impl GsmtcSession {
         self.last.has_session
     }
 
+    pub fn active_source_app(&self) -> Option<&str> {
+        if self.session.is_some() && !self.session_id.is_empty() {
+            Some(&self.session_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.last.status == PlaybackStatus::Playing
+    }
+
+    fn pick_music_session(&self) -> Option<(Session, String)> {
+        let sessions = self.manager.GetSessions().ok()?;
+        let count = sessions.Size().ok()?;
+        if count == 0 {
+            return None;
+        }
+        let current_id = self
+            .manager
+            .GetCurrentSession()
+            .ok()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|s| s.to_string_lossy());
+
+        let mut entries: Vec<(Session, MusicCandidate)> = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(session) = sessions.GetAt(i) else {
+                continue;
+            };
+            let source_id = session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let (is_music, is_playing) = if is_excluded_non_music_source(&source_id) {
+                (false, false)
+            } else {
+                match session.GetPlaybackInfo() {
+                    Ok(info) => {
+                        let is_music = info
+                            .PlaybackType()
+                            .ok()
+                            .and_then(|r| r.Value().ok())
+                            == Some(MediaPlaybackType::Music);
+                        let is_playing = info.PlaybackStatus() == Ok(WinStatus::Playing);
+                        (is_music, is_playing)
+                    }
+                    Err(_) => (false, false),
+                }
+            };
+            entries.push((
+                session,
+                MusicCandidate {
+                    source_id,
+                    is_music,
+                    is_playing,
+                },
+            ));
+        }
+
+        let candidates: Vec<MusicCandidate> = entries.iter().map(|(_, c)| c.clone()).collect();
+        let chosen_idx = select_best_music_index(&candidates, current_id.as_deref())?;
+        let (session, cand) = entries.swap_remove(chosen_idx);
+        Some((session, cand.source_id))
+    }
+
     pub fn snapshot(&self) -> &MediaSnapshot {
         &self.last
     }
@@ -437,6 +518,150 @@ impl GsmtcSession {
         if let Err(e) = result {
             tracing::debug!("media command {command:?} failed: {e}");
         }
+    }
+}
+
+impl Drop for GsmtcSession {
+    fn drop(&mut self) {
+        self.detach_session_handlers();
+        if let Some(token) = self.manager_token.take() {
+            let _ = self.manager.RemoveCurrentSessionChanged(token);
+        }
+        if let Some(token) = self.sessions_token.take() {
+            let _ = self.manager.RemoveSessionsChanged(token);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MusicCandidate {
+    pub source_id: String,
+    pub is_music: bool,
+    pub is_playing: bool,
+}
+
+const EXCLUDED_NON_MUSIC_STEMS: &[&str] = &[
+    // Browsers frequently self-report MediaPlaybackType::Music for HTML5 <video>.
+    "chrome",
+    "msedge",
+    "msedgewebview2",
+    "firefox",
+    "brave",
+    "opera",
+    "operagx",
+    "vivaldi",
+    "qqbrowser",
+    "360se",
+    "360chrome",
+    "360chromex",
+    "sogouexplorer",
+    "liebao",
+    "quark",
+    "ucbrowser",
+    "centbrowser",
+    "chromium",
+    "waterfox",
+    "librewolf",
+    "floorp",
+    "zen",
+    "arc",
+    "tor",
+    "308046b0af4a39cb",
+    "6f193ccc56814779",
+    // Dedicated video / streaming desktop players.
+    "bilibili",
+    "vlc",
+    "potplayer",
+    "potplayermini",
+    "potplayermini64",
+    "mpv",
+    "mpc-hc",
+    "mpc-hc64",
+    "mpc-be",
+    "mpc-be64",
+    "kmplayer",
+    "gom",
+    "iqiyi",
+    "qqlive",
+    "youku",
+    "douyin",
+    "kodi",
+    "plex",
+    "emby",
+    "jellyfin",
+];
+
+const EXCLUDED_BROWSER_PREFIXES: &[&str] = &[
+    "chrome",
+    "msedge",
+    "msedgewebview2",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "qqbrowser",
+    "chromium",
+    "arc",
+];
+
+/// Filters out web browsers and dedicated video players whose GSMTC sessions
+/// self-report `MediaPlaybackType::Music` (notably Chrome/Edge web video).
+pub(crate) fn is_excluded_non_music_source(source_app: &str) -> bool {
+    let trimmed = source_app.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let tail = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    let no_exe = tail.strip_suffix(".exe").unwrap_or(tail);
+    let stem = no_exe.split(['!', '_']).next().unwrap_or(no_exe);
+    let before_crx = no_exe.split("._").next().unwrap_or(no_exe);
+
+    if EXCLUDED_NON_MUSIC_STEMS.contains(&stem)
+        || EXCLUDED_NON_MUSIC_STEMS.contains(&before_crx)
+        || stem.starts_with("potplayer")
+        || stem == "microsoft.zunevideo"
+        || stem == "microsoft.microsoftedge"
+        || stem.starts_with("microsoft.microsoftedge.")
+        || stem == "mozilla.firefox"
+    {
+        return true;
+    }
+
+    if let Some((first_dot, _)) = stem.split_once('.') {
+        if EXCLUDED_BROWSER_PREFIXES.contains(&first_dot) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn select_best_music_index(
+    candidates: &[MusicCandidate],
+    current_id: Option<&str>,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_music && !is_excluded_non_music_source(&c.source_id))
+        .max_by_key(|(idx, c)| {
+            let matches_current = current_id
+                .is_some_and(|cur| !cur.is_empty() && cur.eq_ignore_ascii_case(&c.source_id));
+            (c.is_playing, matches_current, usize::MAX - *idx)
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn same_session(existing: Option<&Session>, candidate: &Session) -> bool {
+    let Some(existing) = existing else {
+        return false;
+    };
+    match (
+        existing.cast::<IUnknown>(),
+        candidate.cast::<IUnknown>(),
+    ) {
+        (Ok(a), Ok(b)) => a.as_raw() == b.as_raw(),
+        _ => false,
     }
 }
 
@@ -466,11 +691,11 @@ const ARTWORK_FIRST_DELAY: std::time::Duration = std::time::Duration::from_milli
 const ARTWORK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 const ARTWORK_MAX_ATTEMPTS: u32 = 12;
 
-/// Read the album art into a `data:` URL the webview can render directly.
+/// Read the album art raw encoded bytes directly (no Base64 overhead).
 fn read_artwork(
     reference: &windows::Storage::Streams::IRandomAccessStreamReference,
     budget: usize,
-) -> Option<String> {
+) -> Option<Arc<[u8]>> {
     let stream = match reference.OpenReadAsync().ok().and_then(|op| op.join().ok()) {
         Some(stream) => stream,
         None => {
@@ -478,20 +703,6 @@ fn read_artwork(
             return None;
         }
     };
-    // Media apps are not consistent here. QQ Music reports
-    // "image/jpeg,image/jpe,image/jpg" — a comma-separated list — which would
-    // corrupt the `data:` URL, because everything after the first comma is read
-    // as the payload. Keep only the first type and insist it is an image.
-    let content_type = stream
-        .ContentType()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-    let content_type = content_type
-        .split([',', ';'])
-        .map(str::trim)
-        .find(|part| part.starts_with("image/"))
-        .unwrap_or("image/png")
-        .to_string();
     let size = stream.Size().ok()? as usize;
     if size == 0 || size > budget {
         tracing::debug!(size, budget, "artwork: size rejected");
@@ -506,7 +717,6 @@ fn read_artwork(
         }
     };
     let reader = DataReader::CreateDataReader(&input).ok()?;
-    // `LoadAsync` is capped at u32; the budget check above keeps this honest.
     match reader.LoadAsync(size as u32).ok().and_then(|op| op.join().ok()) {
         Some(_) => {}
         None => {
@@ -517,10 +727,7 @@ fn read_artwork(
     let mut buffer = vec![0u8; size];
     reader.ReadBytes(&mut buffer).ok()?;
 
-    Some(format!(
-        "data:{content_type};base64,{}",
-        beautify_core::model::base64::encode(&buffer)
-    ))
+    Some(Arc::from(buffer))
 }
 
 #[cfg(test)]
@@ -554,5 +761,107 @@ mod interpolation_tests {
     fn a_negative_elapsed_time_cannot_rewind_the_playhead() {
         // `Instant::elapsed` cannot go backwards, but a clock change could.
         assert_eq!(interpolate(1_000, -500, true, 0), 1_000);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn cand(id: &str, music: bool, playing: bool) -> MusicCandidate {
+        MusicCandidate {
+            source_id: id.to_string(),
+            is_music: music,
+            is_playing: playing,
+        }
+    }
+
+    #[test]
+    fn excludes_non_music_even_when_playing_and_current() {
+        let list = vec![
+            cand("msedge.exe", false, true),
+            cand("potplayer.exe", false, true),
+        ];
+        assert_eq!(select_best_music_index(&list, Some("msedge.exe")), None);
+    }
+
+    #[test]
+    fn prefers_playing_music_over_paused_current() {
+        let list = vec![
+            cand("msedge.exe", false, true),
+            cand("QQMusic.exe", true, false),
+            cand("cloudmusic.exe", true, true),
+        ];
+        assert_eq!(select_best_music_index(&list, Some("QQMusic.exe")), Some(2));
+    }
+
+    #[test]
+    fn prefers_current_id_among_tied_music_sessions() {
+        let list = vec![
+            cand("QQMusic.exe", true, true),
+            cand("Spotify.exe", true, true),
+        ];
+        assert_eq!(select_best_music_index(&list, Some("Spotify.exe")), Some(1));
+    }
+
+    #[test]
+    fn rejects_browsers_and_video_players_even_when_reporting_music() {
+        for app in [
+            "",
+            "chrome.exe",
+            "Chrome",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "msedge.exe",
+            "MSEdge",
+            "MSEdge._crx_abcdef",
+            "firefox.exe",
+            "308046B0AF4A39CB",
+            "brave.exe",
+            "opera.exe",
+            "qqbrowser.exe",
+            "bilibili.exe",
+            "PotPlayerMini64.exe",
+            "vlc.exe",
+            "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo",
+        ] {
+            assert!(
+                is_excluded_non_music_source(app),
+                "{app:?} should be excluded as browser/video source"
+            );
+        }
+
+        for app in [
+            "cloudmusic.exe",
+            "QQMusic.exe",
+            "Spotify.exe",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+            "lx-music-desktop.exe",
+            "YesPlayMusic.exe",
+            "foobar2000.exe",
+            "KuGou.exe",
+            "QishuiMusic.exe",
+        ] {
+            assert!(
+                !is_excluded_non_music_source(app),
+                "{app:?} is a music app and must not be excluded"
+            );
+        }
+    }
+
+    #[test]
+    fn select_best_music_ignores_playing_browser_even_if_is_music_true() {
+        let browser_only = vec![
+            cand("chrome.exe", true, true),
+            cand("MSEdge._crx_abcdef", true, true),
+        ];
+        assert_eq!(select_best_music_index(&browser_only, Some("chrome.exe")), None);
+
+        let mixed = vec![
+            cand("chrome.exe", true, true),
+            cand("QQMusic.exe", true, false),
+        ];
+        assert_eq!(select_best_music_index(&mixed, Some("chrome.exe")), Some(1));
     }
 }

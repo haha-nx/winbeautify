@@ -26,8 +26,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 
-use beautify_widget::canvas::{Canvas, TextEngine};
-use beautify_widget::theme::Rgba;
+use beautify_ui::canvas::{Canvas, TextEngine};
+use beautify_ui::theme::Rgba;
 
 use crate::controls::{self, Part};
 use crate::geom::Rect;
@@ -84,6 +84,10 @@ pub struct StatusText {
     pub spectrum_tone: Tone,
     pub clipboard: String,
     pub clipboard_tone: Tone,
+    pub update: String,
+    pub update_tone: Tone,
+    /// When `true`, the sidebar draws a bright green dot beside 「关于」.
+    pub update_available: bool,
     /// Live values for the 关于 page's read-only rows.
     pub info: Vec<(InfoKey, String)>,
 }
@@ -188,10 +192,10 @@ impl Painter {
         interaction: &Interaction,
         status: &StatusText,
     ) -> Result<()> {
-        let (Some(target), Some(_brush)) = (self.target.clone(), self.brush.clone()) else {
+        let (Some(target), Some(brush)) = (self.target.clone(), self.brush.clone()) else {
             return Ok(());
         };
-        let canvas = Canvas::new(&target)?;
+        let canvas = Canvas::with_brush(&target, brush);
         // Direct2D only presents a frame when `BeginDraw` and `EndDraw` are
         // matched; every call between them is buffered and any call outside is
         // silently discarded. Getting this wrong produces a window that is
@@ -230,7 +234,7 @@ impl Painter {
         canvas.fill_rect(sidebar, palette.sidebar);
         canvas.fill_rect(layout.titlebar, palette.titlebar);
 
-        self.draw_nav(canvas, layout, metrics, palette, interaction)?;
+        self.draw_nav(canvas, layout, metrics, palette, interaction, status)?;
         self.draw_titlebar(canvas, layout, metrics, palette, interaction)?;
 
         // The page is clipped to its viewport so a row scrolling up disappears
@@ -384,6 +388,7 @@ impl Painter {
         metrics: &Metrics,
         palette: &Palette,
         interaction: &Interaction,
+        status: &StatusText,
     ) -> Result<()> {
         let size = metrics.label_size() + 0.5;
         let format = self.text.format(size, TITLE_WEIGHT)?;
@@ -399,14 +404,21 @@ impl Painter {
             } else {
                 palette.text_dim
             };
+            let show_dot = item.section.is_about && status.update_available;
+            let dot_reserve = if show_dot { metrics.px(16.0) } else { 0.0 };
             let text_rect = Rect::new(
                 rect.left + metrics.px(12.0),
                 rect.top,
-                rect.right - metrics.px(6.0),
+                (rect.right - metrics.px(6.0) - dot_reserve).max(rect.left + metrics.px(12.0)),
                 rect.bottom,
             );
             let title = self.fitted(item.section.title, &format, text_rect.width());
             self.text_in(canvas, text_rect, &title, &format, colour);
+            if show_dot {
+                let title_w = self.text.measure(&title, &format, text_rect.width());
+                let dot = nav_update_dot_rect(rect, text_rect.left, title_w, metrics);
+                canvas.fill_rounded(dot, dot.height() * 0.5, palette.update_dot);
+            }
         }
         Ok(())
     }
@@ -818,6 +830,7 @@ impl Painter {
                     StatusKind::Taskbar => (&status.taskbar, status.taskbar_tone),
                     StatusKind::Spectrum => (&status.spectrum, status.spectrum_tone),
                     StatusKind::Clipboard => (&status.clipboard, status.clipboard_tone),
+                    StatusKind::Update => (&status.update, status.update_tone),
                 };
                 let colour = match tone {
                     Tone::On => palette.ok,
@@ -1368,6 +1381,16 @@ fn current_section_description(layout: &Layout) -> &'static str {
         .unwrap_or("")
 }
 
+/// Bright green indicator dot beside the sidebar "关于" text when an update
+/// is available.
+fn nav_update_dot_rect(nav_rect: Rect, text_left: f32, title_width: f32, metrics: &Metrics) -> Rect {
+    let diameter = metrics.px(7.5);
+    let left = (text_left + title_width + metrics.px(7.0))
+        .min((nav_rect.right - metrics.px(10.0) - diameter).max(text_left));
+    let top = nav_rect.center_y() - diameter * 0.5;
+    Rect::new(left, top, left + diameter, top + diameter)
+}
+
 /// The field a row belongs to, for callers that only have the row index.
 pub fn field_of(layout: &Layout, row_index: usize) -> Option<&'static Field> {
     layout
@@ -1509,5 +1532,18 @@ mod tests {
                 "the palette ran off the right edge: {popup:?}"
             );
         }
+    }
+
+    #[test]
+    fn nav_update_dot_sits_beside_about_label_inside_pill() {
+        let metrics = Metrics::new(96);
+        let nav_rect = Rect::new(5.5, 360.0, 170.5, 392.0);
+        let text_left = nav_rect.left + metrics.px(12.0);
+        let title_width = 28.0;
+        let dot = nav_update_dot_rect(nav_rect, text_left, title_width, &metrics);
+        assert!(dot.left > text_left + title_width);
+        assert!(dot.right < nav_rect.right);
+        assert!((dot.center_y() - nav_rect.center_y()).abs() < 0.01);
+        assert!((dot.width() - dot.height()).abs() < 0.01);
     }
 }

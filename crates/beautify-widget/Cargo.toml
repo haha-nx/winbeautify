@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 beautify-core.workspace = true
 beautify-taskbar.workspace = true
+beautify-ui.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 

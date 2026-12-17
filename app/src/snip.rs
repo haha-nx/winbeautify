@@ -7,16 +7,11 @@
 use std::sync::Arc;
 
 use beautify_snip::{Host, Options, Outcome};
-use tauri::{AppHandle, Manager};
 
-use crate::state::AppState;
+use crate::host::AppContext;
 
-/// Start a region capture.
-///
-/// Returns `Err` with something to show the user when the request cannot be
-/// honoured at all — the feature is off, or another capture is already running.
-pub fn start(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<Arc<AppState>>();
+pub fn start(app: &AppContext) -> Result<(), String> {
+    let state = app.state();
     let config = state.config.get();
     if !config.snip.enabled {
         return Err("截图功能已在设置中关闭".into());
@@ -42,8 +37,8 @@ pub fn close_pins() {
 /// Pin whatever image the clipboard holds — Snipaste's F3.
 ///
 /// Returns the size, for the log and the settings page's "last action" line.
-pub fn pin_clipboard(app: &AppHandle) -> Result<String, String> {
-    let state = app.state::<Arc<AppState>>();
+pub fn pin_clipboard(app: &AppContext) -> Result<String, String> {
+    let state = app.state();
     if !state.config.get().snip.enabled {
         return Err("截图功能已在设置中关闭".into());
     }
@@ -70,7 +65,7 @@ pub fn pin_clipboard(app: &AppHandle) -> Result<String, String> {
 
 /// Called from the capture thread once a capture has finished.
 struct SnipHost {
-    app: AppHandle,
+    app: AppContext,
 }
 
 impl Host for SnipHost {
@@ -102,7 +97,7 @@ impl Host for SnipHost {
 
         // The 关于 page shows the last action, and the window repaints from the
         // host, so recording the note is all that is needed to surface it.
-        let state = self.app.state::<Arc<AppState>>();
+        let state = self.app.state();
         *state.last_action.write() = message;
         // The selector covered the whole desktop, including the widget bar. Its
         // pixels are a layered surface this process pushes, so nothing the shell

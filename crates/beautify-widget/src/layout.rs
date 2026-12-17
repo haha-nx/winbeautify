@@ -10,37 +10,45 @@
 
 /// Vertical gap between the pill and the taskbar's top/bottom edge.
 pub const BAR_INSET: f32 = 2.0;
-/// Horizontal padding inside the pill.
+/// Windows standard small tray icon baseline (`SM_CXSMICON` at 96 DPI = 16 px).
+pub const BASE_TRAY_ICON_PX: f32 = 16.0;
+/// Base height of the taskbar widget band (and square album cover) at 1.0x
+/// design scale in 96-DPI pixels. Scaled adaptively by [`adaptive_scale`] so a
+/// standard 48 px taskbar renders a ~28 px album cover with clear artwork.
+pub const ELEMENT_HEIGHT: f32 = 24.0;
+/// Horizontal/vertical padding inside the optional background pill.
 pub const BAR_PAD: f32 = 6.0;
-/// Launcher button edge length.
-pub const LAUNCHER: f32 = 34.0;
+/// Launcher button width (`20 × 24` box framing the 2×2 bento icon).
+pub const LAUNCHER: f32 = 20.0;
 /// Gap between the launcher and the audio component.
-pub const LAUNCHER_GAP: f32 = 6.0;
+pub const LAUNCHER_GAP: f32 = 10.0;
 /// Gap between the elements inside the audio component.
-pub const AUDIO_GAP: f32 = 8.0;
-/// Album art edge length.
-pub const COVER: f32 = 26.0;
-/// Horizontal padding inside a transport button.
-pub const BUTTON: f32 = 24.0;
-/// The play/pause button is slightly larger.
-pub const BUTTON_PRIMARY: f32 = 28.0;
-/// Spectrum canvas height.
-pub const SPECTRUM_HEIGHT: f32 = 22.0;
+pub const AUDIO_GAP: f32 = 10.0;
+/// Album art edge length (`ELEMENT_HEIGHT × ELEMENT_HEIGHT`).
+pub const COVER: f32 = ELEMENT_HEIGHT;
+/// Width of the side transport buttons (`Previous` / `Next`).
+pub const BUTTON: f32 = 18.0;
+/// Width of the primary transport button (`Toggle`).
+pub const BUTTON_PRIMARY: f32 = 18.0;
+/// Height shared by all three transport button hit boxes.
+pub const BUTTON_HEIGHT: f32 = ELEMENT_HEIGHT;
+/// Horizontal gap between adjacent bare transport buttons.
+pub const BUTTON_GAP: f32 = 10.0;
+/// Spectrum canvas height (`87.5%` of cover height for clean optical alignment).
+pub const SPECTRUM_HEIGHT: f32 = 21.0;
 /// The spectrum always shows this many bands. It is not a setting: the bar is
 /// small enough that a different count only ever makes it look worse.
 ///
 /// Aliased to the analyser's constant rather than repeated, so a change cannot
 /// leave the renderer drawing bars no frame ever fills.
 pub const SPECTRUM_BARS: usize = beautify_core::model::SPECTRUM_BANDS;
-/// Width of one band, in 96-DPI pixels. Deliberately slim — at this size a
-/// wider band reads as a block rather than as a level meter.
-const SPECTRUM_BAR_WIDTH: f32 = 2.5;
-/// Gap between bands.
-const SPECTRUM_BAR_GAP: f32 = 1.5;
-/// The lyric's design size, in 96-DPI pixels. Lives here rather than in the
-/// painter because the layout needs it too: the slot's floor is one character
-/// of this font, which for the CJK lines the bar carries is one em.
-pub const LYRIC_PX: f32 = 12.0;
+/// Width of one capsule band (`6 × 2.8 + 5 × 2.2 = 27.8` wide × `21.0` tall).
+const SPECTRUM_BAR_WIDTH: f32 = 2.8;
+/// Gap between capsule bands.
+const SPECTRUM_BAR_GAP: f32 = 2.2;
+/// Single-line lyric font size relative to [`ELEMENT_HEIGHT`], keeping CJK
+/// glyph ink legible while noticeably lighter/smaller than the album cover.
+pub const LYRIC_PX: f32 = 16.5;
 /// Minimum height of the pill, so a 1-px taskbar cannot produce a 0-px window.
 pub const MIN_BAR_HEIGHT: f32 = 26.0;
 /// Bar width is only recomputed when it changes by at least this much.
@@ -58,107 +66,7 @@ pub enum Align {
     End,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rect {
-    pub left: f32,
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-}
-
-impl Rect {
-    pub const ZERO: Rect = Rect {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-
-    pub fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        Self {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    pub fn width(&self) -> f32 {
-        self.right - self.left
-    }
-
-    pub fn height(&self) -> f32 {
-        self.bottom - self.top
-    }
-
-    pub fn center_y(&self) -> f32 {
-        (self.top + self.bottom) * 0.5
-    }
-
-    pub fn center_x(&self) -> f32 {
-        (self.left + self.right) * 0.5
-    }
-
-    /// True when `(x, y)` — in the same coordinate space — is inside.
-    ///
-    /// Half-open on the right and bottom edges, so two adjacent rectangles never
-    /// both claim the pixel between them.
-    pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.left && x < self.right && y >= self.top && y < self.bottom
-    }
-
-    /// An empty rectangle, for "no such element".
-    pub const EMPTY: Rect = Rect {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-
-    pub fn is_empty(&self) -> bool {
-        self.width() <= 0.0 || self.height() <= 0.0
-    }
-
-    /// Shrink on every side, never turning inside out.
-    pub fn inset_by(&self, dx: f32, dy: f32) -> Rect {
-        Rect::new(
-            self.left + dx,
-            self.top + dy,
-            (self.right - dx).max(self.left + dx),
-            (self.bottom - dy).max(self.top + dy),
-        )
-    }
-
-    /// Move vertically; negative moves up.
-    pub fn shifted(&self, dy: f32) -> Rect {
-        Rect::new(self.left, self.top + dy, self.right, self.bottom + dy)
-    }
-
-    /// Take `width` off the left edge, returning that strip.
-    pub fn take_left(&self, width: f32) -> Rect {
-        Rect::new(self.left, self.top, (self.left + width).min(self.right), self.bottom)
-    }
-
-    /// The right-hand `width` of this rectangle.
-    pub fn right_part(&self, width: f32) -> Rect {
-        Rect::new((self.right - width).max(self.left), self.top, self.right, self.bottom)
-    }
-
-    /// A horizontal slice of `height` from the top.
-    pub fn take_top(&self, height: f32) -> Rect {
-        Rect::new(self.left, self.top, self.right, (self.top + height).min(self.bottom))
-    }
-
-    /// The part of this rectangle that is inside `other`.
-    pub fn clipped_to(&self, other: Rect) -> Rect {
-        Rect::new(
-            self.left.max(other.left),
-            self.top.max(other.top),
-            self.right.min(other.right),
-            self.bottom.min(other.bottom),
-        )
-    }
-}
+pub use beautify_ui::Rect;
 
 /// DPI scaling, applied once to the 96-DPI design constants.
 #[derive(Debug, Clone, Copy)]
@@ -166,10 +74,79 @@ pub struct Metrics {
     pub scale: f32,
 }
 
+/// Compute the effective scale relative to [`ELEMENT_HEIGHT`] (`24 px` @ 96 DPI),
+/// adapting smoothly to Windows DPI scaling (`SM_CXSMICON`), taskbar height, and
+/// user-configured `widget.scale` so the album cover stays crisp and substantial.
+pub fn adaptive_scale(
+    dpi: u32,
+    tray_icon_px: Option<f32>,
+    taskbar_height_px: Option<i32>,
+    widget_scale: f32,
+) -> f32 {
+    let dpi_scale = dpi.max(96) as f32 / 96.0;
+    let user = if widget_scale.is_finite() {
+        widget_scale.clamp(0.6, 1.8)
+    } else {
+        1.0
+    };
+    let tray_px = tray_icon_px
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(BASE_TRAY_ICON_PX * dpi_scale);
+
+    // 1.4x tray icon gives photographic album art crisp prominence (~22 px @ 100%,
+    // ~28 px @ 125% on a 48 px taskbar), while scaling up on tall taskbars and
+    // safely capping below taskbar height so the bar never overflows vertically.
+    let tray_driven = tray_px * 1.4;
+    let base_px = match taskbar_height_px.filter(|h| *h > 0) {
+        Some(h) => {
+            let h_f = h as f32;
+            let tall_target = if h_f > 52.0 * dpi_scale {
+                h_f * 0.45
+            } else {
+                0.0
+            };
+            let desired = tray_driven.max(tall_target);
+            let bar_cap = (h_f * 0.58).max(tray_px.min((h_f - 4.0 * dpi_scale).max(12.0)));
+            desired
+                .min(bar_cap)
+                .max(tray_px.min((h_f - 4.0 * dpi_scale).max(12.0)))
+        }
+        None => tray_driven,
+    };
+
+    let scaled_px = match taskbar_height_px.filter(|h| *h > 0) {
+        Some(h) => (base_px * user).min((h as f32 - 4.0 * dpi_scale).max(12.0)),
+        None => base_px * user,
+    };
+    scaled_px / ELEMENT_HEIGHT
+}
+
 impl Metrics {
     pub fn new(dpi: u32) -> Self {
         Self {
             scale: dpi as f32 / 96.0,
+        }
+    }
+
+    pub fn with_scale(dpi: u32, widget_scale: f32) -> Self {
+        let user = if widget_scale.is_finite() {
+            widget_scale.clamp(0.6, 1.8)
+        } else {
+            1.0
+        };
+        Self {
+            scale: (dpi as f32 / 96.0) * user,
+        }
+    }
+
+    pub fn adaptive(
+        dpi: u32,
+        tray_icon_px: Option<f32>,
+        taskbar_height_px: Option<i32>,
+        widget_scale: f32,
+    ) -> Self {
+        Self {
+            scale: adaptive_scale(dpi, tray_icon_px, taskbar_height_px, widget_scale),
         }
     }
 
@@ -197,6 +174,10 @@ impl Metrics {
         self.px(AUDIO_GAP)
     }
 
+    pub fn element_height(&self) -> f32 {
+        self.px(ELEMENT_HEIGHT)
+    }
+
     pub fn cover(&self) -> f32 {
         self.px(COVER)
     }
@@ -209,6 +190,14 @@ impl Metrics {
         self.px(BUTTON_PRIMARY)
     }
 
+    pub fn button_height(&self) -> f32 {
+        self.px(BUTTON_HEIGHT)
+    }
+
+    pub fn button_gap(&self) -> f32 {
+        self.px(BUTTON_GAP)
+    }
+
     pub fn spectrum_height(&self) -> f32 {
         self.px(SPECTRUM_HEIGHT)
     }
@@ -217,10 +206,14 @@ impl Metrics {
 /// What the widget currently has to show. Drives which parts are laid out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Content {
+    /// True when at least one of todo or clipboard is enabled.
+    pub show_launcher: bool,
     /// A media session exists and the media module is enabled.
     pub audio: bool,
     pub show_spectrum: bool,
     pub show_lyrics: bool,
+    /// Always render transport controls in the slot instead of lyrics.
+    pub show_controls: bool,
     pub show_badge: bool,
     /// Put the launcher — the button that opens the flyout — at the bar's
     /// trailing end instead of its leading one.
@@ -230,6 +223,12 @@ pub struct Content {
     /// near; a left-hand bar keeps it on the left. See
     /// [`beautify_core::config::WidgetAnchor::flyout_button_trailing`].
     pub launcher_trailing: bool,
+}
+
+impl Content {
+    pub const fn has_slot(&self) -> bool {
+        self.show_lyrics || self.show_controls
+    }
 }
 
 /// Widths the layout needs from outside.
@@ -245,10 +244,26 @@ pub struct Limits {
 
 impl Limits {
     pub fn from_config(cfg: &beautify_core::Config) -> Self {
+        Self::scaled(cfg, &Metrics { scale: 1.0 })
+    }
+
+    /// Resolve width ceilings in physical pixels for the current widget `metrics`
+    /// so user-configured limits preserve character capacity across DPI and
+    /// `widget.scale` changes.
+    pub fn scaled(cfg: &beautify_core::Config, metrics: &Metrics) -> Self {
         let w = &cfg.widget;
+        let s = metrics.scale.max(0.01);
+        let lyric_max = w.lyric_max_width as f32 * s;
+        // Keep `audio_max` large enough for `lyric_max` plus cover/gaps/spectrum
+        // so raising "歌词最大宽度" in settings expands freely even when a
+        // legacy `audio_max_width = 420` sits in `config.toml`.
+        let min_audio_for_lyric = lyric_max
+            + metrics.cover()
+            + metrics.audio_gap() * 2.0
+            + spectrum_width(metrics, true);
         Self {
-            audio_max: w.audio_max_width as f32,
-            lyric_max: w.lyric_max_width as f32,
+            audio_max: (w.audio_max_width as f32 * s).max(min_audio_for_lyric),
+            lyric_max,
         }
     }
 }
@@ -291,19 +306,23 @@ impl Layout {
     /// Centre of the audio slot, where the transport controls live.
     pub fn controls(&self, metrics: &Metrics) -> Option<ControlRects> {
         let audio = self.audio?;
-        let gap = metrics.px(2.0);
+        if audio.slot.width() <= 0.0 {
+            return None;
+        }
+        let gap = metrics.button_gap();
         let button = metrics.button();
         let primary = metrics.button_primary();
+        let height = metrics.button_height();
         let total = controls_width(metrics);
         let left = audio.slot.left + (audio.slot.width() - total) * 0.5;
         let center_y = audio.slot.center_y();
 
-        let make = |x: f32, size: f32| {
+        let make = |x: f32, width: f32| {
             Rect::new(
                 x,
-                center_y - size * 0.5,
-                x + size,
-                center_y + size * 0.5,
+                center_y - height * 0.5,
+                x + width,
+                center_y + height * 0.5,
             )
         };
         let previous = make(left, button);
@@ -373,25 +392,23 @@ impl Hit {
 /// Width of the three transport buttons side by side, including their gaps —
 /// the least a slot must be for hovering to show them whole.
 pub fn controls_width(metrics: &Metrics) -> f32 {
-    metrics.button() * 2.0 + metrics.button_primary() + metrics.px(2.0) * 2.0
+    metrics.button() * 2.0 + metrics.button_primary() + metrics.button_gap() * 2.0
 }
 
-/// Width of the lyric slot.
-///
-/// The bar hugs the text. The floor is **one character** of the lyric font —
-/// an empty moment in the song still leaves a visible sliver of slot, and
-/// nothing more: a wider floor would show blank space to the left of the
-/// now left-aligned text. The transport controls are *not* part of that
-/// floor; they are reserved only while the pointer hovers the audio
-/// component ([`Layout::controls`]), because a bar narrower than the buttons
-/// cannot show them — see the hover branch in the caller that owns the
-/// width.
+/// Width of the slot (`lyrics`, fixed `controls`, or zero when `off`).
 pub fn slot_width(
+    content: &Content,
     limits: &Limits,
     metrics: &Metrics,
     lyric_width: f32,
     reserve_controls: bool,
 ) -> f32 {
+    if content.show_controls {
+        return controls_width(metrics);
+    }
+    if !content.show_lyrics {
+        return 0.0;
+    }
     let min = if reserve_controls {
         controls_width(metrics)
     } else {
@@ -414,8 +431,11 @@ fn natural_audio_width(
     if !content.audio {
         return 0.0;
     }
-    let mut width =
-        metrics.cover() + metrics.audio_gap() + slot_width(limits, metrics, lyric_width, reserve_controls);
+    let mut width = metrics.cover();
+    let slot_w = slot_width(content, limits, metrics, lyric_width, reserve_controls);
+    if slot_w > 0.0 {
+        width += metrics.audio_gap() + slot_w;
+    }
     if content.show_spectrum && spectrum_width > 0.0 {
         width += metrics.audio_gap() + spectrum_width;
     }
@@ -458,9 +478,15 @@ pub fn bar_width(
         0.0
     };
 
-    let mut width = metrics.launcher() + 2.0 * metrics.pad();
+    let mut width = 2.0 * metrics.pad();
+    if content.show_launcher {
+        width += metrics.launcher();
+        if content.audio {
+            width += metrics.gap();
+        }
+    }
     if content.audio {
-        width += metrics.gap() + audio;
+        width += audio;
     }
     width
 }
@@ -472,9 +498,15 @@ pub fn bar_width(
 /// hit-tests by alpha, the transparent margin passes clicks straight through to
 /// the taskbar, so parking a wider window over it costs nothing.
 pub fn max_bar_width(content: &Content, limits: &Limits, metrics: &Metrics) -> f32 {
-    let mut width = metrics.launcher() + 2.0 * metrics.pad();
+    let mut width = 2.0 * metrics.pad();
+    if content.show_launcher {
+        width += metrics.launcher();
+        if content.audio {
+            width += metrics.gap();
+        }
+    }
     if content.audio {
-        width += metrics.gap() + limits.audio_max;
+        width += limits.audio_max;
     }
     width
 }
@@ -502,30 +534,36 @@ pub fn layout(
         Align::Center => window.left + (window.width() - width) * 0.5,
         Align::End => window.right - inset - width,
     };
+    let usable_h = (window.height() - 2.0 * inset).max(0.0);
+    let desired_pill_h = (metrics.element_height() + 2.0 * pad).min(usable_h);
     let pill = Rect::new(
         left,
-        window.top + inset,
+        window.center_y() - desired_pill_h * 0.5,
         left + width,
-        (window.bottom - inset).max(window.top + inset),
+        window.center_y() + desired_pill_h * 0.5,
     );
 
     // The launcher sits at whichever end of the pill the anchor asks for: the
     // bar's own edge when it is anchored right, so the button lands beside the
-    // tray rather than at the far side of the bar.
-    let launcher_size = metrics.launcher();
-    let launcher = if content.launcher_trailing {
+    // tray rather than at the far side of the bar. Zero internal padding: its
+    // height equals `element_height()` directly.
+    let launcher_w = metrics.launcher();
+    let launcher_h = metrics.element_height();
+    let launcher = if !content.show_launcher {
+        Rect::ZERO
+    } else if content.launcher_trailing {
         Rect::new(
-            pill.right - pad - launcher_size,
-            pill.center_y() - launcher_size * 0.5,
+            pill.right - pad - launcher_w,
+            pill.center_y() - launcher_h * 0.5,
             pill.right - pad,
-            pill.center_y() + launcher_size * 0.5,
+            pill.center_y() + launcher_h * 0.5,
         )
     } else {
         Rect::new(
             pill.left + pad,
-            pill.center_y() - launcher_size * 0.5,
-            pill.left + pad + launcher_size,
-            pill.center_y() + launcher_size * 0.5,
+            pill.center_y() - launcher_h * 0.5,
+            pill.left + pad + launcher_w,
+            pill.center_y() + launcher_h * 0.5,
         )
     };
 
@@ -538,7 +576,9 @@ pub fn layout(
     }
 
     // Whatever the launcher left behind, on the opposite side of it.
-    let (audio_left, audio_right) = if content.launcher_trailing {
+    let (audio_left, audio_right) = if !content.show_launcher {
+        (pill.left + pad, (pill.right - pad).max(pill.left + pad))
+    } else if content.launcher_trailing {
         (
             pill.left + pad,
             (launcher.left - metrics.gap()).max(pill.left + pad),
@@ -551,28 +591,23 @@ pub fn layout(
     };
     let audio_width = (audio_right - audio_left).max(0.0);
 
-    // The spectrum is a fixed size, so it is placed first and the lyric slot
-    // takes whatever is left. The other order is what lets the spectrum poke
-    // out of the pill while the bar is mid-animation.
+    let has_slot = content.has_slot();
     let requested = spectrum_width(metrics, content.show_spectrum);
-    let spectrum_w = requested.min((audio_width - cover_w - 2.0 * gap).max(0.0));
-    // What the spectrum costs the band: its own width plus the gap that
-    // separates it from the slot, or nothing at all when it is not drawn.
+    let min_gaps = if has_slot { 2.0 * gap } else { gap };
+    let spectrum_w = requested.min((audio_width - cover_w - min_gaps).max(0.0));
     let spectrum_span = if spectrum_w > 0.0 {
         gap + spectrum_w
     } else {
         0.0
     };
-    let slot_w = (audio_width - cover_w - gap - spectrum_span).max(0.0);
+    let slot_gap = if has_slot { gap } else { 0.0 };
+    let slot_w = if has_slot {
+        (audio_width - cover_w - gap - spectrum_span).max(0.0)
+    } else {
+        0.0
+    };
 
-    // Cover, slot and spectrum exactly fill the band, so one origin serves both
-    // orders — only which of the three comes first changes. Trailing, the cover
-    // ends up beside the launcher and the spectrum against the pill's far edge,
-    // which is the mirror image of the leading case.
-    //
-    // An undrawn spectrum is a zero-width rectangle, so where exactly it lands
-    // does not matter; it is never painted and never hit.
-    let span = cover_w + gap + slot_w + spectrum_span;
+    let span = cover_w + slot_gap + slot_w + spectrum_span;
     let origin = if content.launcher_trailing {
         (audio_right - span).max(audio_left)
     } else {
@@ -581,13 +616,18 @@ pub fn layout(
     let (cover_left, slot_left, spectrum_left) = if content.launcher_trailing {
         let spectrum_left = origin;
         let slot_left = spectrum_left + spectrum_span;
-        (slot_left + slot_w + gap, slot_left, spectrum_left)
+        let cover_left = slot_left + slot_w + slot_gap;
+        (cover_left, slot_left, spectrum_left)
     } else {
         let cover_left = origin;
-        let slot_left = cover_left + cover_w + gap;
-        (cover_left, slot_left, slot_left + slot_w + gap)
+        let slot_left = cover_left + cover_w + slot_gap;
+        let spectrum_left = slot_left + slot_w + if spectrum_w > 0.0 { gap } else { 0.0 };
+        (cover_left, slot_left, spectrum_left)
     };
 
+    let elem_h = metrics.element_height();
+    let slot_top = pill.center_y() - elem_h * 0.5;
+    let slot_bottom = pill.center_y() + elem_h * 0.5;
     let cover = Rect::new(
         cover_left,
         pill.center_y() - cover_w * 0.5,
@@ -611,7 +651,7 @@ pub fn layout(
         launcher,
         audio: Some(AudioLayout {
             cover,
-            slot: Rect::new(slot_left, pill.top, slot_right, pill.bottom),
+            slot: Rect::new(slot_left, slot_top, slot_right, slot_bottom),
             spectrum,
         }),
     }
@@ -634,9 +674,11 @@ mod tests {
 
     fn content(audio: bool) -> Content {
         Content {
+            show_launcher: true,
             audio,
             show_spectrum: true,
             show_lyrics: true,
+            show_controls: false,
             show_badge: true,
             launcher_trailing: false,
         }
@@ -690,7 +732,7 @@ mod tests {
         let (bar, gap) = spectrum_band(&m);
         let expected = SPECTRUM_BARS as f32 * bar + (SPECTRUM_BARS - 1) as f32 * gap;
         assert!((width - expected).abs() < 0.01);
-        assert!(bar <= 3.0, "a band this wide reads as a block, not a level");
+        assert!(bar <= 4.0, "a band this wide reads as a block, not a level");
         assert_eq!(spectrum_width(&m, false), 0.0);
     }
 
@@ -962,7 +1004,7 @@ mod tests {
         // not the one used between the component's own parts — the leading case
         // has always used the narrower of the two, and the reversed one has to
         // keep it or the two orders are not mirror images.
-        assert_eq!(LAUNCHER_GAP, 6.0, "the launcher gap is the narrow one");
+        assert_eq!(LAUNCHER_GAP, 10.0, "the launcher gap stays compact and symmetric");
         assert!(
             (audio.cover.right - (trailing.launcher.left - LAUNCHER_GAP)).abs() < 0.51,
             "the cover belongs beside the button, got {}",
@@ -1044,5 +1086,162 @@ mod tests {
         let width = bar_width(&c, &l, &m, 0.0, false);
         let expected = (LAUNCHER + 2.0 * BAR_PAD) * 1.25;
         assert!((width - expected).abs() < 0.01);
+    }
+
+    #[test]
+    fn unified_element_heights_and_proportional_widths_match() {
+        for dpi in [96u32, 144] {
+            for user_scale in [0.75f32, 1.0, 1.5] {
+                let m = Metrics::with_scale(dpi, user_scale);
+                let expected_h = ELEMENT_HEIGHT * m.scale;
+                let l = limits();
+                let c = content(true);
+                let width = bar_width(&c, &l, &m, 140.0 * m.scale, false);
+                let window = Rect::new(
+                    0.0,
+                    0.0,
+                    max_bar_width(&c, &l, &m) + 2.0 * m.inset(),
+                    64.0 * m.scale,
+                );
+                let lay = layout(window, width, Align::End, &c, &m);
+                let audio = lay.audio.unwrap();
+                let controls = lay.controls(&m).unwrap();
+
+            assert!((lay.launcher.height() - expected_h).abs() < 0.01);
+            assert!((audio.cover.height() - expected_h).abs() < 0.01);
+            assert!((audio.slot.height() - expected_h).abs() < 0.01);
+            assert!((audio.spectrum.height() - m.spectrum_height()).abs() < 0.01);
+            assert!((controls.previous.height() - expected_h).abs() < 0.01);
+            assert!((controls.toggle.height() - expected_h).abs() < 0.01);
+            assert!((controls.next.height() - expected_h).abs() < 0.01);
+
+            // Elements share the horizontal centre line cleanly inside the pill.
+            assert!((lay.launcher.center_y() - audio.cover.center_y()).abs() < 0.01);
+            assert!((audio.slot.center_y() - audio.cover.center_y()).abs() < 0.01);
+            assert!((audio.spectrum.center_y() - audio.cover.center_y()).abs() < 0.01);
+            assert!((controls.toggle.center_y() - audio.cover.center_y()).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_launcher_removes_its_width_and_hit_area() {
+        let m = metrics();
+        let l = limits();
+        let with_launcher = content(true);
+        let without_launcher = Content {
+            show_launcher: false,
+            ..content(true)
+        };
+        let w_with = bar_width(&with_launcher, &l, &m, 100.0, false);
+        let w_without = bar_width(&without_launcher, &l, &m, 100.0, false);
+        assert!(
+            ((w_with - w_without) - (LAUNCHER + LAUNCHER_GAP)).abs() < 0.01,
+            "expected width reduction of LAUNCHER + LAUNCHER_GAP, got {} vs {}",
+            w_with,
+            w_without
+        );
+
+        let lay = layout(Rect::new(0.0, 0.0, 600.0, 44.0), w_without, Align::End, &without_launcher, &m);
+        assert!(lay.launcher.is_empty());
+        let audio = lay.audio.unwrap();
+        assert!((audio.cover.left - (lay.pill.left + BAR_PAD)).abs() < 0.01);
+        assert_eq!(lay.hit(&m, lay.pill.left + 1.0, lay.pill.center_y()), None);
+    }
+
+    #[test]
+    fn controls_and_off_slot_modes_lay_out_cleanly() {
+        let m = metrics();
+        let l = limits();
+        let controls_content = Content {
+            show_lyrics: false,
+            show_controls: true,
+            ..content(true)
+        };
+        let controls_w = bar_width(&controls_content, &l, &m, 0.0, false);
+        let controls_lay = layout(
+            Rect::new(0.0, 0.0, 600.0, 44.0),
+            controls_w,
+            Align::End,
+            &controls_content,
+            &m,
+        );
+        let ctrl_rects = controls_lay.controls(&m).expect("controls present");
+        assert!(
+            (controls_lay.audio.unwrap().slot.width() - controls_width(&m)).abs() < 0.01
+        );
+        assert!((ctrl_rects.previous.width() - BUTTON).abs() < 0.01);
+        assert!((ctrl_rects.toggle.width() - BUTTON_PRIMARY).abs() < 0.01);
+
+        let off_content = Content {
+            show_lyrics: false,
+            show_controls: false,
+            ..content(true)
+        };
+        let off_w = bar_width(&off_content, &l, &m, 140.0, true);
+        let off_lay = layout(
+            Rect::new(0.0, 0.0, 600.0, 44.0),
+            off_w,
+            Align::End,
+            &off_content,
+            &m,
+        );
+        let off_audio = off_lay.audio.unwrap();
+        assert_eq!(off_audio.slot.width(), 0.0);
+        assert!(off_lay.controls(&m).is_none());
+        assert!(
+            (off_audio.spectrum.left - (off_audio.cover.right + AUDIO_GAP)).abs() < 0.01,
+            "off mode places spectrum one AUDIO_GAP after cover"
+        );
+    }
+
+    #[test]
+    fn adaptive_scale_matches_tray_icon_and_adapts_to_taskbar_height() {
+        // 125% DPI (120) with Windows SM_CXSMICON=20 and 48px taskbar -> ~27.8px cover
+        // (~58% of taskbar height) so album artwork is crisp and clear.
+        let m_125 = Metrics::adaptive(120, Some(20.0), Some(48), 1.0);
+        assert!(
+            m_125.cover() >= 27.0 && m_125.cover() <= 28.5,
+            "got cover {}px",
+            m_125.cover()
+        );
+
+        // 150% DPI (144) with SM_CXSMICON=24 and 72px taskbar -> 33.6px cover.
+        let m_150 = Metrics::adaptive(144, Some(24.0), Some(72), 1.0);
+        assert!(
+            (m_150.cover() - 33.6).abs() < 0.2,
+            "got cover {}px",
+            m_150.cover()
+        );
+
+        // Enlarged 96 DPI taskbar (72px tall) scales cover up to ~32.4px.
+        let m_tall = Metrics::adaptive(96, Some(16.0), Some(72), 1.0);
+        assert!(m_tall.cover() >= 30.0, "got cover {}px", m_tall.cover());
+
+        // Compact 26px taskbar clamps gracefully without clipping.
+        let m_compact = Metrics::adaptive(96, Some(16.0), Some(26), 1.0);
+        assert!(m_compact.cover() <= 20.0);
+    }
+
+    #[test]
+    fn scaled_limits_preserve_character_budget_across_scales() {
+        let cfg = beautify_core::Config::default();
+        let m_100 = Metrics::new(96);
+        let m_150 = Metrics::new(144);
+        let l_100 = Limits::scaled(&cfg, &m_100);
+        let l_150 = Limits::scaled(&cfg, &m_150);
+
+        assert!((l_100.lyric_max - cfg.widget.lyric_max_width as f32).abs() < 0.01);
+        assert!((l_150.lyric_max - cfg.widget.lyric_max_width as f32 * 1.5).abs() < 0.01);
+        assert!((l_150.audio_max - cfg.widget.audio_max_width as f32 * 1.5).abs() < 0.01);
+
+        let mut wide = cfg;
+        wide.widget.lyric_max_width = 560;
+        let l_wide = Limits::scaled(&wide, &m_150);
+        assert!((l_wide.lyric_max - 560.0 * 1.5).abs() < 0.01);
+        assert!(
+            l_wide.audio_max >= l_wide.lyric_max + m_150.cover() + m_150.audio_gap() * 2.0,
+            "raising lyric_max_width must expand audio_max cleanly"
+        );
     }
 }

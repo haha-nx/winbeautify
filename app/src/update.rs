@@ -26,25 +26,59 @@
 //! 4. Launch the new exe, which re-injects the new DLL into the fresh shell.
 //!
 //! The helper logs to `logs/update-helper.log` — it runs before `logging::init`
-//! (and before tauri), so it writes its own trail for the failures nobody
+//! (and before host), so it writes its own trail for the failures nobody
 //! is watching.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use crate::host::AppContext;
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
 };
 
-use crate::state::AppState;
+/// Flag passed when relaunching after a self-update or installer completion
+/// so the newly started process launches silently to the tray.
+pub const UPDATED_ARG: &str = "--updated";
 
 /// One update flow at a time: two concurrent checks would stage two payloads
 /// and race each other's helper into the install directory.
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Shared release-check state displayed on the About page and sidebar dot.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateCheckState {
+    pub checking: bool,
+    pub installing: bool,
+    pub available: Option<beautify_update::Release>,
+    pub checked_once: bool,
+    pub last_error: Option<String>,
+}
+
+impl UpdateCheckState {
+    pub fn status_text(&self, current_version: &str) -> (String, beautify_settings::Tone, bool) {
+        use beautify_settings::Tone;
+        let has_update = self.available.is_some();
+        if self.installing {
+            return ("正在下载并准备更新…".into(), Tone::On, has_update);
+        }
+        if self.checking {
+            return ("正在检查更新…".into(), Tone::Off, has_update);
+        }
+        if let Some(release) = &self.available {
+            return (format!("发现新版本 {}", release.tag), Tone::On, true);
+        }
+        if let Some(err) = &self.last_error {
+            return (format!("检查失败：{err}"), Tone::Warn, false);
+        }
+        if self.checked_once {
+            return (format!("已是最新版本 v{current_version}"), Tone::Off, false);
+        }
+        ("尚未检查".into(), Tone::Off, false)
+    }
+}
 
 /// How long the helper waits for the old app to exit before giving up. The
 /// shutdown path tears down every module (which is what restores the taskbar)
@@ -57,71 +91,205 @@ const PARENT_EXIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// whole flow) would otherwise put a console window on screen.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Tray menu entry: check for a newer release, and offer to install it.
-///
-/// The check, download and staging all happen on a plain thread — the tray
-/// handler must return, and nothing here is fast enough to do inline. Guarded
-/// against re-entry; a second click during a run gets a toast instead of a
-/// second staging directory.
-pub fn check_for_update(app: &AppHandle) {
+/// Check for updates silently when the user enables automatic checks
+/// (at startup or when toggling the switch on), once per process unless
+/// manually re-checked.
+pub fn auto_check_if_enabled(app: &AppContext, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let already_done_or_busy = {
+        let state = app.state().update_status.read();
+        state.checked_once || state.checking || state.installing
+    };
+    if already_done_or_busy {
+        return;
+    }
+    spawn_check(app, false);
+}
+
+/// Manual "检查版本更新" button in About: checks GitHub and updates the status
+/// pill + green dot without restarting until the user clicks install.
+pub fn check_manual(app: &AppContext) {
+    spawn_check(app, true);
+}
+
+fn spawn_check(app: &AppContext, notify_user: bool) {
     if UPDATE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        app.state::<Arc<AppState>>()
+        if notify_user {
+            app.state()
+                .toast
+                .show("更新进行中", "请等当前更新流程结束");
+        }
+        return;
+    }
+    {
+        let mut status = app.state().update_status.write();
+        status.checking = true;
+        if notify_user {
+            status.last_error = None;
+        }
+    }
+    let app_bg = app.clone();
+    if std::thread::Builder::new()
+        .name("wb-update-check".into())
+        .spawn(move || run_check(app_bg, notify_user))
+        .is_err()
+    {
+        app.state().update_status.write().checking = false;
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+        tracing::warn!("could not spawn the update check thread");
+    }
+}
+
+fn apply_check_result(
+    state: &crate::state::AppState,
+    outcome: Result<Option<beautify_update::Release>, String>,
+    record_error: bool,
+) -> Result<Option<beautify_update::Release>, String> {
+    let mut status = state.update_status.write();
+    status.checking = false;
+    match &outcome {
+        Err(e) => {
+            if record_error {
+                status.checked_once = true;
+                status.last_error = Some(e.clone());
+            }
+        }
+        Ok(None) => {
+            status.checked_once = true;
+            status.available = None;
+            status.last_error = None;
+        }
+        Ok(Some(release)) => {
+            status.checked_once = true;
+            status.available = Some(release.clone());
+            status.last_error = None;
+        }
+    }
+    outcome
+}
+
+fn run_check(app: AppContext, notify_user: bool) {
+    let state = app.state();
+    let current = env!("CARGO_PKG_VERSION");
+
+    match apply_check_result(state, beautify_update::check(current), notify_user) {
+        Err(e) => {
+            tracing::debug!(error = %e, "update check failed");
+            if notify_user {
+                state.toast.show("检查更新失败", &e);
+            }
+        }
+        Ok(None) => {
+            if notify_user {
+                state
+                    .toast
+                    .show("已是最新版本", &format!("当前版本 v{current}"));
+            }
+        }
+        Ok(Some(release)) => {
+            if notify_user {
+                state.toast.show(
+                    "发现新版本",
+                    &format!("{}，可在「关于」中点击立即更新", release.tag),
+                );
+            }
+        }
+    }
+
+    app.dispatch(|ctx| crate::settings::refresh(ctx));
+    UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+}
+
+/// Tray menu & "立即更新" entry: check if needed, stage, and apply seamlessly.
+pub fn check_for_update(app: &AppContext) {
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        app.state()
             .toast
             .show("更新进行中", "请等当前更新流程结束");
         return;
     }
-    let app = app.clone();
+    let cached_release = {
+        let mut status = app.state().update_status.write();
+        status.last_error = None;
+        if let Some(release) = status.available.clone() {
+            status.installing = true;
+            Some(release)
+        } else {
+            status.checking = true;
+            None
+        }
+    };
+    let app_bg = app.clone();
     let spawned = std::thread::Builder::new()
         .name("wb-update".into())
-        .spawn(move || run_update(app));
+        .spawn(move || run_update(app_bg, cached_release));
     if spawned.is_err() {
+        let mut status = app.state().update_status.write();
+        status.checking = false;
+        status.installing = false;
         UPDATE_IN_PROGRESS.store(false, Ordering::Release);
         tracing::warn!("could not spawn the update thread");
     }
 }
 
-/// The update thread's body: check → stage → helper → graceful exit.
-fn run_update(app: AppHandle) {
-    let state = app.state::<Arc<AppState>>();
+/// The update thread's body: resolve release (if not cached) → stage → helper → graceful restart.
+fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
+    let state = app.state();
     let current = env!("CARGO_PKG_VERSION");
-    state.toast.show("检查更新", "正在连接发布页…");
 
-    match beautify_update::check(current) {
-        Err(e) => state.toast.show("检查更新失败", &e),
+    let resolved = match cached {
+        Some(rel) => Ok(Some(rel)),
+        None => apply_check_result(state, beautify_update::check(current), true),
+    };
+
+    match resolved {
+        Err(e) => {
+            state.update_status.write().installing = false;
+            app.dispatch(|ctx| crate::settings::refresh(ctx));
+            state.toast.show("检查更新失败", &e);
+        }
         Ok(None) => {
+            state.update_status.write().installing = false;
+            app.dispatch(|ctx| crate::settings::refresh(ctx));
             state
                 .toast
                 .show("已是最新版本", &format!("当前版本 v{current}"));
         }
         Ok(Some(release)) => {
-            state.toast.show(
-                &format!("发现新版本 v{}", release.version),
-                "正在下载并校验…",
-            );
+            state.update_status.write().installing = true;
+            app.dispatch(|ctx| crate::settings::refresh(ctx));
+
             let staging = beautify_core::paths::data_dir().join("update");
             match beautify_update::stage(&release, &staging) {
-                Err(e) => state.toast.show("下载更新失败", &e),
-                Ok(payload) => {
-                    state.toast.show(
-                        &format!("准备安装 v{}", release.version),
-                        "资源管理器将自动重启，桌面会短暂闪动",
-                    );
-                    match launch_helper(&payload) {
-                        Ok(()) => {
-                            // The helper is waiting for this process to exit;
-                            // shutting down is the last thing this process
-                            // does. `shutdown` restores the taskbar and stops
-                            // the modules, and it belongs on the main thread
-                            // like every other window-owning call.
-                            let handle = app.clone();
-                            let _ = app.run_on_main_thread(move || crate::shutdown(&handle));
-                        }
-                        Err(e) => state.toast.show("启动更新进程失败", &e),
-                    }
+                Err(e) => {
+                    let mut status = state.update_status.write();
+                    status.installing = false;
+                    status.last_error = Some(e.clone());
+                    drop(status);
+                    app.dispatch(|ctx| crate::settings::refresh(ctx));
+                    state.toast.show("下载更新失败", &e);
                 }
+                Ok(payload) => match launch_helper(&payload, Some(&release.version)) {
+                    Ok(()) => {
+                        app.dispatch(|ctx| crate::shutdown(ctx));
+                    }
+                    Err(e) => {
+                        let mut status = state.update_status.write();
+                        status.installing = false;
+                        status.last_error = Some(e.clone());
+                        drop(status);
+                        app.dispatch(|ctx| crate::settings::refresh(ctx));
+                        state.toast.show("启动更新进程失败", &e);
+                    }
+                },
             }
         }
     }
@@ -131,18 +299,21 @@ fn run_update(app: AppHandle) {
 
 /// Spawn a detached copy of this exe in helper mode. The parent pid travels
 /// with it: the helper's first job is waiting for *this* process to die.
-fn launch_helper(payload: &Path) -> Result<(), String> {
+fn launch_helper(payload: &Path, version: Option<&str>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
     let payload = payload
         .canonicalize()
         .map_err(|e| format!("无法定位更新暂存目录: {e}"))?;
-    std::process::Command::new(&exe)
-        .arg("--update-finish")
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--update-finish")
         .arg(&payload)
         .arg("--parent")
-        .arg(std::process::id().to_string())
-        .creation_flags(CREATE_NO_WINDOW)
+        .arg(std::process::id().to_string());
+    if let Some(ver) = version {
+        cmd.arg("--update-version").arg(ver);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("无法启动更新进程: {e}"))?;
     Ok(())
@@ -153,17 +324,18 @@ fn launch_helper(payload: &Path) -> Result<(), String> {
 /// when this is a normal app launch. Called before the single-instance claim
 /// — see the module docs for why.
 pub fn helper_main<I: IntoIterator<Item = String>>(args: I) -> Option<i32> {
-    let (payload, parent) = parse_helper_args(args)?;
-    Some(run_helper(&payload, parent))
+    let (payload, parent, version) = parse_helper_args(args)?;
+    Some(run_helper(&payload, parent, version.as_deref()))
 }
 
-/// `--update-finish <payload> [--parent <pid>]`. Anything else is ignored:
-/// the helper shares its argv with every future app flag by accident of
-/// being the same binary.
-fn parse_helper_args<I: IntoIterator<Item = String>>(args: I) -> Option<(PathBuf, u32)> {
+/// `--update-finish <payload> [--parent <pid>] [--update-version <ver>]`.
+fn parse_helper_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Option<(PathBuf, u32, Option<String>)> {
     let args: Vec<String> = args.into_iter().collect();
     let mut payload = None;
     let mut parent = 0u32;
+    let mut version = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -178,23 +350,31 @@ fn parse_helper_args<I: IntoIterator<Item = String>>(args: I) -> Option<(PathBuf
                     .unwrap_or(0);
                 i += 2;
             }
+            "--update-version" => {
+                version = args.get(i + 1).cloned();
+                i += 2;
+            }
             _ => i += 1,
         }
     }
-    payload.map(|p| (PathBuf::from(p), parent))
+    payload.map(|p| (PathBuf::from(p), parent, version))
 }
 
-/// The helper's whole job. Exit code 0 only when the payload is applied and
-/// the new version is running.
-fn run_helper(payload: &Path, parent: u32) -> i32 {
+/// The helper's whole job. Never restarts explorer.exe: TAP DLL is either
+/// skipped on matching SHA-256 or moved aside to `.old` cleanly, completing
+/// the upgrade with a single silent restart of `winbeautify.exe`.
+fn run_helper(payload: &Path, parent: u32, version: Option<&str>) -> i32 {
+    use std::os::windows::process::CommandExt;
+
     helper_log(&format!(
-        "helper started: payload={} parent={parent}",
-        payload.display()
+        "helper started: payload={} parent={parent} version={}",
+        payload.display(),
+        version.unwrap_or("")
     ));
 
     if parent != 0 {
         match wait_parent_exit(parent) {
-            Ok(()) => helper_log("old copy exited; its exe and TAP-DLL locks are gone"),
+            Ok(()) => helper_log("old copy exited"),
             Err(e) => {
                 helper_log(&format!("waiting for the old copy failed: {e}"));
                 return 1;
@@ -202,15 +382,6 @@ fn run_helper(payload: &Path, parent: u32) -> i32 {
         }
     } else {
         helper_log("no parent pid; not waiting (manual run?)");
-    }
-
-    match beautify_taskbar::restart_explorer() {
-        Ok(()) => helper_log("shell restarted; the TAP DLL's lock is released"),
-        // Not fatal: the shell coming down is what releases the DLL, but the
-        // apply's rename fallback can free the path even with the shell up.
-        Err(e) => helper_log(&format!(
-            "shell restart failed, continuing on the rename fallback: {e}"
-        )),
     }
 
     let exe = match std::env::current_exe() {
@@ -225,18 +396,23 @@ fn run_helper(payload: &Path, parent: u32) -> i32 {
         return 1;
     };
 
-    if let Err(e) = beautify_update::apply_payload(payload, install_dir) {
-        // Deliberately no relaunch on failure: with the exe copied last, a
-        // failed apply leaves the old exe but possibly a new DLL, and
-        // starting that pair is the one outcome worse than no app.
-        helper_log(&format!("apply failed: {e}"));
+    if let Err(e) = beautify_update::apply_payload_with_version(payload, install_dir, version) {
+        helper_log(&format!("apply failed: {e}; attempting fallback relaunch"));
+        let _ = std::process::Command::new(&exe)
+            .arg(UPDATED_ARG)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
         return 1;
     }
-    helper_log("payload applied");
+    helper_log("payload applied seamlessly");
 
-    match std::process::Command::new(&exe).spawn() {
+    match std::process::Command::new(&exe)
+        .arg(UPDATED_ARG)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
         Ok(_) => {
-            helper_log("new version launched");
+            helper_log("new version launched silently");
             0
         }
         Err(e) => {
@@ -318,9 +494,23 @@ mod tests {
             "--parent".to_string(),
             "1234".to_string(),
         ];
-        let (payload, parent) = parse_helper_args(argv).expect("the flags must be recognized");
+        let (payload, parent, version) = parse_helper_args(argv).expect("the flags must be recognized");
         assert_eq!(payload, PathBuf::from(r"C:\staging\0.2.1\payload"));
         assert_eq!(parent, 1234);
+        assert_eq!(version, None);
+
+        let argv_ver = vec![
+            "--update-finish".to_string(),
+            r"C:\staging\0.2.2\payload".to_string(),
+            "--parent".to_string(),
+            "5678".to_string(),
+            "--update-version".to_string(),
+            "0.2.2".to_string(),
+        ];
+        let (p2, pid2, v2) = parse_helper_args(argv_ver).unwrap();
+        assert_eq!(p2, PathBuf::from(r"C:\staging\0.2.2\payload"));
+        assert_eq!(pid2, 5678);
+        assert_eq!(v2.as_deref(), Some("0.2.2"));
     }
 
     /// No `--update-finish` means "not the helper" — the normal startup path
@@ -346,8 +536,44 @@ mod tests {
             "--parent".to_string(),
             "not-a-pid".to_string(),
         ];
-        let (payload, parent) = parse_helper_args(argv).unwrap();
+        let (payload, parent, version) = parse_helper_args(argv).unwrap();
         assert_eq!(payload, PathBuf::from("p"));
         assert_eq!(parent, 0);
+        assert_eq!(version, None);
+    }
+
+    #[test]
+    fn update_check_state_reports_dot_only_when_newer_release_available() {
+        use beautify_settings::Tone;
+
+        let mut state = UpdateCheckState::default();
+        assert_eq!(
+            state.status_text("0.2.1"),
+            ("尚未检查".into(), Tone::Off, false)
+        );
+
+        state.checking = true;
+        assert_eq!(
+            state.status_text("0.2.1"),
+            ("正在检查更新…".into(), Tone::Off, false)
+        );
+
+        state.checking = false;
+        state.checked_once = true;
+        assert_eq!(
+            state.status_text("0.2.1"),
+            ("已是最新版本 v0.2.1".into(), Tone::Off, false)
+        );
+
+        state.available = Some(beautify_update::Release {
+            tag: "v0.2.2".into(),
+            version: "0.2.2".into(),
+            zip_url: String::new(),
+            sha256_url: String::new(),
+        });
+        assert_eq!(
+            state.status_text("0.2.1"),
+            ("发现新版本 v0.2.2".into(), Tone::On, true)
+        );
     }
 }

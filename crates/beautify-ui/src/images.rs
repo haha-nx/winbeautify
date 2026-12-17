@@ -7,6 +7,7 @@
 //! Decoding only happens when the track changes, so the cost is one image
 //! decode per song rather than anything per-frame.
 
+use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
@@ -77,13 +78,14 @@ pub unsafe fn bitmap_from_bytes(
     unsafe { target.CreateBitmapFromWicBitmap(&converter, None) }.ok()
 }
 
+pub type ImageCache = ArtworkCache;
+
 /// Keeps the decoded bitmap for the track it belongs to.
 ///
-/// The `generation` counter is the give-away for a rebuilt render target: a
-/// Direct2D bitmap belongs to the device that created it, so a resize has to
-/// invalidate it even when the track has not changed.
+/// Uses `Arc::ptr_eq` fast-path on unchanged artwork bytes, falling back to
+/// byte-slice comparison only when a fresh `Arc` allocation arrives.
 pub struct ArtworkCache {
-    key: String,
+    cached: Option<Arc<[u8]>>,
     generation: u64,
     bitmap: Option<ID2D1Bitmap>,
 }
@@ -97,31 +99,36 @@ impl Default for ArtworkCache {
 impl ArtworkCache {
     pub fn new() -> Self {
         Self {
-            key: String::new(),
+            cached: None,
             generation: u64::MAX,
             bitmap: None,
         }
     }
 
-    /// The bitmap for `url`, decoding only when something actually changed.
+    fn matches(&self, generation: u64, bytes: Option<&Arc<[u8]>>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        match (self.cached.as_ref(), bytes) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            _ => false,
+        }
+    }
+
+    /// The bitmap for `bytes`, decoding only when generation or content changed.
     pub fn get(
         &mut self,
         target: &ID2D1RenderTarget,
         wic: &IWICImagingFactory,
         generation: u64,
-        url: &str,
+        bytes: Option<&Arc<[u8]>>,
     ) -> Option<&ID2D1Bitmap> {
-        if self.generation != generation || self.key != url {
-            self.key = url.to_string();
+        if !self.matches(generation, bytes) {
+            self.cached = bytes.cloned();
             self.generation = generation;
-            self.bitmap = if url.is_empty() {
-                None
-            } else {
-                decode_data_url(url).and_then(|bytes| unsafe {
-                    bitmap_from_bytes(target, wic, &bytes)
-                })
-            };
-            if self.bitmap.is_none() && !url.is_empty() {
+            self.bitmap = bytes.and_then(|raw| unsafe { bitmap_from_bytes(target, wic, raw) });
+            if self.bitmap.is_none() && bytes.is_some_and(|b| !b.is_empty()) {
                 tracing::debug!("album art could not be decoded; using the fallback tile");
             }
         }
@@ -129,7 +136,7 @@ impl ArtworkCache {
     }
 
     pub fn clear(&mut self) {
-        self.key.clear();
+        self.cached = None;
         self.generation = u64::MAX;
         self.bitmap = None;
     }
@@ -191,13 +198,15 @@ mod tests {
     #[test]
     fn a_cached_bitmap_is_dropped_when_the_track_changes() {
         let mut cache = ArtworkCache::new();
-        cache.key = "old".into();
+        let art: Arc<[u8]> = Arc::from(vec![1u8, 2, 3, 4]);
+        cache.cached = Some(Arc::clone(&art));
         cache.generation = 1;
-        // No render target here, so the decode path is not exercised; the
-        // point is that the key/generation pair drives invalidation.
-        assert_eq!(cache.generation, 1);
+        assert!(cache.matches(1, Some(&art)));
+        assert!(!cache.matches(2, Some(&art)));
+        let same_content: Arc<[u8]> = Arc::from(vec![1u8, 2, 3, 4]);
+        assert!(cache.matches(1, Some(&same_content)));
         cache.clear();
         assert_eq!(cache.generation, u64::MAX);
-        assert!(cache.key.is_empty());
+        assert!(cache.cached.is_none());
     }
 }

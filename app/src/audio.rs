@@ -29,16 +29,45 @@
 //! ticked" are the two states a first-time double-click is most likely to land
 //! in, and silence would be indistinguishable from a broken gesture.
 
-use std::sync::Arc;
-use std::sync::OnceLock;
-
+use std::sync::{Arc, OnceLock};
 use beautify_audio::device::{self, DeviceKind, Flow};
 use beautify_audio::switch::{self, SwitchError, SwitchOutcome};
-use tauri::image::Image;
-use tauri::{AppHandle, Manager};
 
-use crate::state::AppState;
-use crate::tray::BASE_TOOLTIP;
+use crate::host::AppContext;
+use crate::tray::{TrayIconKind, BASE_TOOLTIP};
+
+#[derive(Clone)]
+pub(crate) struct DecodedIcon {
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+}
+
+impl DecodedIcon {
+    pub(crate) fn from_png(bytes: &[u8]) -> Option<Self> {
+        let (w, h, mut px) = beautify_clipboard::image::decode_image_bytes_to_bgra(bytes)?;
+        for chunk in px.chunks_exact_mut(4) {
+            chunk.swap(0, 2);
+        }
+        Some(Self {
+            width: w as u32,
+            height: h as u32,
+            rgba: Arc::from(px),
+        })
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+}
 
 /// The toast title when both sides moved at once.
 const COMBINED_TITLE: &str = "已切换音频设备";
@@ -48,8 +77,8 @@ const COMBINED_TITLE: &str = "已切换音频设备";
 /// Called from the tray's own thread, so nothing here may assume it is the main
 /// thread: no window creation, no `settings::open`, nothing that waits on a
 /// Tauri reply.
-pub fn toggle(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
+pub fn toggle(ctx: &AppContext) {
+    let state = ctx.state();
     let cfg = state.config.get();
 
     // Off, or nothing ticked, or only one device ticked. The user gets told
@@ -104,72 +133,55 @@ pub fn toggle(app: &AppHandle) {
 ///
 /// Cheap by construction: the icons are embedded in the binary and decoded at
 /// most once each, and the only COM call is a single default-endpoint read.
-pub fn refresh_tray_icon(app: &AppHandle) {
-    let usable = app.state::<Arc<AppState>>().config.read(|c| {
+pub fn refresh_tray_icon(ctx: &AppContext) {
+    let (usable, covers_speakers) = ctx.state().config.read(|c| {
         (
             c.audio_switch.is_usable(),
             c.audio_switch.mode.covers_speakers(),
         )
     });
-    let (usable, covers_speakers) = usable;
 
     if !usable {
-        // The app's own icon, exactly as `tray::install` set it. Loading the
-        // embedded window icon again rather than caching it here keeps the tray
-        // as the single owner of "what the icon is when the feature is off".
-        crate::tray::set_icon(app, app.default_window_icon().cloned());
-        crate::tray::set_tooltip(app, Some(BASE_TOOLTIP.to_string()));
+        crate::tray::apply_appearance(
+            ctx,
+            TrayIconKind::Default,
+            None,
+            Some(BASE_TOOLTIP.to_string()),
+        );
         return;
     }
 
-    // Which kind the icon names, and what the tooltip calls it. When the mode
-    // does not drive playback devices, the playback default says nothing about
-    // what a double-click will do, so the neutral icon is the honest one — and
-    // the tooltip keeps its plain wording rather than naming a device the
-    // gesture does not touch.
     let (kind, name) = if covers_speakers {
         match current_render() {
             Some((kind, name)) => (Some(kind), Some(name)),
-            // No playback default at all. The feature is still armed, so the
-            // neutral icon is right rather than the app's own.
             None => (Some(DeviceKind::Other), None),
         }
     } else {
         (Some(DeviceKind::Other), None)
     };
 
-    // `None` is not the same as "no icon": `set_icon(None)` takes the tray icon
-    // away entirely, leaving no way back into the app. The app's own icon is
-    // the fallback, which is what a neutral state should be showing.
-    let icon = icon_for(kind).or_else(|| app.default_window_icon().cloned());
-    crate::tray::set_icon(app, icon);
+    let icon = icon_for(kind);
+    let tray_kind = match kind {
+        Some(DeviceKind::Headphones) => TrayIconKind::Headphones,
+        Some(DeviceKind::Speakers) => TrayIconKind::Speakers,
+        Some(DeviceKind::Other) | None => TrayIconKind::Other,
+    };
     let tooltip = match name {
         Some(name) => format!("WinBeautify — 当前播放：{name}"),
         None => BASE_TOOLTIP.to_string(),
     };
-    crate::tray::set_tooltip(app, Some(tooltip));
+    crate::tray::apply_appearance(ctx, tray_kind, icon, Some(tooltip));
 }
 
-/// The icon for `kind`, or `None` when there is no kind to name.
-///
-/// The file is embedded with `include_bytes!` rather than read at runtime: the
-/// tray icon is redrawn on every device event, and a decode of the same 700
-/// bytes once per event would be pure waste. Decoding happens at most once per
-/// kind, and a kind that fails to decode stays `None` — a missing icon is a
-/// log line, not a panic on a message-pump thread.
-fn icon_for(kind: Option<DeviceKind>) -> Option<Image<'static>> {
+pub(crate) fn icon_for(kind: Option<DeviceKind>) -> Option<DecodedIcon> {
     let (slot, bytes) = match kind? {
         DeviceKind::Headphones => (&HEADPHONES, embedded_png(DeviceKind::Headphones)),
         DeviceKind::Speakers => (&SPEAKERS, embedded_png(DeviceKind::Speakers)),
         DeviceKind::Other => (&OTHER, embedded_png(DeviceKind::Other)),
     };
     slot.get_or_init(|| {
-        // No embedded picture for this kind: nothing to decode, and the caller
-        // falls back to the app's own icon.
         let bytes = bytes?;
-        Image::from_bytes(bytes)
-            .inspect_err(|e| tracing::warn!("could not decode the tray icon: {e}"))
-            .ok()
+        DecodedIcon::from_png(bytes)
     })
     .clone()
 }
@@ -184,9 +196,9 @@ static EMBEDDED_PNG: &[(&str, &[u8])] = &[
     ("other", include_bytes!("../icons/device-other.png")),
 ];
 
-static HEADPHONES: OnceLock<Option<Image<'static>>> = OnceLock::new();
-static SPEAKERS: OnceLock<Option<Image<'static>>> = OnceLock::new();
-static OTHER: OnceLock<Option<Image<'static>>> = OnceLock::new();
+static HEADPHONES: OnceLock<Option<DecodedIcon>> = OnceLock::new();
+static SPEAKERS: OnceLock<Option<DecodedIcon>> = OnceLock::new();
+static OTHER: OnceLock<Option<DecodedIcon>> = OnceLock::new();
 
 /// The embedded picture for one kind.
 ///

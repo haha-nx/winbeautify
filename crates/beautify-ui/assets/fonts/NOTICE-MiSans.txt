@@ -1,0 +1,13 @@
+MiSans Font Attribution and License Notice
+
+This software embeds unmodified font binaries from the MiSans font family
+(MiSans-Regular.otf and MiSans-Semibold.otf) created by Xiaomi Inc. /
+Beijing Xiaomi Mobile Software Co., Ltd. (https://hyperos.mi.com/font/).
+
+In accordance with the MiSans Fonts Intellectual Property License Agreement:
+1. MiSans fonts are provided free of charge for personal and commercial use.
+2. Attribution is hereby given to Xiaomi Inc. for the MiSans typeface used
+   in WinBeautify's DirectWrite user interface.
+3. The embedded font binaries are unmodified official originals and are not
+   distributed or sold as standalone font software.
+4. MiSans fonts are provided "AS IS" without warranty of any kind.

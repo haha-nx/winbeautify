@@ -10,9 +10,8 @@ license.workspace = true
 # The panel's geometry helpers (`Rect`) come from the same crate every other
 # module measures screens with.
 beautify-core.workspace = true
-# Reused rather than reimplemented: the layered surface and the Direct2D canvas
-# are the same plumbing the widget bar and the flyout already draw with.
-beautify-widget.workspace = true
+# Reused from beautify-ui: the layered surface and Direct2D canvas primitives.
+beautify-ui.workspace = true
 tracing.workspace = true
 
 [dependencies.windows]

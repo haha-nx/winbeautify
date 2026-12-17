@@ -13,17 +13,18 @@ use std::sync::Arc;
 
 use beautify_core::config::Config;
 use beautify_core::model::TaskbarVisualState;
+use beautify_core::{paths, Module};
 use beautify_settings::paint::StatusText;
 use beautify_settings::schema::{ActionId, InfoKey};
 use beautify_settings::{Host, SettingsWindow};
-use tauri::{AppHandle, Emitter, Manager};
 
+use crate::host::AppContext;
+use crate::snip;
 use crate::state::AppState;
-use crate::{commands, snip};
 
 /// Build (once) and show the settings window.
-pub fn open(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
+pub fn open(app: &AppContext) {
+    let state = app.state();
     let mut window = state.settings_window.lock();
     let window = window.get_or_insert_with(|| {
         SettingsWindow::new(Arc::new(SettingsHost { app: app.clone() }))
@@ -31,31 +32,13 @@ pub fn open(app: &AppHandle) {
     window.open();
 }
 
-/// Ask the settings window to close itself.
-pub fn close(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
-    let guard = state.settings_window.lock();
-    if let Some(window) = guard.as_ref() {
-        window.close();
-    }
-}
-
-/// Minimise the settings window.
-pub fn minimize(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
-    let guard = state.settings_window.lock();
-    if let Some(window) = guard.as_ref() {
-        window.minimize();
-    }
-}
-
 /// Tell the settings window to re-read the config, if it is up.
 ///
 /// For changes made while it is open from somewhere else — the tray's
 /// "重新载入配置", or a hand-edited `config.toml`. Changes made *in* the window
 /// already refresh it, so this would only cause a second repaint there.
-pub fn refresh(app: &AppHandle) {
-    let state = app.state::<Arc<AppState>>();
+pub fn refresh(app: &AppContext) {
+    let state = app.state();
     let guard = state.settings_window.lock();
     if let Some(window) = guard.as_ref() {
         window.refresh();
@@ -63,12 +46,12 @@ pub fn refresh(app: &AppHandle) {
 }
 
 struct SettingsHost {
-    app: AppHandle,
+    app: AppContext,
 }
 
 impl SettingsHost {
-    fn state(&self) -> tauri::State<'_, Arc<AppState>> {
-        self.app.state::<Arc<AppState>>()
+    fn state(&self) -> &Arc<AppState> {
+        self.app.state()
     }
 
     /// Record what an action did, for the 关于 page.
@@ -101,17 +84,29 @@ impl Host for SettingsHost {
         };
         state.apply_config(&applied);
         crate::sync_side_effects(&self.app, &applied);
-        let _ = self.app.emit("config-changed", &applied);
         applied
     }
 
-    /// A slider drag's intermediate values. Only the in-memory snapshot moves —
-    /// no save, no module apply, no hotkey re-registration, no event — so the
-    /// page keeps up with the pointer. `update` runs once when the drag ends.
+    /// A slider drag's intermediate values. Apply live visual changes to the
+    /// active modules right away without hitting disk or touching registry /
+    /// global hotkeys on every pointer move; `update` persists once drag ends.
     fn update_preview(&self, config: Config) -> Config {
         let state = self.state();
         state.config.set(config);
-        state.config.get()
+        let applied = state.config.get();
+        if state.started.load(std::sync::atomic::Ordering::Acquire) {
+            if state.widget.is_enabled(&applied) && state.widget.is_running() {
+                let _ = state.widget.apply(&applied);
+            }
+            if state.taskbar.is_enabled(&applied) && state.taskbar.is_running() {
+                let _ = state.taskbar.apply(&applied);
+            }
+            if state.media.is_enabled(&applied) {
+                let _ = state.media.apply(&applied);
+            }
+        }
+        crate::flyout::sync_with_config(&self.app, &applied);
+        applied
     }
 
     fn status(&self) -> StatusText {
@@ -129,6 +124,9 @@ impl Host for SettingsHost {
         if !config.media.enabled {
             status.spectrum = "媒体模块已关闭".into();
             status.spectrum_tone = beautify_settings::Tone::Off;
+        } else if !config.widget.enabled {
+            status.spectrum = "小组件栏未开启".into();
+            status.spectrum_tone = beautify_settings::Tone::Off;
         } else if state.media.spectrum_running() {
             status.spectrum = "正在从默认播放设备采集".into();
             status.spectrum_tone = beautify_settings::Tone::On;
@@ -140,11 +138,14 @@ impl Host for SettingsHost {
         if !config.clipboard.enabled {
             status.clipboard = "剪贴板历史已关闭".into();
             status.clipboard_tone = beautify_settings::Tone::Off;
+        } else if !config.widget.enabled {
+            status.clipboard = "小组件栏未开启".into();
+            status.clipboard_tone = beautify_settings::Tone::Off;
         } else if let Some(store) = state.clipboard.store() {
             match store.stats() {
                 Ok((total, pinned, bytes)) => {
                     status.clipboard =
-                        format!("{total} 条（收藏 {pinned}）· {}", human_bytes(bytes));
+                        format!("{total} 条（收藏 {pinned}）· {}", beautify_core::human_bytes(bytes.max(0) as u64));
                     status.clipboard_tone = beautify_settings::Tone::On;
                 }
                 Err(e) => {
@@ -157,8 +158,14 @@ impl Host for SettingsHost {
             status.clipboard_tone = beautify_settings::Tone::Warn;
         }
 
+        let (update_text, update_tone, update_available) =
+            state.update_status.read().status_text(env!("CARGO_PKG_VERSION"));
+        status.update = update_text;
+        status.update_tone = update_tone;
+        status.update_available = update_available;
+
         status.set_info(InfoKey::Version, env!("CARGO_PKG_VERSION"));
-        status.set_info(InfoKey::Renderer, "原生 Direct2D");
+        status.set_info(InfoKey::Renderer, "原生 Direct2D · MiSans");
         status.set_info(
             InfoKey::Build,
             beautify_taskbar::winver::build_number()
@@ -181,9 +188,7 @@ impl Host for SettingsHost {
         let state = self.state();
         match action {
             ActionId::TestLyricProvider => {
-                // The same code the IPC command runs, so a success in the
-                // window is a success for the flyout too.
-                match commands::test_lyric_provider_impl(state.inner()) {
+                match test_lyric_provider_impl(state) {
                     Ok(message) | Err(message) => self.note(message),
                 }
             }
@@ -214,13 +219,10 @@ impl Host for SettingsHost {
                 });
                 match exported {
                     Some(Ok(text)) => {
-                        let copied = beautify_clipboard::writeback::put(
-                            windows::Win32::Foundation::HWND::default(),
-                            beautify_clipboard::store::ClipKind::Text,
-                            &text,
-                            "",
-                        )
-                        .is_ok();
+                        let copied = state
+                            .clipboard
+                            .write(beautify_clipboard::store::ClipKind::Text, &text, "")
+                            .is_ok();
                         self.note(if copied {
                             format!("已复制 {} 字符到剪贴板", text.chars().count())
                         } else {
@@ -244,6 +246,14 @@ impl Host for SettingsHost {
             ActionId::CloseAllPins => {
                 beautify_snip::close_all_pins();
                 self.note("已关闭全部贴图");
+            }
+            ActionId::CheckUpdate => {
+                crate::update::check_manual(&self.app);
+                self.note("正在检查版本更新");
+            }
+            ActionId::InstallUpdate => {
+                crate::update::check_for_update(&self.app);
+                self.note("已发起版本更新");
             }
             // The window closes itself for this one; going through `shutdown`
             // keeps the tray and the module teardown in one place.
@@ -324,28 +334,81 @@ fn taskbar_status(config: &Config, taskbar: &beautify_core::model::TaskbarState)
     }
 }
 
-/// Open a directory in Explorer and describe it for the 关于 page.
-fn reveal(path: &std::path::Path) -> String {
-    let shown = path.display().to_string();
-    match commands::reveal_path(&shown) {
-        Ok(()) => format!("已打开 {shown}"),
-        Err(e) => format!("无法打开 {shown}：{e}"),
+/// Fetch the configured lyric provider with the current track and describe the
+/// outcome so the settings page can say *why* lyrics are empty.
+pub fn test_lyric_provider_impl(state: &Arc<AppState>) -> Result<String, String> {
+    let config = state.config.get();
+    let provider = config.media.lyric_provider;
+    if !provider.is_online() {
+        return Err("当前歌词来源是「关闭」，不会联网查询".into());
+    }
+    if provider == beautify_core::config::LyricProvider::Custom
+        && config.media.online_api.trim().is_empty()
+    {
+        return Err("自定义接口地址为空".into());
+    }
+
+    let snapshot = state.media.snapshot();
+    if snapshot.title.trim().is_empty() {
+        return Err("当前没有正在播放的曲目，无法测试".into());
+    }
+
+    let resolver = beautify_media::lyrics::LyricsResolver::new(
+        paths::lyrics_dir(),
+        provider,
+        config.media.online_api.clone(),
+    );
+
+    let lyrics = resolver.lookup_now(
+        &snapshot.artist,
+        &snapshot.title,
+        &snapshot.album,
+        snapshot.duration_ms,
+    );
+    if lyrics.is_empty() {
+        Err(format!(
+            "「{} - {}」在各来源都没有找到歌词",
+            snapshot.title, snapshot.artist
+        ))
+    } else {
+        Ok(format!(
+            "成功：{} 提供，共 {} 行",
+            lyrics.source,
+            lyrics.lines.len()
+        ))
     }
 }
 
-/// Bytes as something a person reads, for the clipboard status row.
-fn human_bytes(bytes: i64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes.max(0) as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
+/// Ask Explorer to open a directory or file path.
+fn reveal_path(path: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as usize <= 32 {
+        return Err(format!("could not open {path}"));
     }
-    if unit == 0 {
-        format!("{} {}", bytes.max(0), UNITS[0])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
+    Ok(())
+}
+
+/// Open a directory in Explorer and describe it for the 关于 page.
+fn reveal(path: &std::path::Path) -> String {
+    let shown = path.display().to_string();
+    match reveal_path(&shown) {
+        Ok(()) => format!("已打开 {shown}"),
+        Err(e) => format!("无法打开 {shown}：{e}"),
     }
 }
 
@@ -355,10 +418,10 @@ mod tests {
 
     #[test]
     fn sizes_read_the_way_a_person_writes_them() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(2048), "2.0 KB");
-        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(beautify_core::human_bytes(0), "0 B");
+        assert_eq!(beautify_core::human_bytes(512), "512 B");
+        assert_eq!(beautify_core::human_bytes(2048), "2.0 KB");
+        assert_eq!(beautify_core::human_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 
     #[test]

@@ -70,18 +70,8 @@ pub fn stage(release: &Release, staging_root: &Path) -> Result<PathBuf, String> 
 /// Fetch `url` into `dest` (streamed — the release zip is tens of megabytes
 /// and must never be held in memory whole).
 fn download(url: &str, dest: &Path) -> Result<(), String> {
-    let client = crate::release::client()?;
-    let mut response = client
-        .get(url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("下载 {url} 失败: {e}"))?;
-    let mut file =
-        File::create(dest).map_err(|e| format!("无法写入 {}: {e}", dest.display()))?;
-    response
-        .copy_to(&mut file)
-        .map_err(|e| format!("下载 {url} 中断: {e}"))?;
-    Ok(())
+    beautify_core::http::download_to_file(url, 300_000, dest)
+        .map_err(|e| format!("下载 {url} 失败: {e}"))
 }
 
 /// Check the zip against its sidecar. The sidecar's format is whatever
@@ -134,6 +124,8 @@ pub fn sha256_hex(path: &Path) -> Result<String, String> {
 /// may shadow the system one), and this one location is fixed on every
 /// Windows 10 1803+ install.
 fn extract_zip(zip: &Path, into: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let tar = Path::new(&windir).join("System32").join("tar.exe");
     let output = std::process::Command::new(&tar)
@@ -141,6 +133,7 @@ fn extract_zip(zip: &Path, into: &Path) -> Result<(), String> {
         .arg(zip)
         .arg("-C")
         .arg(into)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("无法运行 tar.exe 解压更新包: {e}"))?;
     if !output.status.success() {
