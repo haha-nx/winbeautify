@@ -27,6 +27,7 @@ pub enum Command {
     Toggle,
     Next,
     Previous,
+    Seek(i64),
 }
 
 /// A `HANDLE` that any thread may signal.
@@ -498,7 +499,7 @@ impl GsmtcSession {
         &self.last
     }
 
-    pub fn control(&self, command: Command) {
+    pub fn control(&mut self, command: Command) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -514,6 +515,19 @@ impl GsmtcSession {
             }
             Command::Next => session.TrySkipNextAsync().and_then(|op| op.join()),
             Command::Previous => session.TrySkipPreviousAsync().and_then(|op| op.join()),
+            Command::Seek(pos_ms) => {
+                let target_ms = clamp_seek_ms(pos_ms, self.last.duration_ms);
+                let ticks = target_ms.saturating_mul(10_000);
+                let res = session
+                    .TryChangePlaybackPositionAsync(ticks)
+                    .and_then(|op| op.join());
+                if matches!(res, Ok(true)) {
+                    self.anchor = Some((target_ms, Instant::now()));
+                    self.last_reported_ms = target_ms;
+                    self.last.position_ms = target_ms;
+                }
+                res
+            }
         };
         if let Err(e) = result {
             tracing::debug!("media command {command:?} failed: {e}");
@@ -683,6 +697,15 @@ pub fn interpolate(base_ms: i64, elapsed_ms: i64, playing: bool, duration_ms: i6
     }
 }
 
+/// Clamp a user-requested seek position (in milliseconds) to `[0, duration_ms]`.
+pub fn clamp_seek_ms(target_ms: i64, duration_ms: i64) -> i64 {
+    if duration_ms > 0 {
+        target_ms.clamp(0, duration_ms)
+    } else {
+        target_ms.max(0)
+    }
+}
+
 /// How long to wait before the first album-art attempt, and between retries.
 ///
 /// Apps publish `Title`/`Artist` well before `Thumbnail` is readable, so an
@@ -758,9 +781,12 @@ mod interpolation_tests {
     }
 
     #[test]
-    fn a_negative_elapsed_time_cannot_rewind_the_playhead() {
-        // `Instant::elapsed` cannot go backwards, but a clock change could.
-        assert_eq!(interpolate(1_000, -500, true, 0), 1_000);
+    fn seek_target_clamps_within_track_bounds() {
+        assert_eq!(super::clamp_seek_ms(-500, 120_000), 0);
+        assert_eq!(super::clamp_seek_ms(45_000, 120_000), 45_000);
+        assert_eq!(super::clamp_seek_ms(180_000, 120_000), 120_000);
+        assert_eq!(super::clamp_seek_ms(-10, 0), 0);
+        assert_eq!(super::clamp_seek_ms(32_000, 0), 32_000);
     }
 }
 

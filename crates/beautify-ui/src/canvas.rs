@@ -90,6 +90,17 @@ impl<'a> Canvas<'a> {
         };
     }
 
+    pub fn fill_rounded_gradient(&self, rect: Rect, radius: f32, start: Rgba, end: Rgba) {
+        if let Some(grad) = self.linear_gradient_brush(rect, start, end) {
+            unsafe {
+                self.target
+                    .FillRoundedRectangle(&rounded(rect, radius), &grad)
+            };
+        } else {
+            self.fill_rounded(rect, radius, start);
+        }
+    }
+
     pub fn stroke_rounded(&self, rect: Rect, radius: f32, color: Rgba, width: f32) {
         self.set(color);
         unsafe {
@@ -114,6 +125,41 @@ impl<'a> Canvas<'a> {
             return;
         }
         self.set(color);
+        if let Ok(brush) = self.brush.cast::<ID2D1Brush>() {
+            self.draw_text_with_brush(text, format, rect, &brush, optical_offset);
+        }
+    }
+
+    /// Single-line text run painted with a horizontal linear gradient spanning `rect`.
+    pub fn text_gradient(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        rect: Rect,
+        start: Rgba,
+        end: Rgba,
+        optical_offset: f32,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(grad) = self.linear_gradient_brush(rect, start, end) {
+            if let Ok(brush) = grad.cast::<ID2D1Brush>() {
+                self.draw_text_with_brush(text, format, rect, &brush, optical_offset);
+                return;
+            }
+        }
+        self.text(text, format, rect, start, optical_offset);
+    }
+
+    fn draw_text_with_brush(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        rect: Rect,
+        brush: &ID2D1Brush,
+        optical_offset: f32,
+    ) {
         let shifted = Rect::new(
             rect.left,
             rect.top + optical_offset,
@@ -126,11 +172,49 @@ impl<'a> Canvas<'a> {
                 &units,
                 format,
                 &rect_f(shifted),
-                &self.brush,
+                brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             )
         };
+    }
+
+    fn linear_gradient_brush(
+        &self,
+        rect: Rect,
+        start: Rgba,
+        end: Rgba,
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: start.to_d2d(),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: end.to_d2d(),
+            },
+        ];
+        let collection = unsafe {
+            self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+        }
+        .ok()?;
+        let mid_y = (rect.top + rect.bottom) * 0.5;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                X: rect.left,
+                Y: mid_y,
+            },
+            endPoint: Vector2 {
+                X: rect.right.max(rect.left + 1.0),
+                Y: mid_y,
+            },
+        };
+        unsafe { self.target.CreateLinearGradientBrush(&props, None, &collection) }.ok()
     }
 
     /// Clip everything drawn inside `f` to `rect`.

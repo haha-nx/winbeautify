@@ -12,7 +12,7 @@
 //! than silently doing nothing when the user drags a slider.
 
 use beautify_core::config::{
-    Config, LyricProvider, MediaSlotMode, SpectrumStyle, TaskbarMode, Theme, WidgetAnchor,
+    Config, LyricProvider, MediaSlotMode, SpectrumStyle, TaskbarMode, WidgetAnchor,
     WidgetColorMode,
 };
 
@@ -133,13 +133,10 @@ pub struct Button {
     pub danger: bool,
 }
 
-/// Which live value a status row shows.
+/// Which live value an inline status capsule shows beside a switch label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
-    Taskbar,
-    Spectrum,
     Clipboard,
-    Update,
 }
 
 /// The control a field renders as.
@@ -176,9 +173,7 @@ pub enum Kind {
     /// covers both "which devices" and "in what order" — the arrows only
     /// reshuffle the same array.
     CheckboxList(DeviceListKind),
-    /// A live read-out; not editable.
-    Status(StatusKind),
-    /// A read-only key/value line whose value the host supplies. The label comes
+    /// A read-only key/value row whose value the host supplies. The label comes
     /// from the table; the value does not exist until something is running.
     Info(InfoKey),
     Action(&'static [Button]),
@@ -187,10 +182,10 @@ pub enum Kind {
 impl Kind {
     /// Does this control bind to a config value?
     ///
-    /// Status and info rows only report, and action rows only run something, so
-    /// none of them has a path — which is what the schema tests rely on.
+    /// Info and action rows only report or run something, so none of them has a
+    /// path — which is what the schema tests rely on.
     pub fn holds_value(&self) -> bool {
-        !matches!(self, Kind::Status(_) | Kind::Info(_) | Kind::Action(_))
+        !matches!(self, Kind::Info(_) | Kind::Action(_))
     }
 
     /// Is this control something the pointer can act on?
@@ -206,13 +201,15 @@ impl Kind {
 /// One row.
 #[derive(Debug, Clone, Copy)]
 pub struct Field {
-    /// The config path, e.g. `widget.opacity`. Empty for status and action rows.
+    /// The config path, e.g. `widget.opacity`. Empty for info and action rows.
     pub path: &'static str,
     pub label: &'static str,
     pub hint: Option<&'static str>,
     pub kind: Kind,
     /// Extra visibility rule beyond "the module is on".
     pub when: Option<fn(&Config) -> bool>,
+    /// Optional inline live status capsule drawn right next to the label when active.
+    pub badge: Option<StatusKind>,
 }
 
 /// A group of rows under an optional heading.
@@ -358,45 +355,14 @@ fn hsv(hue: f32, saturation: f32, value: f32) -> beautify_core::geometry::Color 
     beautify_core::geometry::Color::rgb(byte(r), byte(g), byte(b))
 }
 
-const THEMES: &[Choice] = &[
-    Choice {
-        value: "dark",
-        label: "深色",
-    },
-    Choice {
-        value: "light",
-        label: "浅色",
-    },
-    Choice {
-        value: "auto",
-        label: "跟随系统",
-    },
-];
-
 const ANCHORS: &[Choice] = &[
     Choice {
         value: "taskbar-right",
         label: "任务栏 · 通知区域左侧",
     },
     Choice {
-        value: "taskbar-center",
-        label: "任务栏 · 居中",
-    },
-    Choice {
         value: "taskbar-left",
         label: "任务栏 · 左侧",
-    },
-    Choice {
-        value: "bottom-right",
-        label: "屏幕 · 右下",
-    },
-    Choice {
-        value: "bottom-center",
-        label: "屏幕 · 底部居中",
-    },
-    Choice {
-        value: "bottom-left",
-        label: "屏幕 · 左下",
     },
 ];
 
@@ -468,16 +434,22 @@ fn widget_on(c: &Config) -> bool {
     c.widget.enabled
 }
 fn widget_custom_foreground(c: &Config) -> bool {
-    c.widget.color_mode == WidgetColorMode::Custom
+    c.widget.enabled && c.widget.color_mode == WidgetColorMode::Custom
 }
 fn media_on(c: &Config) -> bool {
     c.media.enabled
+}
+fn media_island_on(c: &Config) -> bool {
+    c.media.enabled && c.media.island_mode
+}
+fn media_component_on(c: &Config) -> bool {
+    c.media.enabled && !c.media.island_mode
 }
 fn media_spectrum(c: &Config) -> bool {
     c.media.enabled && c.media.show_spectrum
 }
 fn media_lyrics(c: &Config) -> bool {
-    c.media.enabled && c.media.slot_mode == MediaSlotMode::Lyrics
+    c.media.enabled && (c.media.island_mode || c.media.slot_mode == MediaSlotMode::Lyrics)
 }
 fn media_custom(c: &Config) -> bool {
     c.media.enabled && c.media.lyric_provider == LyricProvider::Custom
@@ -527,6 +499,7 @@ const fn device_list(kind: DeviceListKind, label: &'static str) -> Field {
         hint: None,
         kind: Kind::CheckboxList(kind),
         when: None,
+        badge: None,
     }
 }
 
@@ -538,6 +511,23 @@ const fn switch(path: &'static str, label: &'static str) -> Field {
         hint: None,
         kind: Kind::Switch,
         when: None,
+        badge: None,
+    }
+}
+
+/// Shorthand for a switch row that carries an inline status capsule beside its label.
+const fn switch_with_badge(
+    path: &'static str,
+    label: &'static str,
+    status: StatusKind,
+) -> Field {
+    Field {
+        path,
+        label,
+        hint: None,
+        kind: Kind::Switch,
+        when: None,
+        badge: Some(status),
     }
 }
 
@@ -561,6 +551,7 @@ const fn slider(
             format,
         }),
         when: None,
+        badge: None,
     }
 }
 
@@ -572,6 +563,7 @@ const fn select(path: &'static str, label: &'static str, options: &'static [Choi
         hint: None,
         kind: Kind::Select(options),
         when: None,
+        badge: None,
     }
 }
 
@@ -583,6 +575,7 @@ const fn color(path: &'static str, label: &'static str) -> Field {
         hint: None,
         kind: Kind::Color,
         when: None,
+        badge: None,
     }
 }
 
@@ -594,6 +587,7 @@ const fn hotkey(path: &'static str, label: &'static str) -> Field {
         hint: None,
         kind: Kind::Hotkey,
         when: None,
+        badge: None,
     }
 }
 
@@ -605,6 +599,7 @@ const fn info(key: InfoKey, label: &'static str) -> Field {
         hint: None,
         kind: Kind::Info(key),
         when: None,
+        badge: None,
     }
 }
 
@@ -618,56 +613,10 @@ const fn when(mut field: Field, rule: fn(&Config) -> bool) -> Field {
 // The page
 // ---------------------------------------------------------------------------
 
-const APPEARANCE: &[Card] = &[
-    Card {
-        title: None,
-        fields: &[
-            select("ui.theme", "主题", THEMES),
-            color("ui.accent", "强调色"),
-        ],
-    },
-    Card {
-        title: Some("小组件"),
-        fields: &[
-            slider(
-                "widget.opacity",
-                "背景不透明度",
-                0.0,
-                1.0,
-                0.01,
-                Format::Percent,
-            ),
-            color("widget.background", "背景色"),
-            select("widget.color_mode", "前景颜色", WIDGET_COLOR_MODES),
-            when(
-                color("widget.foreground", "自定义前景色"),
-                widget_custom_foreground,
-            ),
-            slider(
-                "widget.corner_radius",
-                "圆角",
-                0.0,
-                8.0,
-                1.0,
-                Format::PixelsOrSquare,
-            ),
-        ],
-    },
-];
-
 const TASKBAR: &[Card] = &[
     Card {
         title: None,
-        fields: &[
-            switch("taskbar.enabled", "启用任务栏美化"),
-            Field {
-                path: "",
-                label: "当前状态",
-                hint: None,
-                kind: Kind::Status(StatusKind::Taskbar),
-                when: None,
-            },
-        ],
+        fields: &[switch("taskbar.enabled", "启用任务栏美化")],
     },
     Card {
         title: Some("效果"),
@@ -722,6 +671,31 @@ const WIDGET: &[Card] = &[
         ],
     },
     Card {
+        title: Some("颜色"),
+        fields: &[
+            when(
+                slider(
+                    "widget.opacity",
+                    "背景不透明度",
+                    0.0,
+                    1.0,
+                    0.01,
+                    Format::Percent,
+                ),
+                widget_on,
+            ),
+            when(color("widget.background", "背景色"), widget_on),
+            when(
+                select("widget.color_mode", "前景颜色", WIDGET_COLOR_MODES),
+                widget_on,
+            ),
+            when(
+                color("widget.foreground", "自定义前景色"),
+                widget_custom_foreground,
+            ),
+        ],
+    },
+    Card {
         title: Some("展开面板"),
         fields: &[
             when(
@@ -739,24 +713,26 @@ const WIDGET: &[Card] = &[
 const MEDIA: &[Card] = &[
     Card {
         title: None,
-        fields: &[
-            switch("media.enabled", "启用媒体模块"),
-            Field {
-                path: "",
-                label: "频谱采集",
-                hint: None,
-                kind: Kind::Status(StatusKind::Spectrum),
-                when: None,
-            },
-            when(switch("media.demo_mode", "预览模式"), media_on),
-        ],
+        fields: &[switch("media.enabled", "启用媒体模块")],
     },
     Card {
         title: Some("显示"),
         fields: &[
+            when(switch("media.island_mode", "灵动岛模式"), media_on),
+            when(
+                slider(
+                    "media.island_scale",
+                    "灵动岛缩放",
+                    0.6,
+                    1.8,
+                    0.05,
+                    Format::Percent,
+                ),
+                media_island_on,
+            ),
             when(
                 select("media.slot_mode", "显示内容", MEDIA_SLOT_MODES),
-                media_on,
+                media_component_on,
             ),
             when(
                 slider(
@@ -814,6 +790,7 @@ const MEDIA: &[Card] = &[
                         placeholder: "https://example.com/lrc?title={title}&artist={artist}",
                     },
                     when: None,
+                    badge: None,
                 },
                 media_custom,
             ),
@@ -846,6 +823,7 @@ const MEDIA: &[Card] = &[
                         },
                     ]),
                     when: None,
+                    badge: None,
                 },
                 media_on,
             ),
@@ -856,16 +834,11 @@ const MEDIA: &[Card] = &[
 const CLIPBOARD: &[Card] = &[
     Card {
         title: None,
-        fields: &[
-            switch("clipboard.enabled", "启用剪贴板历史"),
-            Field {
-                path: "",
-                label: "占用",
-                hint: None,
-                kind: Kind::Status(StatusKind::Clipboard),
-                when: None,
-            },
-        ],
+        fields: &[switch_with_badge(
+            "clipboard.enabled",
+            "启用剪贴板历史",
+            StatusKind::Clipboard,
+        )],
     },
     Card {
         title: Some("记录规则"),
@@ -886,24 +859,28 @@ const CLIPBOARD: &[Card] = &[
     },
     Card {
         title: Some("数据"),
-        fields: &[Field {
-            path: "",
-            label: "清理历史",
-            hint: None,
-            kind: Kind::Action(&[
-                Button {
-                    label: "清空未收藏",
-                    action: ActionId::ClearClipboardUnpinned,
-                    danger: true,
-                },
-                Button {
-                    label: "全部清空",
-                    action: ActionId::ClearClipboardAll,
-                    danger: true,
-                },
-            ]),
-            when: None,
-        }],
+        fields: &[when(
+            Field {
+                path: "",
+                label: "清理历史",
+                hint: None,
+                kind: Kind::Action(&[
+                    Button {
+                        label: "清空未收藏",
+                        action: ActionId::ClearClipboardUnpinned,
+                        danger: true,
+                    },
+                    Button {
+                        label: "全部清空",
+                        action: ActionId::ClearClipboardAll,
+                        danger: true,
+                    },
+                ]),
+                when: None,
+                badge: None,
+            },
+            clipboard_on,
+        )],
     },
 ];
 
@@ -921,24 +898,28 @@ const TODO: &[Card] = &[
     },
     Card {
         title: Some("导出"),
-        fields: &[Field {
-            path: "",
-            label: "导出任务",
-            hint: None,
-            kind: Kind::Action(&[
-                Button {
-                    label: "复制 Markdown",
-                    action: ActionId::ExportTodosMarkdown,
-                    danger: false,
-                },
-                Button {
-                    label: "复制 JSON",
-                    action: ActionId::ExportTodosJson,
-                    danger: false,
-                },
-            ]),
-            when: None,
-        }],
+        fields: &[when(
+            Field {
+                path: "",
+                label: "导出任务",
+                hint: None,
+                kind: Kind::Action(&[
+                    Button {
+                        label: "复制 Markdown",
+                        action: ActionId::ExportTodosMarkdown,
+                        danger: false,
+                    },
+                    Button {
+                        label: "复制 JSON",
+                        action: ActionId::ExportTodosJson,
+                        danger: false,
+                    },
+                ]),
+                when: None,
+                badge: None,
+            },
+            todo_on,
+        )],
     },
 ];
 
@@ -951,20 +932,6 @@ const SYSTEM: &[Card] = &[
             hotkey("clipboard.pin_hotkey", "贴图快捷键"),
             hotkey("todo.hotkey", "任务清单快捷键"),
         ],
-    },
-    Card {
-        title: Some("运行"),
-        fields: &[Field {
-            path: "",
-            label: "WinBeautify 在后台托盘运行",
-            hint: None,
-            kind: Kind::Action(&[Button {
-                label: "退出 WinBeautify",
-                action: ActionId::Quit,
-                danger: true,
-            }]),
-            when: None,
-        }],
     },
 ];
 
@@ -985,6 +952,7 @@ const SNIP: &[Card] = &[
                         danger: false,
                     }]),
                     when: None,
+                    badge: None,
                 },
                 snip_on,
             ),
@@ -1003,17 +971,21 @@ const SNIP: &[Card] = &[
     },
     Card {
         title: Some("贴图"),
-        fields: &[Field {
-            path: "",
-            label: "屏幕上可能有之前留下的贴图",
-            hint: None,
-            kind: Kind::Action(&[Button {
-                label: "关闭全部贴图",
-                action: ActionId::CloseAllPins,
-                danger: true,
-            }]),
-            when: None,
-        }],
+        fields: &[when(
+            Field {
+                path: "",
+                label: "屏幕上可能有之前留下的贴图",
+                hint: None,
+                kind: Kind::Action(&[Button {
+                    label: "关闭全部贴图",
+                    action: ActionId::CloseAllPins,
+                    danger: true,
+                }]),
+                when: None,
+                badge: None,
+            },
+            snip_on,
+        )],
     },
 ];
 
@@ -1044,24 +1016,10 @@ const AUDIO: &[Card] = &[
 
 const ABOUT: &[Card] = &[
     Card {
-        title: Some("运行信息"),
+        title: Some("版本与更新"),
         fields: &[
             info(InfoKey::Version, "版本"),
-            info(InfoKey::Renderer, "小组件渲染"),
-            info(InfoKey::Build, "系统版本"),
-        ],
-    },
-    Card {
-        title: Some("版本更新"),
-        fields: &[
             switch("general.auto_check_update", "自动检查更新"),
-            Field {
-                path: "",
-                label: "更新状态",
-                hint: None,
-                kind: Kind::Status(StatusKind::Update),
-                when: None,
-            },
             Field {
                 path: "",
                 label: "检查版本更新",
@@ -1079,6 +1037,7 @@ const ABOUT: &[Card] = &[
                     },
                 ]),
                 when: None,
+                badge: None,
             },
         ],
     },
@@ -1105,6 +1064,7 @@ const ABOUT: &[Card] = &[
                     },
                 ]),
                 when: None,
+                badge: None,
             },
         ],
     },
@@ -1112,13 +1072,6 @@ const ABOUT: &[Card] = &[
 
 /// Every section, in sidebar order.
 pub const SECTIONS: &[Section] = &[
-    Section {
-        id: "appearance",
-        title: "外观",
-        description: "",
-        cards: APPEARANCE,
-        is_about: false,
-    },
     Section {
         id: "taskbar",
         title: "任务栏",
@@ -1170,7 +1123,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "system",
-        title: "系统",
+        title: "快捷键",
         description: "",
         cards: SYSTEM,
         is_about: false,
@@ -1240,24 +1193,11 @@ pub fn spectrum_style_from_id(id: &str) -> SpectrumStyle {
     }
 }
 
-/// Parse a `Theme` from its stored id.
-pub fn theme_from_id(id: &str) -> Theme {
-    match id {
-        "light" => Theme::Light,
-        "auto" => Theme::Auto,
-        _ => Theme::Dark,
-    }
-}
-
 /// Parse a `WidgetAnchor` from its stored id.
 pub fn anchor_from_id(id: &str) -> WidgetAnchor {
     match id {
-        "taskbar-center" => WidgetAnchor::TaskbarCenter,
-        "taskbar-right" => WidgetAnchor::TaskbarRight,
-        "bottom-left" => WidgetAnchor::BottomLeft,
-        "bottom-center" => WidgetAnchor::BottomCenter,
-        "bottom-right" => WidgetAnchor::BottomRight,
-        _ => WidgetAnchor::TaskbarLeft,
+        "taskbar-left" => WidgetAnchor::TaskbarLeft,
+        _ => WidgetAnchor::TaskbarRight,
     }
 }
 
@@ -1307,7 +1247,7 @@ mod tests {
             }
         }
         assert!(
-            seen.len() > 45,
+            seen.len() > 35,
             "expected the full page, found {}",
             seen.len()
         );
@@ -1342,7 +1282,7 @@ mod tests {
             .visible_fields(&config)
             .map(|(_, field)| field.label)
             .collect();
-        assert_eq!(titles, vec!["启用任务栏美化", "当前状态"]);
+        assert_eq!(titles, vec!["启用任务栏美化"]);
 
         config.taskbar.enabled = true;
         assert!(
@@ -1396,7 +1336,11 @@ mod tests {
 
     #[test]
     fn the_widget_foreground_colour_only_shows_when_it_is_custom() {
-        let section = section("appearance").unwrap();
+        assert!(
+            section("appearance").is_none(),
+            "appearance section must be removed"
+        );
+        let section = section("widget").unwrap();
         let shows = |c: &Config| {
             section
                 .visible_fields(c)
@@ -1407,6 +1351,28 @@ mod tests {
         assert!(!shows(&config), "a colour nobody reads is a dead control");
         config.widget.color_mode = WidgetColorMode::Custom;
         assert!(shows(&config));
+        config.widget.enabled = false;
+        assert!(!shows(&config), "disabling widget hides its colour settings");
+    }
+
+    #[test]
+    fn clipboard_badge_is_inline_while_taskbar_and_media_status_rows_are_gone() {
+        let clipboard = section("clipboard").unwrap();
+        let fields: Vec<_> = clipboard.cards[0].fields.iter().collect();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].path, "clipboard.enabled");
+        assert_eq!(fields[0].badge, Some(StatusKind::Clipboard));
+
+        for id in ["taskbar", "media", "clipboard"] {
+            let sec = section(id).unwrap();
+            assert!(
+                sec.cards
+                    .iter()
+                    .flat_map(|c| c.fields.iter())
+                    .all(|f| f.path != "ui.theme" && f.path != "ui.accent"),
+                "{id} should not host theme/accent controls"
+            );
+        }
     }
 
     #[test]
@@ -1421,6 +1387,22 @@ mod tests {
         assert!(shows(&config));
         config.media.show_spectrum = false;
         assert!(!shows(&config), "a hidden spectrum has no style to pick");
+    }
+
+    #[test]
+    fn island_scale_only_shows_when_island_mode_is_enabled() {
+        let section = section("media").unwrap();
+        let shows = |c: &Config| {
+            section
+                .visible_fields(c)
+                .any(|(_, field)| field.path == "media.island_scale")
+        };
+        let mut config = Config::default();
+        assert!(!shows(&config));
+        config.media.island_mode = true;
+        assert!(shows(&config));
+        config.media.enabled = false;
+        assert!(!shows(&config));
     }
 
     #[test]
@@ -1455,17 +1437,33 @@ mod tests {
             .visible_fields(&config)
             .map(|(_, f)| f.label)
             .collect();
-        assert!(
-            collapsed.contains(&"启用截图"),
-            "the switch that turns it back on must never hide itself"
-        );
-        assert!(
-            !collapsed.contains(&"立即截图"),
-            "a trigger for a disabled feature is a dead control"
-        );
-        // The one row that stays is the pin housekeeping: pins left over from a
-        // previous session still have to be dismissible.
-        assert!(collapsed.contains(&"屏幕上可能有之前留下的贴图"));
+        assert_eq!(collapsed, vec!["启用截图"]);
+    }
+
+    #[test]
+    fn every_feature_section_hides_all_other_rows_when_disabled() {
+        let mut disabled = Config::default();
+        disabled.taskbar.enabled = false;
+        disabled.widget.enabled = false;
+        disabled.media.enabled = false;
+        disabled.clipboard.enabled = false;
+        disabled.todo.enabled = false;
+        disabled.snip.enabled = false;
+        disabled.audio_switch.enabled = false;
+
+        for (id, expected_path) in [
+            ("taskbar", "taskbar.enabled"),
+            ("widget", "widget.enabled"),
+            ("media", "media.enabled"),
+            ("clipboard", "clipboard.enabled"),
+            ("todo", "todo.enabled"),
+            ("snip", "snip.enabled"),
+            ("audio", "audio_switch.enabled"),
+        ] {
+            let sec = section(id).unwrap();
+            let visible: Vec<&str> = sec.visible_fields(&disabled).map(|(_, f)| f.path).collect();
+            assert_eq!(visible, vec![expected_path], "section {id} leaked rows when disabled");
+        }
     }
 
     #[test]
@@ -1611,6 +1609,11 @@ mod tests {
             );
         }
         assert_eq!(MEDIA_SLOT_MODES.len(), MediaSlotMode::ALL.len());
+
+        for anchor in WidgetAnchor::ALL {
+            assert!(offered(anchor.id(), ANCHORS), "{} has no row", anchor.id());
+        }
+        assert_eq!(ANCHORS.len(), WidgetAnchor::ALL.len());
 
         for mode in AudioSwitchMode::ALL {
             assert!(offered(mode.id(), AUDIO_MODES), "{} has no row", mode.id());

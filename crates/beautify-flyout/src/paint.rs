@@ -105,14 +105,11 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Rgba {
 }
 
 impl Palette {
-    /// Resolve for the configured theme.
-    ///
-    /// The panel's own colour comes from the theme, not from the widget
-    /// background: it is a panel over the desktop, and the webview version this
-    /// replaces had exactly these two values baked into its stylesheet. The
-    /// accent is the configured one, so a recoloured app looks recoloured.
-    pub fn resolve(accent: beautify_core::geometry::Color, light: bool) -> Self {
-        let accent = Rgba::from_color(accent, 1.0);
+    /// Resolve for the Windows light/dark theme using a high-contrast opposite
+    /// accent pair so every active highlight, checkbox tick, and focus ring
+    /// stays crisp and readable.
+    pub fn resolve(light: bool) -> Self {
+        let (accent, on_accent) = beautify_ui::theme::accent_pair(light);
         if light {
             Self {
                 // The window is translucent (DWM backdrop), so the panel colour
@@ -123,7 +120,7 @@ impl Palette {
                 text_dim: rgba(0x5A, 0x63, 0x76, 1.0),
                 text_faint: rgba(0x8B, 0x93, 0xA5, 1.0),
                 accent,
-                on_accent: rgba(0xFF, 0xFF, 0xFF, 1.0),
+                on_accent,
                 control: rgba(0xFF, 0xFF, 0xFF, 0.85),
                 control_border: rgba(0x00, 0x00, 0x00, 0.14),
                 hover: rgba(0x00, 0x00, 0x00, 0.07),
@@ -140,7 +137,7 @@ impl Palette {
                 text_dim: rgba(0x9B, 0xA3, 0xB7, 1.0),
                 text_faint: rgba(0x6E, 0x76, 0x88, 1.0),
                 accent,
-                on_accent: rgba(0xFF, 0xFF, 0xFF, 1.0),
+                on_accent,
                 control: rgba(0xFF, 0xFF, 0xFF, 0.08),
                 control_border: rgba(0xFF, 0xFF, 0xFF, 0.14),
                 hover: rgba(0xFF, 0xFF, 0xFF, 0.09),
@@ -332,7 +329,11 @@ impl Painter {
         for (tab, rect) in &scene.tabs {
             let active = *tab == scene.tab;
             if active {
-                canvas.fill_rounded(*rect, metrics.px(6.0), palette.accent.with_alpha(0.22));
+                canvas.fill_rounded(
+                    *rect,
+                    metrics.px(6.0),
+                    palette.accent.with_alpha(if palette.light { 0.12 } else { 0.16 }),
+                );
             } else if interaction.hover_tab == Some(*tab) {
                 canvas.fill_rounded(*rect, metrics.px(6.0), palette.hover);
             }
@@ -351,7 +352,7 @@ impl Painter {
             canvas,
             scene.close,
             if interaction.hover_close {
-                palette.on_accent
+                rgba(0xFF, 0xFF, 0xFF, 1.0)
             } else {
                 palette.text_dim
             },
@@ -438,7 +439,11 @@ impl Painter {
                 Segment::Todo(page) => scene.tab == Tab::Todo && scene.page == *page,
             };
             if selected {
-                canvas.fill_rounded(*rect, metrics.px(12.0), palette.accent.with_alpha(0.22));
+                canvas.fill_rounded(
+                    *rect,
+                    metrics.px(12.0),
+                    palette.accent.with_alpha(if palette.light { 0.12 } else { 0.16 }),
+                );
             } else if interaction.hover_segment == Some(*segment) {
                 canvas.fill_rounded(*rect, metrics.px(12.0), palette.hover);
             }

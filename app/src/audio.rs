@@ -92,9 +92,7 @@ pub fn toggle(ctx: &AppContext) {
             microphones = cfg.audio_switch.microphones.len(),
             "audio switch requested but not configured"
         );
-        state
-            .toast
-            .show("音频切换不可用", &SwitchError::NotConfigured.message());
+        state.notify("音频切换不可用", &SwitchError::NotConfigured.message());
         return;
     }
 
@@ -117,14 +115,14 @@ pub fn toggle(ctx: &AppContext) {
                     "audio device switched"
                 );
             }
-            state.toast.show(&title, &detail);
+            state.notify(&title, &detail);
             // The tray icon and the settings page both describe which device is
             // default; neither knows about the COM call that just happened.
             state.bus.publish(&beautify_core::Event::AudioDeviceChanged);
         }
         Err(e) => {
             tracing::warn!(error = %e.message(), "audio device switch failed");
-            state.toast.show("切换失败", &e.message());
+            state.notify("切换失败", &e.message());
         }
     }
 }

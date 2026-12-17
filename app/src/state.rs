@@ -51,6 +51,8 @@ pub struct AppState {
     /// The native flyout panel — task list and clipboard history — created on
     /// first use and then hidden and reused.
     pub flyout_panel: Mutex<Option<beautify_flyout::Panel>>,
+    /// Translucent rounded overlay shown while adjusting flyout size sliders.
+    pub flyout_preview: beautify_flyout::PreviewOverlay,
     /// The native settings window, created on first use.
     ///
     /// Its `Host` implementation needs an `AppHandle`, which does not exist
@@ -117,6 +119,7 @@ impl AppState {
             flyout_visible: AtomicBool::new(false),
             hotkeys: Mutex::new(None),
             flyout_panel: Mutex::new(None),
+            flyout_preview: beautify_flyout::PreviewOverlay::new(),
             settings_window: Mutex::new(None),
             last_action: RwLock::new(String::new()),
             update_status: RwLock::new(crate::update::UpdateCheckState::default()),
@@ -146,6 +149,11 @@ impl AppState {
         self.registry.apply_all(&ctx, config);
     }
 
+    /// Surface an ephemeral corner notification popup.
+    pub fn notify(&self, title: &str, detail: &str) {
+        self.toast.show(title, detail);
+    }
+
     pub fn stop_modules(&self) {
         self.shutting_down.store(true, Ordering::Release);
         let _ = self.device_watcher.lock().take();
@@ -162,6 +170,7 @@ impl AppState {
         if let Some(panel) = self.flyout_panel.lock().take() {
             panel.hide();
         }
+        self.flyout_preview.close();
         self.registry.stop_all();
     }
 

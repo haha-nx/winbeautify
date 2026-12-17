@@ -137,15 +137,6 @@ pub fn parts(field: &Field, control: Rect, metrics: &Metrics, devices: &[DeviceR
             let hex_left = (swatch_rect.right + metrics.control_gap() * 0.5).min(control.right);
             parts.boxes.push(Rect::new(hex_left, top, control.right, top + height));
         }
-        Kind::Status(_) => {
-            // The pill is sized to its own text when it is painted; this box is
-            // the space it has to sit in, and is not interactive.
-            let height = metrics.control_height() * 0.82;
-            let top = (control.center_y() - height * 0.5).max(control.top);
-            parts
-                .boxes
-                .push(Rect::new(control.left, top, control.right, top + height));
-        }
         Kind::CheckboxList(_) => {
             // One line per device. The checkbox is a square at the leading
             // edge; the drag handle sits at the trailing edge of each *ticked*
@@ -463,7 +454,7 @@ mod tests {
     #[test]
     fn a_colour_row_has_a_swatch_and_a_hex_box() {
         let (m, control) = (metrics(), control());
-        let parts = parts(field_with_path("ui.accent"), control, &m, &[]);
+        let parts = parts(field_with_path("widget.background"), control, &m, &[]);
         assert_eq!(parts.boxes.len(), 2);
         assert!((parts.boxes[0].width() - m.color_swatch_width()).abs() < 0.01);
         assert!(parts.boxes[1].left > parts.boxes[0].right);
@@ -533,7 +524,7 @@ mod tests {
 
     #[test]
     fn an_empty_control_yields_nothing() {
-        let parts = parts(field_with_path("ui.accent"), Rect::EMPTY, &metrics(), &[]);
+        let parts = parts(field_with_path("widget.background"), Rect::EMPTY, &metrics(), &[]);
         assert!(parts.boxes.is_empty() && parts.slider.is_none() && parts.buttons.is_empty());
     }
 }

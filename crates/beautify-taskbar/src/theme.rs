@@ -18,6 +18,14 @@ const CACHE_TTL: Duration = Duration::from_secs(1);
 
 static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
+/// Drop the cached system-theme value so the next read queries Windows
+/// immediately (typically called on `WM_SETTINGCHANGE`).
+pub fn invalidate_cache() {
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = None;
+    }
+}
+
 /// Is Windows using its light app theme?
 ///
 /// Anything but an explicit `1` counts as dark, which is also the app's own

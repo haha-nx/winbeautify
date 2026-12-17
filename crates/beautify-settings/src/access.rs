@@ -211,7 +211,7 @@ mod tests {
                     matches!(value, Value::Text(_))
                 }
                 Kind::CheckboxList(_) => matches!(value, Value::List(_)),
-                Kind::Status(_) | Kind::Info(_) | Kind::Action(_) => false,
+                Kind::Info(_) | Kind::Action(_) => false,
             };
             assert!(matches, "{path} read back as {value:?}, which its control cannot use");
         }
@@ -293,7 +293,7 @@ mod tests {
                     );
                     assert_eq!(read(&config, path).unwrap().as_list().unwrap(), wanted);
                 }
-                Kind::Status(_) | Kind::Info(_) | Kind::Action(_) => unreachable!("filtered out"),
+                Kind::Info(_) | Kind::Action(_) => unreachable!("filtered out"),
             }
         }
     }
@@ -408,19 +408,31 @@ mod tests {
 
     #[test]
     fn the_schema_helpers_agree_with_the_config_enums() {
-        use beautify_core::config::{SpectrumStyle, TaskbarMode, Theme, WidgetAnchor, WidgetColorMode};
+        use beautify_core::config::{SpectrumStyle, TaskbarMode, WidgetAnchor, WidgetColorMode};
         assert_eq!(schema::mode_from_id("acrylic"), TaskbarMode::Acrylic);
         assert_eq!(schema::mode_from_id("opaque").id(), "opaque");
         // Mica is gone from the page but must still resolve, and to something
         // that keeps the effect the user chose rather than to "no effect".
         assert_eq!(schema::mode_from_id("mica"), TaskbarMode::Acrylic);
-        assert_eq!(schema::theme_from_id("auto"), Theme::Auto);
         assert_eq!(
-            schema::anchor_from_id("bottom-center"),
-            WidgetAnchor::BottomCenter
+            schema::anchor_from_id("screen-top"),
+            WidgetAnchor::TaskbarRight
         );
         assert_eq!(
             schema::anchor_from_id("taskbar-right"),
+            WidgetAnchor::TaskbarRight
+        );
+        assert_eq!(
+            schema::anchor_from_id("taskbar-left"),
+            WidgetAnchor::TaskbarLeft
+        );
+        // Removed variants degrade cleanly rather than silently shifting left.
+        assert_eq!(
+            schema::anchor_from_id("taskbar-center"),
+            WidgetAnchor::TaskbarRight
+        );
+        assert_eq!(
+            schema::anchor_from_id("bottom-center"),
             WidgetAnchor::TaskbarRight
         );
         assert_eq!(

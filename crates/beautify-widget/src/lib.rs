@@ -19,6 +19,7 @@
 
 pub use beautify_ui::{canvas, images, scrollbar, surface};
 
+pub mod island;
 pub mod layout;
 pub mod paint;
 pub mod state;
@@ -31,7 +32,7 @@ use beautify_core::geometry::Rect;
 use beautify_core::model::{Lyrics, MediaSnapshot};
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use crate::layout::Transport;
@@ -54,6 +55,8 @@ pub enum WidgetAction {
     /// Somewhere else on the bar was clicked while the flyout was open.
     HideFlyout,
     Transport(TransportAction),
+    /// Seek active track playback position in milliseconds.
+    Seek(i64),
 }
 
 impl From<Transport> for TransportAction {
@@ -67,40 +70,57 @@ impl From<Transport> for TransportAction {
 }
 
 type ActionHandler = Box<dyn Fn(WidgetAction) + Send + Sync>;
+type PositionProvider = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// State shared between the host thread and the widget's pump thread.
 pub struct Shared {
     pub state: RwLock<WidgetState>,
-    /// Window handle of the pump, so the host can poke it. Zero when stopped.
+    /// Window handle of the taskbar widget pump, so the host can poke it. Zero when stopped.
     pub hwnd: AtomicIsize,
+    /// Window handle of the top-center Dynamic Island pump. Zero when stopped.
+    pub island_hwnd: AtomicIsize,
     /// Where the bar currently is, for the flyout to anchor against.
     pub rect: RwLock<Option<Rect>>,
+    /// True while hidden due to a foreground fullscreen app/video or empty standby.
+    pub hidden: AtomicBool,
     action: RwLock<Option<ActionHandler>>,
+    position_provider: RwLock<Option<PositionProvider>>,
     /// Bus subscriptions; kept alive here because dropping one unsubscribes.
     subscriptions: Mutex<Vec<beautify_core::Subscription>>,
 }
 
 impl Shared {
-    fn dispatch(&self, action: WidgetAction) {
+    pub(crate) fn dispatch(&self, action: WidgetAction) {
         if let Some(handler) = self.action.read().as_ref() {
             handler(action);
         }
     }
 
-    /// Tell the pump thread that the displayed state changed.
-    pub(crate) fn invalidate(&self) {
-        let raw = self.hwnd.load(Ordering::Acquire);
-        if raw == 0 {
-            return;
+    pub(crate) fn current_position_ms(&self) -> i64 {
+        if let Some(provider) = self.position_provider.read().as_ref() {
+            return provider();
         }
-        let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(hwnd),
-                window::WM_APP_DIRTY,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(0),
-            );
+        self.state.read().media.position_ms
+    }
+
+    /// Tell both widget and Dynamic Island pump threads that the displayed state changed.
+    pub(crate) fn invalidate(&self) {
+        for raw in [
+            self.hwnd.load(Ordering::Acquire),
+            self.island_hwnd.load(Ordering::Acquire),
+        ] {
+            if raw == 0 {
+                continue;
+            }
+            let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    window::WM_APP_DIRTY,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
         }
     }
 
@@ -115,10 +135,11 @@ impl Shared {
     }
 }
 
-/// The native widget bar.
+/// The native widget bar + optional decoupled Dynamic Island host.
 pub struct WidgetModule {
     shared: Arc<Shared>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    island_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for WidgetModule {
@@ -133,20 +154,30 @@ impl WidgetModule {
             shared: Arc::new(Shared {
                 state: RwLock::new(WidgetState::new(Config::default())),
                 hwnd: AtomicIsize::new(0),
+                island_hwnd: AtomicIsize::new(0),
                 rect: RwLock::new(None),
+                hidden: AtomicBool::new(false),
                 action: RwLock::new(None),
+                position_provider: RwLock::new(None),
                 subscriptions: Mutex::new(Vec::new()),
             }),
             thread: Mutex::new(None),
+            island_thread: Mutex::new(None),
         }
     }
 
-    /// Install the callback that receives launcher and transport clicks.
+    /// Install the callback that receives launcher, transport, and seek actions.
     ///
     /// Set before [`Module::start`]. Without it the bar still draws, it just
     /// does nothing when clicked.
     pub fn set_action_handler(&self, handler: impl Fn(WidgetAction) + Send + Sync + 'static) {
         *self.shared.action.write() = Some(Box::new(handler));
+    }
+
+    /// Provide live interpolated playback position in milliseconds for the expanded
+    /// Dynamic Island progress bar and timestamps.
+    pub fn set_position_provider(&self, provider: impl Fn() -> i64 + Send + Sync + 'static) {
+        *self.shared.position_provider.write() = Some(Arc::new(provider));
     }
 
     /// Where the bar is right now, in physical screen pixels.
@@ -188,8 +219,20 @@ impl WidgetModule {
         update(&self.shared, |state| state.flyout_open = open);
     }
 
-    /// True once the pump thread has a window and is rendering.
-    /// Ask the bar to redraw.
+    /// Toggle the translucent max-width preview box across the lyric slot.
+    pub fn set_lyric_width_preview(&self, preview: bool) {
+        if self.shared.state.read().lyric_width_preview == preview {
+            return;
+        }
+        update(&self.shared, |state| state.lyric_width_preview = preview);
+    }
+
+    /// True if the widget window is currently hidden (e.g., foreground fullscreen).
+    pub fn is_hidden(&self) -> bool {
+        self.shared.hidden.load(Ordering::Acquire)
+    }
+
+    /// Ask the bar and Dynamic Island to redraw.
     ///
     /// Needed after something on another thread has covered it: a layered window
     /// is composited from the surface the process last pushed, so a full-screen
@@ -320,6 +363,16 @@ impl Module for WidgetModule {
                     }
                 })?,
         );
+        let shared_island = Arc::clone(&self.shared);
+        *self.island_thread.lock() = Some(
+            std::thread::Builder::new()
+                .name("wb-island".into())
+                .spawn(move || {
+                    if let Err(e) = island::run(shared_island) {
+                        tracing::error!("dynamic island window exited: {e}");
+                    }
+                })?,
+        );
         Ok(())
     }
 
@@ -331,22 +384,30 @@ impl Module for WidgetModule {
     }
 
     fn stop(&self) -> ModuleResult {
-        let Some(handle) = self.thread.lock().take() else {
-            return Ok(());
-        };
-        let raw = self.shared.hwnd.load(Ordering::Acquire);
-        if raw != 0 {
-            let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd),
-                    window::WM_APP_SHUTDOWN,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
+        let handle = self.thread.lock().take();
+        let island_handle = self.island_thread.lock().take();
+        for raw in [
+            self.shared.hwnd.load(Ordering::Acquire),
+            self.shared.island_hwnd.load(Ordering::Acquire),
+        ] {
+            if raw != 0 {
+                let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd),
+                        window::WM_APP_SHUTDOWN,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
             }
         }
-        let _ = handle.join();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        if let Some(ih) = island_handle {
+            let _ = ih.join();
+        }
         self.shared.subscriptions.lock().clear();
         *self.shared.rect.write() = None;
         Ok(())
@@ -367,8 +428,11 @@ mod tests {
         Arc::new(Shared {
             state: RwLock::new(WidgetState::new(Config::default())),
             hwnd: AtomicIsize::new(0),
+            island_hwnd: AtomicIsize::new(0),
             rect: RwLock::new(None),
+            hidden: AtomicBool::new(false),
             action: RwLock::new(None),
+            position_provider: RwLock::new(None),
             subscriptions: Mutex::new(Vec::new()),
         })
     }

@@ -57,7 +57,8 @@ impl Options {
     fn from_config(cfg: &Config) -> Self {
         Self {
             enabled: cfg.media.enabled,
-            show_lyrics: cfg.media.slot_mode == beautify_core::config::MediaSlotMode::Lyrics,
+            show_lyrics: cfg.media.island_mode
+                || cfg.media.slot_mode == beautify_core::config::MediaSlotMode::Lyrics,
             show_spectrum: cfg.media.show_spectrum,
             provider: cfg.media.lyric_provider,
             online_api: cfg.media.online_api.clone(),
@@ -98,11 +99,33 @@ fn should_apply_fetch_result(
     current_gen == request_gen && resolved_for == Some(track_key)
 }
 
+/// Compact interpolated clock anchor so readers can query live playback position
+/// between GSMTC timeline updates without waking the media thread.
+#[derive(Debug, Clone, Copy)]
+struct PositionAnchor {
+    base_ms: i64,
+    at: std::time::Instant,
+    playing: bool,
+    duration_ms: i64,
+}
+
+impl Default for PositionAnchor {
+    fn default() -> Self {
+        Self {
+            base_ms: 0,
+            at: std::time::Instant::now(),
+            playing: false,
+            duration_ms: 0,
+        }
+    }
+}
+
 /// State shared with the UI layer.
 struct Shared {
     bus: RwLock<Option<beautify_core::event::EventBus>>,
     options: RwLock<Options>,
     snapshot: RwLock<MediaSnapshot>,
+    position_anchor: RwLock<PositionAnchor>,
     lyrics: RwLock<Lyrics>,
     lyric_index: AtomicI64,
     commands: Mutex<Vec<Command>>,
@@ -126,7 +149,17 @@ impl Shared {
         }
     }
 
+    fn update_position_anchor(&self, snapshot: &MediaSnapshot) {
+        *self.position_anchor.write() = PositionAnchor {
+            base_ms: snapshot.position_ms,
+            at: std::time::Instant::now(),
+            playing: snapshot.has_session && snapshot.status == PlaybackStatus::Playing,
+            duration_ms: snapshot.duration_ms,
+        };
+    }
+
     fn set_snapshot(&self, snapshot: MediaSnapshot) {
+        self.update_position_anchor(&snapshot);
         let changed = {
             let mut guard = self.snapshot.write();
             if *guard == snapshot {
@@ -212,6 +245,7 @@ impl MediaModule {
                 bus: RwLock::new(None),
                 options: RwLock::new(Options::from_config(&Config::default())),
                 snapshot: RwLock::new(MediaSnapshot::default()),
+                position_anchor: RwLock::new(PositionAnchor::default()),
                 lyrics: RwLock::new(Lyrics::default()),
                 lyric_index: AtomicI64::new(-1),
                 commands: Mutex::new(Vec::new()),
@@ -234,6 +268,17 @@ impl MediaModule {
     /// Current "now playing" snapshot.
     pub fn snapshot(&self) -> MediaSnapshot {
         self.shared.snapshot.read().clone()
+    }
+
+    /// Smoothly interpolated playback position in milliseconds.
+    pub fn position_ms(&self) -> i64 {
+        let anchor = *self.shared.position_anchor.read();
+        session::interpolate(
+            anchor.base_ms,
+            anchor.at.elapsed().as_millis() as i64,
+            anchor.playing,
+            anchor.duration_ms,
+        )
     }
 
     /// Lyrics for the current track.
@@ -405,6 +450,7 @@ impl Module for MediaModule {
         }
         *self.wake.write() = None;
         *self.shared.snapshot.write() = MediaSnapshot::default();
+        *self.shared.position_anchor.write() = PositionAnchor::default();
         *self.shared.lyrics.write() = Lyrics::default();
         self.shared.lyric_index.store(-1, Ordering::Release);
         self.shared.forget_track();
@@ -692,7 +738,9 @@ fn advance_cursor(
 
     // Keep the stored playhead moving for anything that shows it.
     session.sync_position();
-    *shared.snapshot.write() = session.snapshot().clone();
+    let updated = session.snapshot().clone();
+    shared.update_position_anchor(&updated);
+    *shared.snapshot.write() = updated;
 }
 
 // ---------------------------------------------------------------------------

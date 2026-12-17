@@ -22,6 +22,9 @@ pub struct WidgetState {
     pub open_tasks: i64,
     pub hover: Option<Hit>,
     pub flyout_open: bool,
+    /// Show a translucent foreground-coloured rounded box across the full
+    /// `lyric_max_width` slot while dragging that slider in Settings.
+    pub lyric_width_preview: bool,
 }
 
 impl WidgetState {
@@ -35,6 +38,7 @@ impl WidgetState {
             open_tasks: 0,
             hover: None,
             flyout_open: false,
+            lyric_width_preview: false,
         }
     }
 
@@ -45,9 +49,10 @@ impl WidgetState {
     /// Which parts of the bar are laid out at all.
     pub fn content(&self) -> Content {
         let cfg = &self.config;
+        let in_component_mode = !cfg.media.island_mode;
         Content {
             show_launcher: cfg.todo.enabled || cfg.clipboard.enabled,
-            audio: self.has_audio(),
+            audio: in_component_mode && self.has_audio(),
             show_spectrum: cfg.media.enabled && cfg.media.show_spectrum,
             show_lyrics: cfg.media.enabled && cfg.media.slot_mode == MediaSlotMode::Lyrics,
             show_controls: cfg.media.enabled && cfg.media.slot_mode == MediaSlotMode::Controls,
@@ -57,7 +62,11 @@ impl WidgetState {
     }
 
     pub fn has_audio(&self) -> bool {
-        self.config.media.enabled && self.media.has_session
+        self.config.media.enabled
+            && !self.config.media.island_mode
+            && (self.media.has_session
+                || (self.lyric_width_preview
+                    && self.config.media.slot_mode == MediaSlotMode::Lyrics))
     }
 
     /// The lyric line to show, or `None` when there is nothing timed yet.
@@ -84,6 +93,23 @@ impl WidgetState {
             (true, true) => return None,
         };
         Some(line)
+    }
+
+    /// Single-line text displayed in the collapsed Dynamic Island pill: timed
+    /// lyric if active, otherwise `歌曲名 - 歌手` fallback.
+    pub fn island_pill_line(&self) -> Option<String> {
+        if !self.media.has_session {
+            return None;
+        }
+        if let Some(index) = self.lyric_index {
+            if let Some(line) = self.lyrics.lines.get(index) {
+                let trimmed = line.text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        self.track_line()
     }
 
     /// The single line the bar draws, paired with whether it is the dimmed

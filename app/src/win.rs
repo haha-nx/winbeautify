@@ -1,8 +1,9 @@
 //! Window geometry placement for the native widget bar and flyout panel.
 
-use beautify_core::config::{Config, WidgetAnchor};
+use beautify_core::config::{AnchorAlign, Config, WidgetAnchor};
 use beautify_core::geometry::Rect;
 use beautify_taskbar::shell;
+use beautify_widget::layout::{screen_top_gap, taskbar_left_gap, taskbar_right_gap};
 
 use crate::state::AppState;
 
@@ -31,43 +32,49 @@ pub fn widget_geometry(config: &Config, width: i32) -> Geometry {
     let margin = config.widget.margin.max(0);
 
     if config.widget.anchor.is_taskbar() {
-        if let Some(bar) = shell::primary_taskbar().and_then(shell::window_rect) {
-            let height = (bar.height() - 2 * WIDGET_VERTICAL_INSET).max(MIN_WIDGET_HEIGHT);
-            let y = bar.top + WIDGET_VERTICAL_INSET + offset_y;
+        if let Some(bar) = shell::primary_taskbar() {
+            if let Some(bar_rect) = shell::window_rect(bar) {
+                let dpi = shell::window_dpi(bar);
+                let left_gap = taskbar_left_gap(margin, dpi);
+                let right_gap = taskbar_right_gap(margin, dpi);
+                let height = (bar_rect.height() - 2 * WIDGET_VERTICAL_INSET).max(MIN_WIDGET_HEIGHT);
+                let y = bar_rect.top + WIDGET_VERTICAL_INSET + offset_y;
 
-            let usable_left = bar.left;
-            let usable_right = shell::tray_rect()
-                .map(|t| t.left)
-                .filter(|left| *left > bar.left && *left <= bar.right)
-                .unwrap_or(bar.right);
+                let usable_left = bar_rect.left + left_gap;
+                let usable_right = shell::tray_rect()
+                    .map(|t| t.left - right_gap)
+                    .filter(|left| *left > bar_rect.left)
+                    .unwrap_or(bar_rect.right - right_gap);
 
-            let x = match config.widget.anchor {
-                WidgetAnchor::TaskbarLeft => usable_left + margin,
-                WidgetAnchor::TaskbarCenter => {
-                    usable_left + ((usable_right - usable_left) - width) / 2
-                }
-                _ => usable_right - margin - width,
-            };
-            return Geometry {
-                x: x + offset_x,
-                y,
-                width,
-                height,
-            };
+                let x = match config.widget.anchor {
+                    WidgetAnchor::TaskbarLeft => usable_left,
+                    WidgetAnchor::TaskbarCenter => {
+                        usable_left + ((usable_right - usable_left) - width) / 2
+                    }
+                    _ => usable_right - width,
+                };
+                return Geometry {
+                    x: x + offset_x,
+                    y,
+                    width,
+                    height,
+                };
+            }
         }
     }
 
     let host = shell::primary_taskbar();
+    let dpi = host.map(shell::window_dpi).unwrap_or(96);
     let work = host
         .and_then(shell::work_area_of)
         .or_else(|| host.and_then(shell::monitor_rect_of))
         .unwrap_or(Rect::new(0, 0, 1920, 1080));
     let height = FREESTANDING_HEIGHT;
-    let y = work.bottom - margin - height + offset_y;
-    let x = match config.widget.anchor {
-        WidgetAnchor::BottomLeft => work.left + margin,
-        WidgetAnchor::BottomCenter => work.left + (work.width() - width) / 2,
-        _ => work.right - margin - width,
+    let y = work.top + screen_top_gap(dpi) + offset_y;
+    let x = match config.widget.anchor.alignment().0 {
+        AnchorAlign::Start => work.left + taskbar_left_gap(margin, dpi),
+        AnchorAlign::Center => work.left + (work.width() - width) / 2,
+        AnchorAlign::End => work.right - taskbar_right_gap(margin, dpi) - width,
     };
     Geometry {
         x: x + offset_x,
@@ -106,13 +113,18 @@ fn flyout_position_with_bounds(
         width: bar.width(),
         height: bar.height(),
     };
-    let screen_center = widget.x + widget.width / 2;
-    let right_aligned = screen_center > monitor.left + monitor.width() / 2;
-
-    let mut x = if right_aligned {
-        widget.x + widget.width - width
-    } else {
-        widget.x
+    let (horizontal_align, _) = config.widget.anchor.alignment();
+    let mut x = match horizontal_align {
+        AnchorAlign::Center => widget.x + (widget.width - width) / 2,
+        AnchorAlign::End => widget.x + widget.width - width,
+        AnchorAlign::Start => {
+            let screen_center = widget.x + widget.width / 2;
+            if screen_center > monitor.left + monitor.width() / 2 {
+                widget.x + widget.width - width
+            } else {
+                widget.x
+            }
+        }
     };
     x = x.clamp(monitor.left + 4, (monitor.right - width - 4).max(monitor.left + 4));
 

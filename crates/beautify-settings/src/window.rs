@@ -69,8 +69,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, WINDOW_EX_STYLE, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use beautify_core::config::Config;
@@ -117,8 +118,11 @@ const SCROLL_TIMER_ID: usize = 1;
 pub trait Host: Send + Sync {
     /// The config as it currently stands.
     fn config(&self) -> Config;
-    /// Is Windows in its light app theme? Used when the config follows it.
+    /// Is Windows in its light app theme?
     fn system_is_light(&self) -> bool;
+    /// Called when Windows broadcasts a system setting/theme change so the host
+    /// can drop any memoised OS theme read before repainting.
+    fn system_theme_changed(&self) {}
     /// Store a change and return what was actually stored, after clamping.
     fn update(&self, config: Config) -> Config;
     /// Store a change that is still in flux — a slider being dragged — and
@@ -129,6 +133,11 @@ pub trait Host: Send + Sync {
     /// paid for all of it, and the drag trailed the pointer by the backlog.
     fn update_preview(&self, config: Config) -> Config {
         config
+    }
+    /// Store an in-flux slider drag value for `path`, allowing the host to show
+    /// field-specific sizing previews while dragging.
+    fn update_preview_for(&self, config: Config, _path: &str) -> Config {
+        self.update_preview(config)
     }
     /// Live values for the status and 关于 rows.
     fn status(&self) -> StatusText;
@@ -1055,6 +1064,7 @@ impl Window {
         if self.active.id == section.id {
             return;
         }
+        self.end_drag();
         self.stop_recording();
         self.commit_edit();
         self.stop_scroll();
@@ -1081,8 +1091,8 @@ impl Window {
 
     /// Write a value that a drag is still moving, and redraw from it.
     fn preview_value(&mut self, row_index: usize, value: Value) {
-        if let Some(config) = self.value_written(row_index, value) {
-            self.config = self.host.update_preview(config);
+        if let Some((path, config)) = self.value_written_with_path(row_index, value) {
+            self.config = self.host.update_preview_for(config, path);
             self.palette = Palette::resolve(&self.config, self.host.system_is_light());
             self.repaint();
         }
@@ -1091,12 +1101,21 @@ impl Window {
     /// Apply `value` to a clone of the config, or `None` when the row cannot
     /// take it.
     fn value_written(&mut self, row_index: usize, value: Value) -> Option<Config> {
+        self.value_written_with_path(row_index, value)
+            .map(|(_, config)| config)
+    }
+
+    fn value_written_with_path(
+        &mut self,
+        row_index: usize,
+        value: Value,
+    ) -> Option<(&'static str, Config)> {
         let path = self.row(row_index).map(|row| row.field.path)?;
         if path.is_empty() {
             return None;
         }
         let mut config = self.config.clone();
-        access::write(&mut config, path, value).then_some(config)
+        access::write(&mut config, path, value).then_some((path, config))
     }
 
     /// Hand a changed config to the host and take back what it stored.
@@ -1455,6 +1474,7 @@ impl Window {
     }
 
     fn close(&mut self) {
+        self.end_drag();
         // Drop the device-bound resources while the window still exists: a
         // Direct2D render target refers to its HWND.
         self.painter = None;
@@ -1672,6 +1692,11 @@ impl Window {
                 Some(LRESULT(0))
             }
             WM_APP_REFRESH => {
+                self.refresh();
+                Some(LRESULT(0))
+            }
+            WM_SETTINGCHANGE => {
+                self.host.system_theme_changed();
                 self.refresh();
                 Some(LRESULT(0))
             }

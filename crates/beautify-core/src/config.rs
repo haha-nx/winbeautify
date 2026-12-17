@@ -271,6 +271,10 @@ impl MediaSlotMode {
 #[serde(default)]
 pub struct MediaConfig {
     pub enabled: bool,
+    /// Show media as an independent top-center Dynamic Island instead of inside the taskbar bar.
+    pub island_mode: bool,
+    /// Independent size multiplier for Dynamic Island mode (`0.6 ..= 1.8`, default `1.0`).
+    pub island_scale: f32,
     /// What displays in the main media slot (lyrics, persistent controls, or neither).
     pub slot_mode: MediaSlotMode,
     pub show_spectrum: bool,
@@ -300,6 +304,8 @@ impl Default for MediaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            island_mode: false,
+            island_scale: 1.0,
             slot_mode: MediaSlotMode::default(),
             show_spectrum: true,
             spectrum_style: SpectrumStyle::default(),
@@ -387,34 +393,29 @@ pub enum AnchorAlign {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WidgetAnchor {
-    /// Left-aligned inside the taskbar, just right of the Start button.
+    /// Left-aligned inside the taskbar, inset comfortably from the screen edge.
     TaskbarLeft,
-    /// Centred inside the taskbar.
+    /// Legacy variant retained for old config deserialisation; clamped to [`TaskbarRight`].
     TaskbarCenter,
     /// Right-aligned inside the taskbar, just left of the tray.
     #[default]
     TaskbarRight,
-    /// Bottom-left of the monitor's work area.
+    /// Legacy top/bottom variants retained for old config deserialisation; clamped to [`TaskbarRight`].
+    ScreenTop,
     BottomLeft,
     BottomCenter,
     BottomRight,
 }
 
 impl WidgetAnchor {
-    pub const ALL: [WidgetAnchor; 6] = [
-        WidgetAnchor::TaskbarLeft,
-        WidgetAnchor::TaskbarCenter,
-        WidgetAnchor::TaskbarRight,
-        WidgetAnchor::BottomLeft,
-        WidgetAnchor::BottomCenter,
-        WidgetAnchor::BottomRight,
-    ];
+    pub const ALL: [WidgetAnchor; 2] = [WidgetAnchor::TaskbarRight, WidgetAnchor::TaskbarLeft];
 
     pub const fn id(self) -> &'static str {
         match self {
             WidgetAnchor::TaskbarLeft => "taskbar-left",
             WidgetAnchor::TaskbarCenter => "taskbar-center",
             WidgetAnchor::TaskbarRight => "taskbar-right",
+            WidgetAnchor::ScreenTop => "screen-top",
             WidgetAnchor::BottomLeft => "bottom-left",
             WidgetAnchor::BottomCenter => "bottom-center",
             WidgetAnchor::BottomRight => "bottom-right",
@@ -432,6 +433,7 @@ impl WidgetAnchor {
             WidgetAnchor::TaskbarLeft | WidgetAnchor::BottomLeft => {
                 (AnchorAlign::Start, AnchorAlign::End)
             }
+            WidgetAnchor::ScreenTop => (AnchorAlign::Center, AnchorAlign::Start),
             WidgetAnchor::TaskbarCenter | WidgetAnchor::BottomCenter => {
                 (AnchorAlign::Center, AnchorAlign::Center)
             }
@@ -441,7 +443,7 @@ impl WidgetAnchor {
         }
     }
 
-    /// Anchors that sit inside the taskbar rect rather than the work area.
+    /// Anchors that sit inside the taskbar rect.
     pub const fn is_taskbar(self) -> bool {
         matches!(
             self,
@@ -535,7 +537,7 @@ impl Default for WidgetConfig {
             enabled: true,
             anchor: WidgetAnchor::TaskbarRight,
             scale: 1.0,
-            offset_x: -10,
+            offset_x: 0,
             offset_y: 0,
             margin: 8,
             background: Color::rgb(0x14, 0x16, 0x1c),
@@ -708,8 +710,8 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            theme: Theme::Dark,
-            accent: Color::rgb(0x6C, 0x8C, 0xFF),
+            theme: Theme::Auto,
+            accent: Color::rgb(0x1B, 0x1F, 0x2A),
             file_logging: false,
             log_level: "info".to_string(),
         }
@@ -815,6 +817,11 @@ impl Config {
         if self.taskbar.dynamic_mode_override == TaskbarMode::Mica {
             self.taskbar.dynamic_mode_override = TaskbarMode::Acrylic;
         }
+        // Migrate removed anchor options seamlessly without failing TOML load.
+        self.widget.anchor = match self.widget.anchor {
+            WidgetAnchor::TaskbarLeft => WidgetAnchor::TaskbarLeft,
+            _ => WidgetAnchor::TaskbarRight,
+        };
 
         self.taskbar.opacity = finite_or(self.taskbar.opacity, defaults.taskbar.opacity).clamp(0.0, 1.0);
         self.widget.scale = finite_or(self.widget.scale, defaults.widget.scale).clamp(0.6, 1.8);
@@ -836,6 +843,8 @@ impl Config {
         self.media.spectrum_smoothing =
             finite_or(self.media.spectrum_smoothing, defaults.media.spectrum_smoothing)
                 .clamp(0.0, 0.95);
+        self.media.island_scale =
+            finite_or(self.media.island_scale, defaults.media.island_scale).clamp(0.6, 1.8);
         self.media.lyric_offset_ms = self.media.lyric_offset_ms.clamp(-10_000, 10_000);
         self.media.poll_interval_ms = self.media.poll_interval_ms.clamp(250, 30_000);
 
@@ -1217,5 +1226,37 @@ mod tests {
         assert!((too_small.widget.scale - 0.6).abs() < f32::EPSILON);
         let too_big = Config::from_toml("[widget]\nscale = 9.0\n").unwrap();
         assert!((too_big.widget.scale - 1.8).abs() < f32::EPSILON);
+
+        assert_eq!(Config::default().media.island_scale, 1.0);
+        let island_small = Config::from_toml("[media]\nisland_scale = 0.2\n").unwrap();
+        assert!((island_small.media.island_scale - 0.6).abs() < f32::EPSILON);
+        let island_big = Config::from_toml("[media]\nisland_scale = 4.0\n").unwrap();
+        assert!((island_big.media.island_scale - 1.8).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn legacy_anchors_migrate_cleanly_to_offered_positions() {
+        for offered in [
+            ("taskbar-left", WidgetAnchor::TaskbarLeft),
+            ("taskbar-right", WidgetAnchor::TaskbarRight),
+        ] {
+            let text = format!("[widget]\nanchor = \"{}\"\n", offered.0);
+            assert_eq!(Config::from_toml(&text).unwrap().widget.anchor, offered.1);
+        }
+        for legacy in [
+            "screen-top",
+            "taskbar-center",
+            "bottom-left",
+            "bottom-center",
+            "bottom-right",
+        ] {
+            let text = format!("[widget]\nanchor = \"{legacy}\"\n");
+            assert_eq!(
+                Config::from_toml(&text).unwrap().widget.anchor,
+                WidgetAnchor::TaskbarRight
+            );
+        }
+        assert_eq!(Config::default().widget.offset_x, 0);
+        assert!(!Config::default().media.island_mode);
     }
 }

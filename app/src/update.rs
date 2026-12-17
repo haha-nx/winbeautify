@@ -58,25 +58,26 @@ pub struct UpdateCheckState {
 }
 
 impl UpdateCheckState {
-    pub fn status_text(&self, current_version: &str) -> (String, beautify_settings::Tone, bool) {
-        use beautify_settings::Tone;
+    /// Concise version string shown on the merged About row without an
+    /// idle "尚未检查" placeholder.
+    pub fn version_summary(&self, current_version: &str) -> (String, bool) {
         let has_update = self.available.is_some();
         if self.installing {
-            return ("正在下载并准备更新…".into(), Tone::On, has_update);
+            return (format!("{current_version}（正在准备更新…）"), has_update);
         }
         if self.checking {
-            return ("正在检查更新…".into(), Tone::Off, has_update);
+            return (format!("{current_version}（正在检查…）"), has_update);
         }
         if let Some(release) = &self.available {
-            return (format!("发现新版本 {}", release.tag), Tone::On, true);
+            return (format!("{current_version}（发现新版本 {}）", release.tag), true);
         }
-        if let Some(err) = &self.last_error {
-            return (format!("检查失败：{err}"), Tone::Warn, false);
+        if self.last_error.is_some() {
+            return (format!("{current_version}（检查失败）"), false);
         }
         if self.checked_once {
-            return (format!("已是最新版本 v{current_version}"), Tone::Off, false);
+            return (format!("{current_version}（已是最新版本）"), false);
         }
-        ("尚未检查".into(), Tone::Off, false)
+        (current_version.to_string(), false)
     }
 }
 
@@ -120,9 +121,7 @@ fn spawn_check(app: &AppContext, notify_user: bool) {
         .is_err()
     {
         if notify_user {
-            app.state()
-                .toast
-                .show("更新进行中", "请等当前更新流程结束");
+            app.state().notify("更新进行中", "请等当前更新流程结束");
         }
         return;
     }
@@ -181,19 +180,17 @@ fn run_check(app: AppContext, notify_user: bool) {
         Err(e) => {
             tracing::debug!(error = %e, "update check failed");
             if notify_user {
-                state.toast.show("检查更新失败", &e);
+                state.notify("检查更新失败", &e);
             }
         }
         Ok(None) => {
             if notify_user {
-                state
-                    .toast
-                    .show("已是最新版本", &format!("当前版本 v{current}"));
+                state.notify("已是最新版本", &format!("当前版本 v{current}"));
             }
         }
         Ok(Some(release)) => {
             if notify_user {
-                state.toast.show(
+                state.notify(
                     "发现新版本",
                     &format!("{}，可在「关于」中点击立即更新", release.tag),
                 );
@@ -211,9 +208,7 @@ pub fn check_for_update(app: &AppContext) {
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        app.state()
-            .toast
-            .show("更新进行中", "请等当前更新流程结束");
+        app.state().notify("更新进行中", "请等当前更新流程结束");
         return;
     }
     let cached_release = {
@@ -254,14 +249,12 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
         Err(e) => {
             state.update_status.write().installing = false;
             app.dispatch(|ctx| crate::settings::refresh(ctx));
-            state.toast.show("检查更新失败", &e);
+            state.notify("检查更新失败", &e);
         }
         Ok(None) => {
             state.update_status.write().installing = false;
             app.dispatch(|ctx| crate::settings::refresh(ctx));
-            state
-                .toast
-                .show("已是最新版本", &format!("当前版本 v{current}"));
+            state.notify("已是最新版本", &format!("当前版本 v{current}"));
         }
         Ok(Some(release)) => {
             state.update_status.write().installing = true;
@@ -275,7 +268,7 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
                     status.last_error = Some(e.clone());
                     drop(status);
                     app.dispatch(|ctx| crate::settings::refresh(ctx));
-                    state.toast.show("下载更新失败", &e);
+                    state.notify("下载更新失败", &e);
                 }
                 Ok(payload) => match launch_helper(&payload, Some(&release.version)) {
                     Ok(()) => {
@@ -287,7 +280,7 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
                         status.last_error = Some(e.clone());
                         drop(status);
                         app.dispatch(|ctx| crate::settings::refresh(ctx));
-                        state.toast.show("启动更新进程失败", &e);
+                        state.notify("启动更新进程失败", &e);
                     }
                 },
             }
@@ -544,36 +537,31 @@ mod tests {
 
     #[test]
     fn update_check_state_reports_dot_only_when_newer_release_available() {
-        use beautify_settings::Tone;
-
         let mut state = UpdateCheckState::default();
-        assert_eq!(
-            state.status_text("0.2.1"),
-            ("尚未检查".into(), Tone::Off, false)
-        );
+        assert_eq!(state.version_summary("0.2.2"), ("0.2.2".into(), false));
 
         state.checking = true;
         assert_eq!(
-            state.status_text("0.2.1"),
-            ("正在检查更新…".into(), Tone::Off, false)
+            state.version_summary("0.2.2"),
+            ("0.2.2（正在检查…）".into(), false)
         );
 
         state.checking = false;
         state.checked_once = true;
         assert_eq!(
-            state.status_text("0.2.1"),
-            ("已是最新版本 v0.2.1".into(), Tone::Off, false)
+            state.version_summary("0.2.2"),
+            ("0.2.2（已是最新版本）".into(), false)
         );
 
         state.available = Some(beautify_update::Release {
-            tag: "v0.2.2".into(),
-            version: "0.2.2".into(),
+            tag: "v0.2.3".into(),
+            version: "0.2.3".into(),
             zip_url: String::new(),
             sha256_url: String::new(),
         });
         assert_eq!(
-            state.status_text("0.2.1"),
-            ("发现新版本 v0.2.2".into(), Tone::On, true)
+            state.version_summary("0.2.2"),
+            ("0.2.2（发现新版本 v0.2.3）".into(), true)
         );
     }
 }

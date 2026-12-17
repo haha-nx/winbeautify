@@ -112,6 +112,11 @@ fn main() {
 }
 
 fn wire_widget_actions(ctx: &AppContext) {
+    let media_for_pos = Arc::clone(&ctx.state().media);
+    ctx.state()
+        .widget
+        .set_position_provider(move || media_for_pos.position_ms());
+
     let handle = ctx.clone();
     ctx.state().widget.set_action_handler(move |action| {
         handle.dispatch(move |ctx| match action {
@@ -136,6 +141,9 @@ fn wire_widget_actions(ctx: &AppContext) {
                     TransportAction::Next => MediaCommand::Next,
                 };
                 ctx.state().media.control(command);
+            }
+            WidgetAction::Seek(pos_ms) => {
+                ctx.state().media.control(MediaCommand::Seek(pos_ms));
             }
         });
     });
@@ -207,6 +215,7 @@ fn bridge_events(ctx: &AppContext) {
             }
             Event::ThemeChanged | Event::ConfigChanged => {
                 flyout::refresh(&handle);
+                settings::refresh(&handle);
             }
             Event::AudioDeviceChanged => {
                 state.media.notify_audio_device_changed();

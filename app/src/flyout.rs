@@ -105,6 +105,33 @@ pub fn refresh(app: &AppContext) {
     }
 }
 
+/// Show a translucent rounded rectangle matching the panel's background colour
+/// and scaled dimensions while dragging flyout size sliders in Settings.
+pub fn show_size_preview(app: &AppContext, config: &beautify_core::Config) {
+    let state = app.state();
+    let logical = (config.widget.flyout_width, config.widget.flyout_height);
+    let bar = crate::win::bar_rect(state, config);
+    let (width, height) = beautify_flyout::scaled_size(bar.left, bar.top, logical);
+    let (x, y) = crate::win::flyout_position(config, bar, (width, height));
+    let light = crate::settings::system_is_light();
+    let palette = beautify_flyout::Palette::resolve(light);
+    let scale = width as f32 / config.widget.flyout_width.max(1) as f32;
+    state.flyout_preview.show(beautify_flyout::PreviewSpec {
+        x,
+        y,
+        width,
+        height,
+        fill: palette.panel.with_alpha(if light { 0.72 } else { 0.60 }),
+        border: palette.control_border.with_alpha(if light { 0.28 } else { 0.22 }),
+        radius: 8.0 * scale,
+    });
+}
+
+/// Hide the translucent flyout size-preview overlay.
+pub fn hide_size_preview(app: &AppContext) {
+    app.state().flyout_preview.hide();
+}
+
 /// Sync open flyout visibility and active tab against the latest config.
 pub fn sync_with_config(app: &AppContext, config: &beautify_core::Config) {
     let state = app.state();
@@ -451,19 +478,14 @@ impl Host for FlyoutHost {
         };
     }
 
-    /// The colours the panel draws with: the UI theme decides the surface, and
-    /// the accent is the configured one.
-    ///
-    /// This is what "the panel follows the settings" means — read on every
-    /// frame, so a change shows up as soon as the app asks for a redraw.
+    /// The colours the panel draws with: resolved from the Windows system theme
+    /// and a high-contrast opposite accent.
     fn palette(&self) -> beautify_flyout::Palette {
-        let config = self.state().config.get();
-        let light = match config.ui.theme {
-            beautify_core::config::Theme::Light => true,
-            beautify_core::config::Theme::Dark => false,
-            beautify_core::config::Theme::Auto => crate::settings::system_is_light(),
-        };
-        beautify_flyout::Palette::resolve(config.ui.accent, light)
+        beautify_flyout::Palette::resolve(crate::settings::system_is_light())
+    }
+
+    fn system_theme_changed(&self) {
+        beautify_taskbar::theme::invalidate_cache();
     }
 
     /// The panel lost the foreground. That is the "clicked outside" that closes

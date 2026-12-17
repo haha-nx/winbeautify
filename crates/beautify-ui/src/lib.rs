@@ -1,6 +1,7 @@
 //! Shared Direct2D / DirectWrite / layered-window UI building blocks.
 
 pub mod canvas;
+pub mod colors;
 pub mod geom;
 pub mod images;
 pub mod scrollbar;
@@ -8,6 +9,7 @@ pub mod surface;
 pub mod theme;
 
 pub use canvas::{Canvas, TextEngine};
+pub use colors::{extract_album_gradient, extract_album_gradient_from_bytes, FALLBACK_GRADIENT};
 pub use geom::Rect;
 pub use images::{bitmap_from_bytes, create_wic_factory, ArtworkCache, ImageCache};
 pub use scrollbar::ScrollDrag;

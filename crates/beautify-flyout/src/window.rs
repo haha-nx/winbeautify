@@ -49,7 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::layout::{self, FooterAction, Hit, Metrics, RowTarget, Scene, Segment};
@@ -258,7 +259,7 @@ impl Panel {
             metrics: Metrics::new(unsafe { GetDpiForWindow(hwnd) }),
             // Replaced from the host on the first frame; this is only what the
             // window shows for the few milliseconds before that.
-            palette: Palette::resolve(beautify_core::geometry::Color::rgb(0x6C, 0x8C, 0xFF), false),
+            palette: Palette::resolve(false),
             tab,
             enabled_tabs,
             filter: ClipFilter::default(),
@@ -1280,6 +1281,11 @@ impl Panel {
                 Some(LRESULT(0))
             }
             WM_APP_REFRESH => {
+                self.refresh();
+                Some(LRESULT(0))
+            }
+            WM_SETTINGCHANGE => {
+                self.host.system_theme_changed();
                 self.refresh();
                 Some(LRESULT(0))
             }

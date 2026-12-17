@@ -20,20 +20,23 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindow, GetWindowLongW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, GWL_EXSTYLE, GWLP_HWNDPARENT, GW_HWNDPREV, HTCLIENT, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, MSG, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindow, GetWindowLongW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE,
+    GWLP_HWNDPARENT, GW_HWNDPREV, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    OBJID_WINDOW, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE;
@@ -48,18 +51,23 @@ use crate::{Shared, TransportAction, WidgetAction};
 pub const WM_APP_DIRTY: u32 = WM_APP + 41;
 /// Posted by the host to tear the pump down.
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 42;
+/// Posted immediately from our foreground/minimize hook for instant fullscreen auto-hide.
+pub(crate) const WM_APP_FOREGROUND: u32 = WM_APP + 43;
 
 /// `WM_MOUSELEAVE` from `winuser.h`. Declared here because `windows-rs` files it
 /// under the controls module, which this crate otherwise has no use for.
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const WINDOW_CLASS: PCWSTR = w!("WinBeautify.Widget");
 /// Animation tick while the bar's width is settling.
 const TIMER_ANIMATE: usize = 1;
 /// Safety net for taskbar moves we receive no event for.
 const TIMER_SAFETY: usize = 2;
+/// Coalesce foreground window resize/location events before checking fullscreen.
+const TIMER_FULLSCREEN: usize = 3;
 const ANIMATE_MS: u32 = 16;
 const SAFETY_MS: u32 = 1500;
+const FULLSCREEN_DEBOUNCE_MS: u32 = 80;
 /// How much of the width transition is still left after `animation_ms`.
 /// Used to derive the per-tick easing from the configured duration.
 const ANIMATE_REMAINDER: f32 = 0.05;
@@ -67,22 +75,22 @@ const ANIMATE_FALLBACK_EASING: f32 = 0.28;
 const SPECTRUM_SETTLE_EPS: f32 = 0.003;
 
 /// Per-frame 60fps spectrum interpolation state so bars attack crisply and glide down.
-struct SpectrumMotion {
+pub(crate) struct SpectrumMotion {
     bars: Vec<f32>,
 }
 
 impl SpectrumMotion {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             bars: vec![0.0; crate::layout::SPECTRUM_BARS],
         }
     }
 
-    fn bars(&self) -> &[f32] {
+    pub(crate) fn bars(&self) -> &[f32] {
         &self.bars
     }
 
-    fn needs_step(&self, target: &[f32]) -> bool {
+    pub(crate) fn needs_step(&self, target: &[f32]) -> bool {
         if self.bars.len() != target.len() {
             return true;
         }
@@ -92,7 +100,7 @@ impl SpectrumMotion {
             .any(|(cur, dst)| (dst.clamp(0.0, 1.0) - cur).abs() > SPECTRUM_SETTLE_EPS)
     }
 
-    fn step(&mut self, target: &[f32]) -> bool {
+    pub(crate) fn step(&mut self, target: &[f32]) -> bool {
         if self.bars.len() != target.len() {
             self.bars.resize(target.len(), 0.0);
         }
@@ -115,9 +123,6 @@ impl SpectrumMotion {
         active
     }
 }
-/// Bar height used when the widget is anchored to the work area, in 96-DPI px.
-const FREESTANDING_HEIGHT: f32 = 40.0;
-
 /// Where the window should be for the current taskbar and configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Geometry {
@@ -152,7 +157,7 @@ fn alignment(axis: AnchorAlign) -> Align {
     }
 }
 
-fn tray_icon_px(dpi: u32) -> f32 {
+pub(crate) fn tray_icon_px(dpi: u32) -> f32 {
     let raw = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96)) };
     if raw > 0 {
         raw as f32
@@ -194,56 +199,37 @@ fn compute_geometry(state: &WidgetState) -> Option<Geometry> {
     let (horizontal, _) = cfg.widget.anchor.alignment();
     let align = alignment(horizontal);
 
-    if cfg.widget.anchor.is_taskbar() {
-        let usable_left = bar.left + margin;
-        // The notification area is the real right-hand boundary, not the
-        // taskbar's own edge: the bar must not sit under the clock.
-        let usable_right = shell::tray_rect()
-            .map(|t| t.left - margin)
-            .filter(|right| *right > bar.left)
-            .unwrap_or(bar.right - margin);
+    let left_gap = layout::taskbar_left_gap(margin, dpi);
+    let right_gap = layout::taskbar_right_gap(margin, dpi);
+    let usable_left = bar.left + left_gap;
+    // The notification area is the real right-hand boundary, not the
+    // taskbar's own edge: the bar must not sit under the clock.
+    let usable_right = shell::tray_rect()
+        .map(|t| t.left - right_gap)
+        .filter(|right| *right > bar.left)
+        .unwrap_or(bar.right - right_gap);
 
-        let anchor_x = match align {
-            Align::Start => usable_left,
-            Align::Center => usable_left + (usable_right - usable_left) / 2,
-            Align::End => usable_right,
-        };
-
-        let bar_h = bar.height().max(1);
-        let min_h = (metrics.element_height() + 2.0 * metrics.pad() + 2.0 * metrics.inset())
-            .ceil()
-            .max(1.0) as i32;
-        let height = bar_h.max(min_h);
-        let y = (bar.top + bar.bottom) / 2 - height / 2 + offset_y;
-
-        return Some(Geometry {
-            x: window_origin(anchor_x, width as i32, inset, align) + offset_x,
-            y,
-            width,
-            height: height as u32,
-            align,
-            dpi,
-            bar_height: Some(taskbar_h),
-        });
-    }
-
-    // Anchored to the work area rather than to the taskbar.
-    let work = shell::work_area_of(taskbar).or_else(|| shell::monitor_rect_of(taskbar))?;
-    let height = ((FREESTANDING_HEIGHT * metrics.scale) + 2.0 * inset).round().max(1.0) as u32;
     let anchor_x = match align {
-        Align::Start => work.left + margin,
-        Align::Center => work.left + work.width() / 2,
-        Align::End => work.right - margin,
+        Align::Start => usable_left,
+        Align::Center => usable_left + (usable_right - usable_left) / 2,
+        Align::End => usable_right,
     };
+
+    let bar_h = bar.height().max(1);
+    let min_h = (metrics.element_height() + 2.0 * metrics.pad() + 2.0 * metrics.inset())
+        .ceil()
+        .max(1.0) as i32;
+    let height = bar_h.max(min_h);
+    let y = (bar.top + bar.bottom) / 2 - height / 2 + offset_y;
 
     Some(Geometry {
         x: window_origin(anchor_x, width as i32, inset, align) + offset_x,
-        y: work.bottom - margin - height as i32 + offset_y,
+        y,
         width,
-        height,
+        height: height as u32,
         align,
         dpi,
-        bar_height: None,
+        bar_height: Some(taskbar_h),
     })
 }
 
@@ -251,7 +237,7 @@ fn compute_geometry(state: &WidgetState) -> Option<Geometry> {
 ///
 /// The animation runs off a 16 ms timer rather than a real clock, so the
 /// configured duration has to be converted into a per-tick factor.
-fn easing_for(animation_ms: u32) -> f32 {
+pub(crate) fn easing_for(animation_ms: u32) -> f32 {
     let duration = animation_ms.max(1) as f32;
     let ticks = (duration / ANIMATE_MS as f32).max(1.0);
     let easing = 1.0 - ANIMATE_REMAINDER.powf(1.0 / ticks);
@@ -344,7 +330,7 @@ fn should_freeze_hover(hover: Option<Hit>, content: &layout::Content) -> bool {
     hover.is_some_and(Hit::is_audio) && content.show_lyrics && !content.show_controls
 }
 
-fn snap_bar_width(bar_width: f32, target_width: f32) -> f32 {
+pub(crate) fn snap_bar_width(bar_width: f32, target_width: f32) -> f32 {
     if bar_width <= 0.0 || (target_width - bar_width).abs() <= WIDTH_EPSILON {
         target_width
     } else {
@@ -376,13 +362,78 @@ struct Pump {
     target_spectrum: Vec<f32>,
     /// Set once the bar has said it has nothing to draw on, so it says it once.
     blank_reported: bool,
+    /// Hidden while a fullscreen app/video runs (all modes) or an empty standby island.
+    hidden: bool,
+    /// Whether `GWLP_HWNDPARENT` currently binds the widget window to `Shell_TrayWnd`.
+    owned_by_taskbar: bool,
 }
 
 impl Pump {
+    /// Hide on foreground fullscreen apps/videos or when no content belongs on the taskbar bar
+    /// (for instance when media moved to Dynamic Island while Todo and Clipboard are off).
+    fn sync_visibility(&mut self, state: &WidgetState) -> bool {
+        let monitor = shell::primary_taskbar().and_then(shell::monitor_rect_of);
+        let fullscreen = monitor.is_some_and(shell::is_fullscreen_foreground);
+        let content = state.content();
+        let empty_bar = !content.show_launcher && !content.audio;
+        let should_hide = fullscreen || empty_bar;
+
+        if should_hide {
+            if !self.hidden {
+                self.hidden = true;
+                self.shared.hidden.store(true, Ordering::Release);
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.shared.set_rect(None);
+                self.set_hover(None);
+                if fullscreen {
+                    self.shared.dispatch(WidgetAction::HideFlyout);
+                }
+            }
+            return false;
+        }
+
+        if self.hidden {
+            self.hidden = false;
+            self.shared.hidden.store(false, Ordering::Release);
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        true
+    }
+
+    fn sync_ownership(&mut self, state: &WidgetState) {
+        let want_taskbar = state.config.widget.anchor.is_taskbar();
+        if want_taskbar && !self.owned_by_taskbar {
+            adopt_by_taskbar(self.hwnd);
+            self.owned_by_taskbar = true;
+        } else if !want_taskbar && self.owned_by_taskbar {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            self.owned_by_taskbar = false;
+        }
+    }
+
     /// Recompute geometry, reallocating the surface if the window changed size.
     /// Returns true when the window moved.
     fn sync_geometry(&mut self) -> bool {
         let state = self.shared.snapshot();
+        if !self.sync_visibility(&state) {
+            return false;
+        }
+        self.sync_ownership(&state);
         let Some(geometry) = compute_geometry(&state) else {
             // No shell yet (Explorer restarting): hide rather than draw wrong.
             self.surface = None;
@@ -426,7 +477,10 @@ impl Pump {
         let metrics = metrics_for(&state, geometry.dpi, geometry.bar_height);
         let content = state.content();
         let limits = state.limits(&metrics);
-        if !should_freeze_hover(state.hover, &content) {
+        if state.lyric_width_preview && content.show_lyrics {
+            self.target_width =
+                layout::bar_width(&content, &limits, &metrics, limits.lyric_max, false);
+        } else if !should_freeze_hover(state.hover, &content) {
             let lyric = self.measure_lyric(&state, &metrics);
             self.target_width = layout::bar_width(&content, &limits, &metrics, lyric, false);
         } else {
@@ -438,7 +492,11 @@ impl Pump {
         }
         self.easing = easing_for(state.config.widget.animation_ms);
         self.target_spectrum = state.spectrum_bars();
-        self.bar_width = snap_bar_width(self.bar_width, self.target_width);
+        if state.lyric_width_preview {
+            self.bar_width = self.target_width;
+        } else {
+            self.bar_width = snap_bar_width(self.bar_width, self.target_width);
+        }
         // Publish the *pill* rect rather than the window rect: the flyout
         // anchors to the visible bar, and the window carries a transparent
         // margin that would offset it.
@@ -471,6 +529,9 @@ impl Pump {
     }
 
     fn draw(&mut self) {
+        if self.hidden {
+            return;
+        }
         // Neither can be faked: without geometry there is no place to draw, and
         // without a surface there is nothing to draw on.
         let (Some(geometry), Some(surface)) = (self.geometry, self.surface.as_mut()) else {
@@ -545,6 +606,26 @@ impl Pump {
     /// user has deliberately put in front. What the bar is entitled to is the
     /// place immediately in front of its owner, so that is what it takes.
     fn assert_above_taskbar(&mut self) -> bool {
+        if self.hidden {
+            return false;
+        }
+        if !self.owned_by_taskbar {
+            if !is_topmost(self.hwnd) {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                return true;
+            }
+            return false;
+        }
         let Some(taskbar) = shell::primary_taskbar() else {
             return false;
         };
@@ -709,8 +790,12 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
             None,
         )
     }?;
+    let initial_taskbar = shared.snapshot().config.widget.anchor.is_taskbar();
     shared.hwnd.store(hwnd.0 as isize, Ordering::Release);
-    adopt_by_taskbar(hwnd);
+    WIDGET_HWND.store(hwnd.0 as isize, Ordering::Release);
+    if initial_taskbar {
+        adopt_by_taskbar(hwnd);
+    }
 
     let painter = match Painter::new() {
         Ok(painter) => painter,
@@ -742,6 +827,8 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         spectrum_motion: SpectrumMotion::new(),
         target_spectrum: vec![0.0; crate::layout::SPECTRUM_BARS],
         blank_reported: false,
+        hidden: false,
+        owned_by_taskbar: initial_taskbar,
     };
     PUMP.with(|slot| *slot.borrow_mut() = Some(pump));
 
@@ -749,6 +836,51 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         pump.sync_geometry();
         pump.draw();
     });
+
+    let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if !fg_hook.is_invalid() {
+        hooks.push(fg_hook);
+    }
+    let min_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if !min_hook.is_invalid() {
+        hooks.push(min_hook);
+    }
+    let loc_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if !loc_hook.is_invalid() {
+        hooks.push(loc_hook);
+    }
+
     unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MSG.store(msg, Ordering::Release);
@@ -767,9 +899,15 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         }
     }
 
+    for hook in hooks {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
     unsafe {
         KillTimer(Some(hwnd), TIMER_ANIMATE).ok();
         KillTimer(Some(hwnd), TIMER_SAFETY).ok();
+        KillTimer(Some(hwnd), TIMER_FULLSCREEN).ok();
     }
     // Release the surface before the window goes away.
     PUMP.with(|slot| {
@@ -781,6 +919,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         let _ = DestroyWindow(hwnd);
     }
     shared.hwnd.store(0, Ordering::Release);
+    WIDGET_HWND.store(0, Ordering::Release);
     shared.set_rect(None);
     PUMP.with(|slot| *slot.borrow_mut() = None);
     tracing::debug!("widget pump stopped");
@@ -816,10 +955,51 @@ thread_local! {
 }
 
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WIDGET_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// Borrow the thread-local pump.
 fn with_pump<R>(f: impl FnOnce(&mut Pump) -> R) -> Option<R> {
     PUMP.with(|slot| slot.borrow_mut().as_mut().map(f))
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    event_hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    let raw = WIDGET_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let widget_hwnd = HWND(raw as *mut core::ffi::c_void);
+    if event == EVENT_OBJECT_LOCATIONCHANGE && event_hwnd != shell::foreground_window() {
+        return;
+    }
+    let immediate = event == EVENT_SYSTEM_FOREGROUND
+        || event == EVENT_SYSTEM_MINIMIZESTART
+        || event == EVENT_SYSTEM_MINIMIZEEND;
+    if immediate {
+        unsafe {
+            KillTimer(Some(widget_hwnd), TIMER_FULLSCREEN).ok();
+            let _ = PostMessageW(Some(widget_hwnd), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0));
+        }
+    } else {
+        unsafe {
+            SetTimer(
+                Some(widget_hwnd),
+                TIMER_FULLSCREEN,
+                FULLSCREEN_DEBOUNCE_MS,
+                None,
+            );
+        }
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -840,8 +1020,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 TIMER_SAFETY => {
-                    // Only redraw on idle ticks when geometry changed, the surface
-                    // had to be recreated, or the widget had to be re-lifted in Z-order.
+                    // Only redraw on idle ticks when geometry changed, visibility changed,
+                    // the surface had to be recreated, or the widget had to be re-lifted in Z-order.
                     let changed = with_pump(|pump| {
                         let moved = pump.sync_geometry();
                         let reordered = pump.assert_above_taskbar();
@@ -852,11 +1032,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         with_pump(|pump| pump.draw());
                     }
                 }
+                TIMER_FULLSCREEN => {
+                    unsafe { KillTimer(Some(hwnd), TIMER_FULLSCREEN).ok() };
+                    with_pump(|pump| {
+                        let was_hidden = pump.hidden;
+                        let moved = pump.sync_geometry();
+                        let reordered = pump.assert_above_taskbar();
+                        if !pump.hidden && (was_hidden || moved || reordered) {
+                            pump.draw();
+                        }
+                    });
+                }
                 _ => {}
             }
             LRESULT(0)
         }
+        WM_APP_FOREGROUND => {
+            unsafe { KillTimer(Some(hwnd), TIMER_FULLSCREEN).ok() };
+            with_pump(|pump| {
+                let was_hidden = pump.hidden;
+                let moved = pump.sync_geometry();
+                let reordered = pump.assert_above_taskbar();
+                if !pump.hidden && (was_hidden || moved || reordered) {
+                    pump.draw();
+                }
+            });
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            beautify_taskbar::theme::invalidate_cache();
             with_pump(|pump| {
                 pump.sync_geometry();
                 pump.assert_above_taskbar();

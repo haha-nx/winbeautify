@@ -3,8 +3,8 @@
 //! Resolved from the app's theme and accent, so the window matches the widget
 //! bar and follows a theme change without being told twice.
 
-use beautify_core::config::{Config, Theme};
-use beautify_ui::theme::Rgba;
+use beautify_core::config::Config;
+use beautify_ui::theme::{accent_pair, Rgba};
 
 /// The colour set the painter draws from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,17 +54,11 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Rgba {
 }
 
 impl Palette {
-    /// Resolve for the configured theme.
-    ///
-    /// `system_is_light` is the Windows app theme, used when the config says to
-    /// follow the system.
-    pub fn resolve(config: &Config, system_is_light: bool) -> Self {
-        let light = match config.ui.theme {
-            Theme::Light => true,
-            Theme::Dark => false,
-            Theme::Auto => system_is_light,
-        };
-        let accent = Rgba::from_color(config.ui.accent, 1.0);
+    /// Resolve for the Windows app theme (`system_is_light`), paired with a
+    /// high-contrast opposite accent colour for maximum legibility.
+    pub fn resolve(_config: &Config, system_is_light: bool) -> Self {
+        let light = system_is_light;
+        let (accent, on_accent) = accent_pair(light);
 
         if light {
             Self {
@@ -77,7 +71,7 @@ impl Palette {
                 text_dim: rgba(0x5A, 0x63, 0x76, 1.0),
                 text_faint: rgba(0x8B, 0x93, 0xA5, 1.0),
                 accent,
-                on_accent: rgba(0xFF, 0xFF, 0xFF, 1.0),
+                on_accent,
                 control: rgba(0xFF, 0xFF, 0xFF, 1.0),
                 control_border: rgba(0x00, 0x00, 0x00, 0.16),
                 titlebar: rgba(0xEA, 0xEC, 0xF1, 1.0),
@@ -99,7 +93,7 @@ impl Palette {
                 text_dim: rgba(0x9B, 0xA3, 0xB7, 1.0),
                 text_faint: rgba(0x6E, 0x76, 0x88, 1.0),
                 accent,
-                on_accent: rgba(0xFF, 0xFF, 0xFF, 1.0),
+                on_accent,
                 control: rgba(0x2E, 0x32, 0x3B, 1.0),
                 control_border: rgba(0xFF, 0xFF, 0xFF, 0.12),
                 titlebar: rgba(0x16, 0x18, 0x1D, 1.0),
@@ -119,24 +113,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_theme_setting_picks_the_surface() {
+    fn the_theme_follows_the_system_and_contrasts_accent() {
         let mut config = Config::default();
-        config.ui.theme = Theme::Dark;
-        assert!(!Palette::resolve(&config, true).light, "an explicit dark wins");
+        config.ui.theme = beautify_core::config::Theme::Dark;
+        let light = Palette::resolve(&config, true);
+        assert!(light.light, "always follows system light");
+        assert!(light.accent.luminance() < 0.2, "light theme uses dark accent");
+        assert!(light.on_accent.luminance() > 0.9, "dark accent uses white text");
 
-        config.ui.theme = Theme::Light;
-        assert!(Palette::resolve(&config, false).light, "an explicit light wins");
-
-        config.ui.theme = Theme::Auto;
-        assert!(Palette::resolve(&config, true).light);
-        assert!(!Palette::resolve(&config, false).light);
+        config.ui.theme = beautify_core::config::Theme::Light;
+        let dark = Palette::resolve(&config, false);
+        assert!(!dark.light, "always follows system dark");
+        assert!(dark.accent.luminance() > 0.7, "dark theme uses light accent");
+        assert!(dark.on_accent.luminance() < 0.2, "light accent uses dark text");
     }
 
     #[test]
     fn text_contrasts_with_the_surface_it_sits_on() {
         for light in [true, false] {
-            let mut config = Config::default();
-            config.ui.theme = if light { Theme::Light } else { Theme::Dark };
+            let config = Config::default();
             let palette = Palette::resolve(&config, light);
             let text = palette.text.luminance();
             let surface = palette.card.luminance();
@@ -144,23 +139,25 @@ mod tests {
                 (text - surface).abs() > 0.5,
                 "text {text} on card {surface} is not readable"
             );
+            assert!(
+                (palette.accent.luminance() - surface).abs() > 0.5,
+                "accent {} on card {surface} must hold strong contrast",
+                palette.accent.luminance()
+            );
+            assert!(
+                (palette.on_accent.luminance() - palette.accent.luminance()).abs() > 0.5,
+                "on_accent must contrast strongly against accent"
+            );
             // Hints are dimmer than the label but still not the same tone.
             assert!(palette.text_dim.luminance() != text);
         }
     }
 
     #[test]
-    fn the_accent_comes_from_the_config() {
-        let mut config = Config::default();
-        config.ui.accent = beautify_core::geometry::Color::rgb(0xFF, 0x00, 0x00);
-        let palette = Palette::resolve(&config, false);
-        assert_eq!(palette.accent.r, 1.0);
-        assert_eq!(palette.accent.g, 0.0);
-    }
-
-    #[test]
     fn the_danger_tone_is_distinguishable_from_the_accent() {
-        let palette = Palette::resolve(&Config::default(), false);
-        assert!((palette.danger.r - palette.accent.r).abs() > 0.1);
+        let dark = Palette::resolve(&Config::default(), false);
+        assert!((dark.danger.g - dark.accent.g).abs() > 0.1);
+        let light = Palette::resolve(&Config::default(), true);
+        assert!((light.danger.r - light.accent.r).abs() > 0.1);
     }
 }

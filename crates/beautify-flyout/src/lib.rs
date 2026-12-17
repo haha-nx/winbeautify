@@ -22,12 +22,14 @@
 
 pub mod layout;
 pub mod paint;
+pub mod preview;
 pub mod window;
 
 use std::sync::Arc;
 
 pub use layout::{Hit, Metrics, Row, RowTarget, Rows, Scene, Segment, DEFAULT_SIZE};
 pub use paint::{Interaction, Palette};
+pub use preview::{PreviewOverlay, PreviewSpec};
 pub use window::{scaled_size, FlyoutWindow};
 
 /// Which page is showing.
@@ -208,10 +210,11 @@ pub trait Host: Send + Sync {
         (true, true)
     }
 
-    /// The colours to draw with: the theme, the accent and the widget
-    /// background, taken from the configuration. The panel is part of the
-    /// desktop furniture, so it follows the same settings the widget bar does.
+    /// The colours to draw with: resolved from the Windows system theme.
     fn palette(&self) -> Palette;
+
+    /// Called on `WM_SETTINGCHANGE` so the host can flush any memoised OS theme read.
+    fn system_theme_changed(&self) {}
 
     /// The panel lost the foreground, which is how "click outside closes it"
     /// works for a popup. The host decides what to do about it.

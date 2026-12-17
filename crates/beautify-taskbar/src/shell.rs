@@ -52,6 +52,11 @@ pub fn all_taskbars() -> Vec<HWND> {
     bars
 }
 
+/// Effective DPI for `window` (falling back to 96).
+pub fn window_dpi(window: HWND) -> u32 {
+    unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) }.max(96)
+}
+
 /// Rectangle of a window in physical screen pixels.
 pub fn window_rect(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
@@ -206,13 +211,33 @@ pub fn any_maximized_on(monitor: Rect) -> bool {
     ctx.found
 }
 
+/// Returns true if `rect` covers the entire `monitor` bounds (matching
+/// fullscreen games, borderless fullscreen apps, and fullscreen browser/player
+/// videos while leaving normal maximized windows untouched below the taskbar).
+pub fn rect_covers_monitor(rect: Rect, monitor: Rect) -> bool {
+    rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom
+}
+
 /// Does the foreground window cover the whole monitor, and is it a real app
 /// rather than the shell?
 ///
-/// Used to suppress the taskbar accent while a game or video is fullscreen.
+/// Used to suppress both the taskbar accent and the widget bar while a game
+/// or fullscreen video is in the foreground.
 pub fn is_fullscreen_foreground(monitor: Rect) -> bool {
     let hwnd = foreground_window();
     if hwnd.is_invalid() {
+        return false;
+    }
+    if process_id(hwnd) == std::process::id() {
+        return false;
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || is_cloaked(hwnd)
+    {
         return false;
     }
     let class = class_name(hwnd).to_ascii_lowercase();
@@ -223,20 +248,13 @@ pub fn is_fullscreen_foreground(monitor: Rect) -> bool {
             | "progman"
             | "workerw"
             | "windows.ui.core.corewindow"
-            | "applicationframewindow"
     ) {
         return false;
     }
-    if unsafe { IsIconic(hwnd) }.as_bool() {
-        return false;
-    }
-    let Some(rect) = extended_frame_bounds(hwnd) else {
+    let Some(rect) = extended_frame_bounds(hwnd).or_else(|| window_rect(hwnd)) else {
         return false;
     };
-    rect.left <= monitor.left
-        && rect.top <= monitor.top
-        && rect.right >= monitor.right
-        && rect.bottom >= monitor.bottom
+    rect_covers_monitor(rect, monitor)
 }
 
 /// Full monitor rectangle (not the work area) that hosts `window`.
@@ -289,5 +307,16 @@ mod tests {
         let _ = primary_taskbar();
         let _ = all_taskbars();
         let _ = tray_rect();
+    }
+
+    #[test]
+    fn monitor_coverage_distinguishes_maximized_from_fullscreen() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        // Maximized browser/window stops at taskbar top edge (work area).
+        assert!(!rect_covers_monitor(Rect::new(0, 0, 1920, 1032), monitor));
+        // Auto-hide taskbar reserves a thin 2px strip for normal maximized windows.
+        assert!(!rect_covers_monitor(Rect::new(0, 0, 1920, 1078), monitor));
+        // Fullscreen video / F11 / game spans the entire monitor.
+        assert!(rect_covers_monitor(Rect::new(0, 0, 1920, 1080), monitor));
     }
 }

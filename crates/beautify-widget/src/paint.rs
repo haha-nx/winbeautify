@@ -83,12 +83,12 @@ struct Frame {
 /// Transport-control outlines, built once per scale using smooth Bezier
 /// rounded triangles and pill capsules.
 #[derive(Clone)]
-struct Glyphs {
-    scale: f32,
-    previous: ID2D1Geometry,
-    next: ID2D1Geometry,
-    play: ID2D1Geometry,
-    pause: ID2D1Geometry,
+pub(crate) struct Glyphs {
+    pub(crate) scale: f32,
+    pub(crate) previous: ID2D1Geometry,
+    pub(crate) next: ID2D1Geometry,
+    pub(crate) play: ID2D1Geometry,
+    pub(crate) pause: ID2D1Geometry,
 }
 
 /// Everything a frame needs, with no way back to `&mut Painter`.
@@ -257,8 +257,9 @@ impl Painter {
         };
 
         // Truncation needs DirectWrite metrics, i.e. `&self`, so it happens here
-        // rather than in the draw code.
-        let fitted: Vec<(String, bool)> = if layout.audio.is_some() {
+        // rather than in the draw code. Skip text fitting while showing the
+        // translucent lyric-width guide rectangle.
+        let fitted: Vec<(String, bool)> = if layout.audio.is_some() && !state.lyric_width_preview {
             let lines: Vec<(&str, &IDWriteTextFormat)> = display
                 .iter()
                 .take(1)
@@ -272,11 +273,13 @@ impl Painter {
             Vec::new()
         };
 
-        let artwork = {
+        let artwork = if layout.audio.is_some() {
             let frame = self.frame.as_ref().expect("just ensured");
             self.artwork
                 .get(&frame.target, &self.wic, generation, state.media.artwork.as_ref())
                 .cloned()
+        } else {
+            None
         };
 
         let corner_radius = state.config.widget.corner_radius;
@@ -723,6 +726,15 @@ fn draw_slot(
     scene: &Scene<'_>,
     audio: &AudioLayout,
 ) -> Result<()> {
+    if scene.state.lyric_width_preview && scene.content.show_lyrics {
+        if audio.slot.width() > 0.0 {
+            let radius = (scene.metrics.scale * 4.5).min(audio.slot.height() * 0.45);
+            let shape = canvas::rounded(audio.slot, radius);
+            canvas::set_brush(brush, scene.theme.foreground.with_alpha(0.32));
+            unsafe { target.FillRoundedRectangle(&shape, brush) };
+        }
+        return Ok(());
+    }
     if scene.content.show_controls
         || (scene.content.show_lyrics && scene.hover.is_some_and(Hit::is_audio))
     {
@@ -866,29 +878,53 @@ fn draw_spectrum(
     metrics: &Metrics,
     style: beautify_core::config::SpectrumStyle,
 ) {
+    draw_spectrum_gradient(
+        target,
+        brush,
+        area,
+        bands,
+        color,
+        color,
+        metrics,
+        style,
+    );
+}
+
+pub(crate) fn draw_spectrum_gradient(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    area: Rect,
+    bands: &[f32],
+    start: Rgba,
+    end: Rgba,
+    metrics: &Metrics,
+    style: beautify_core::config::SpectrumStyle,
+) {
     let count = bands.len();
     if count == 0 || area.width() < 2.0 || area.height() < 2.0 {
         return;
     }
-    // The band geometry comes from the same constants the layout reserved
-    // space with, so the drawn bars fill that space exactly.
-    // Full semicircle ends turn resting bars into crisp circular dots at minimum height.
     let (bar, gap) = crate::layout::spectrum_band(metrics);
     let radius = bar * 0.5;
     let middle = area.center_y();
     let travel = (area.height() - bar).max(0.0);
+    let denom = (count.saturating_sub(1)).max(1) as f32;
 
     for (index, value) in bands.iter().enumerate() {
         let level = value.clamp(0.0, 1.0);
+        let t = index as f32 / denom;
+        let color = Rgba::new(
+            start.r + (end.r - start.r) * t,
+            start.g + (end.g - start.g) * t,
+            start.b + (end.b - start.b) * t,
+            1.0,
+        );
         let left = area.left + index as f32 * (bar + gap);
         let height = bar + level * travel;
         let rect = match style {
-            // Standing on the bottom edge, like a level meter.
             beautify_core::config::SpectrumStyle::Bars => {
                 Rect::new(left, area.bottom - height, left + bar, area.bottom)
             }
-            // Split about the centre line, so the display pulses upwards and
-            // downwards at once like a fluid island waveform.
             beautify_core::config::SpectrumStyle::Bounce => Rect::new(
                 left,
                 middle - height * 0.5,
@@ -896,13 +932,13 @@ fn draw_spectrum(
                 middle + height * 0.5,
             ),
         };
-        canvas::set_brush(brush, color.with_alpha(0.24 + level * 0.76));
+        canvas::set_brush(brush, color.with_alpha(0.26 + level * 0.74));
         unsafe { target.FillRoundedRectangle(&canvas::rounded(rect, radius), brush) };
     }
 }
 
 /// The no-artwork tile: a quaver built from an ellipse, a stem and a flag.
-fn draw_quaver(
+pub(crate) fn draw_quaver(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     bounds: Rect,
@@ -1007,7 +1043,7 @@ fn group_geometries(factory: &ID2D1Factory, parts: &[ID2D1Geometry]) -> Result<I
 }
 
 impl Glyphs {
-    fn build(factory: &ID2D1Factory, scale: f32) -> Result<Self> {
+    pub(crate) fn build(factory: &ID2D1Factory, scale: f32) -> Result<Self> {
         let s = |v: f32| v * scale;
         let cx = layout::BUTTON * 0.5;
         let cpx = layout::BUTTON_PRIMARY * 0.5;
@@ -1299,14 +1335,14 @@ mod tests {
                     let t_h = t_span.1 - t_span.0 + 1;
                     let n_h = n_span.1 - n_span.0 + 1;
 
-                    // Cover fills the full ~28px adaptive artwork height; Bento
+                    // Cover fills the full ~22.4px adaptive artwork height; Bento
                     // launcher & rounded controls stay optically smaller and centered
                     // inside the same horizontal band so Cover stands out cleanly.
-                    assert!((c_h as i32 - 28).abs() <= 1, "cover height {c_h}");
-                    assert!(l_h >= 21 && l_h <= c_h, "bento launcher height {l_h}");
-                    assert!(p_h >= 15 && p_h < c_h, "previous height {p_h}");
-                    assert!(t_h >= 16 && t_h < c_h, "toggle height {t_h}");
-                    assert!(n_h >= 15 && n_h < c_h, "next height {n_h}");
+                    assert!((c_h as i32 - 22).abs() <= 2, "cover height {c_h}");
+                    assert!(l_h >= 16 && l_h <= c_h, "bento launcher height {l_h}");
+                    assert!(p_h >= 11 && p_h < c_h, "previous height {p_h}");
+                    assert!(t_h >= 12 && t_h < c_h, "toggle height {t_h}");
+                    assert!(n_h >= 11 && n_h < c_h, "next height {n_h}");
 
                     let center = |span: (usize, usize)| (span.0 as f32 + span.1 as f32 + 1.0) * 0.5;
                     let c_mid = center(c_span);
@@ -1407,5 +1443,71 @@ mod tests {
             cached_line, sample,
             "mid-animation frame must fit to target_width without transient ellipsis"
         );
+    }
+
+    #[test]
+    fn lyric_width_preview_hides_lyrics_and_fills_translucent_foreground_box() {
+        use beautify_core::config::{MediaSlotMode, Theme, WidgetColorMode};
+        use beautify_core::model::{MediaSnapshot, PlaybackStatus};
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut painter = Painter::new().expect("Direct2D/DirectWrite available");
+        let mut cfg = beautify_core::Config::default();
+        cfg.ui.theme = Theme::Dark;
+        cfg.widget.color_mode = WidgetColorMode::Custom;
+        cfg.widget.foreground = beautify_core::Color::rgb(0x40, 0xE0, 0x90);
+        cfg.widget.opacity = 0.0;
+        cfg.widget.lyric_max_width = 240;
+        cfg.media.enabled = true;
+        cfg.media.slot_mode = MediaSlotMode::Lyrics;
+
+        let mut state = WidgetState::new(cfg);
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            title: "Preview Track".into(),
+            status: PlaybackStatus::Playing,
+            ..Default::default()
+        });
+        state.lyric_width_preview = true;
+
+        let metrics = Metrics::adaptive(120, Some(20.0), Some(48), 1.0);
+        let content = state.content();
+        let limits = state.limits(&metrics);
+        let bar_w = layout::bar_width(&content, &limits, &metrics, limits.lyric_max, false);
+        let width = ((bar_w + 2.0 * metrics.inset()).ceil() as u32).max(200);
+        let height = 48u32;
+        let window = Rect::new(0.0, 0.0, width as f32, height as f32);
+        let slot = layout::layout(window, bar_w, Align::End, &content, &metrics)
+            .audio
+            .unwrap()
+            .slot;
+
+        painter
+            .render_with_metrics(
+                &state,
+                &[0.0; layout::SPECTRUM_BARS],
+                (width, height),
+                &metrics,
+                bar_w,
+                Align::End,
+                None,
+                |pixels, stride| {
+                    // Center of slot must contain translucent foreground green (~32% alpha),
+                    // NOT opaque glyph ink.
+                    let cx = slot.center_x() as usize;
+                    let cy = slot.center_y() as usize;
+                    let px = &pixels[cy * stride + cx * 4..cy * stride + cx * 4 + 4];
+                    assert!(
+                        (70..=95).contains(&px[3]),
+                        "expected ~32% translucent foreground alpha, got {:?}",
+                        px
+                    );
+                    assert!(px[1] > px[0] && px[1] > px[2], "expected green foreground tint");
+                    Ok(())
+                },
+            )
+            .expect("render succeeds");
     }
 }

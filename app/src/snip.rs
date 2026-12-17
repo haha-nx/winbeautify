@@ -18,7 +18,7 @@ pub fn start(app: &AppContext) -> Result<(), String> {
     }
     let options = Options {
         dim: config.snip.dim,
-        accent: config.ui.accent,
+        accent: beautify_widget::theme::accent_color(false),
         copy_to_clipboard: config.snip.copy_to_clipboard,
         auto_pin: config.snip.auto_pin,
     };
@@ -98,7 +98,7 @@ impl Host for SnipHost {
         // The 关于 page shows the last action, and the window repaints from the
         // host, so recording the note is all that is needed to surface it.
         let state = self.app.state();
-        *state.last_action.write() = message;
+        *state.last_action.write() = message.clone();
         // The selector covered the whole desktop, including the widget bar. Its
         // pixels are a layered surface this process pushes, so nothing the shell
         // does will bring them back — it has to be told.

@@ -469,6 +469,10 @@ fn layout_content(
     cursor += metrics.description_gap();
 
     for spec in section.cards {
+        let visible: Vec<&Field> = spec.fields.iter().filter(|f| section.shows(f, config)).collect();
+        if visible.is_empty() {
+            continue;
+        }
         let card_top = cursor;
         let card_padding = metrics.card_padding();
         let mut inner = card_top + card_padding;
@@ -476,8 +480,8 @@ fn layout_content(
             inner += metrics.card_title_size() + metrics.card_title_gap();
         }
 
-        let mut rows = Vec::new();
-        for field in spec.fields.iter().filter(|f| section.shows(f, config)) {
+        let mut rows = Vec::with_capacity(visible.len());
+        for field in visible {
             let row = layout_row(
                 field,
                 metrics,
@@ -604,7 +608,6 @@ fn layout_row(
     // column: there is no value beside the label to describe, and the lists
     // need the full width to show a device name next to its box.
     let (label, control) = match field.kind {
-        Kind::Status(_) => (Rect::EMPTY, Rect::new(left + padding_h, rect.top + padding_v, right - padding_h, rect.bottom - padding_v)),
         Kind::Action(_) => (Rect::EMPTY, Rect::new(left + padding_h, rect.top + padding_v, right - padding_h, rect.bottom - padding_v)),
         // A read-only value gets the whole span between its label and the row's
         // right edge. The control column would clip long values — the config
@@ -884,6 +887,7 @@ mod tests {
                 hint: Some("合成测试说明。"),
                 kind: Kind::CheckboxList(DeviceListKind::Speakers),
                 when: None,
+                badge: None,
             }],
         }];
         const SECTION: Section = Section {
@@ -966,7 +970,7 @@ mod tests {
 
     #[test]
     fn the_sidebar_spaces_every_entry_alike() {
-        let layout = build("appearance", &Config::default(), 0.0);
+        let layout = build("taskbar", &Config::default(), 0.0);
         for pair in layout.nav.windows(2) {
             assert_eq!(
                 pair[1].rect.top - pair[0].rect.bottom,
@@ -1006,7 +1010,7 @@ mod tests {
 
     #[test]
     fn the_label_column_ends_where_the_control_column_begins() {
-        let layout = build("appearance", &Config::default(), 0.0);
+        let layout = build("widget", &Config::default(), 0.0);
         for card in &layout.content.cards {
             for row in &card.rows {
                 if row.label.is_empty() || row.control.is_empty() {
@@ -1036,6 +1040,7 @@ mod tests {
                     hint: Some("合成提示"),
                     kind: Kind::Switch,
                     when: None,
+                    badge: None,
                 },
                 Field {
                     path: "taskbar.enabled",
@@ -1043,6 +1048,7 @@ mod tests {
                     hint: None,
                     kind: Kind::Switch,
                     when: None,
+                    badge: None,
                 },
             ],
         }];
@@ -1084,6 +1090,7 @@ mod tests {
                 hint: Some("合成提示"),
                 kind: Kind::Switch,
                 when: None,
+                badge: None,
             }],
         }];
         const SECTION: Section = Section {
@@ -1119,17 +1126,22 @@ mod tests {
     }
 
     #[test]
-    fn status_and_action_rows_use_the_whole_width() {
-        let layout = build("clipboard", &Config::default(), 0.0);
-        let status = layout
+    fn action_rows_use_the_whole_width_and_clipboard_switch_keeps_badge_room() {
+        let clipboard = build("clipboard", &Config::default(), 0.0);
+        let switch_row = &clipboard.content.cards[0].rows[0];
+        assert!(
+            switch_row.label.width() > 300.0,
+            "clipboard switch label column needs room for the inline capsule"
+        );
+        let action = clipboard
             .content
             .cards
             .iter()
             .flat_map(|c| c.rows.iter())
-            .find(|r| matches!(r.field.kind, Kind::Status(_)))
-            .expect("a status row");
-        assert!(status.label.is_empty(), "status rows have no label column");
-        assert!(status.control.width() > 400.0, "the control spans the row");
+            .find(|r| matches!(r.field.kind, Kind::Action(_)))
+            .expect("an action row");
+        assert!(action.label.is_empty(), "action rows have no label column");
+        assert!(action.control.width() > 400.0, "the control spans the row");
     }
 
     #[test]
@@ -1167,7 +1179,7 @@ mod tests {
     #[test]
     fn the_scrollbar_thumb_shrinks_with_a_longer_page() {
         let config = Config::default();
-        let short = build("appearance", &config, 0.0);
+        let short = build("system", &config, 0.0);
         let long = build("media", &config, 0.0);
         assert!(long.content.height > short.content.height);
         assert!(
@@ -1196,6 +1208,32 @@ mod tests {
                 assert!(row.label.width() >= 0.0);
                 assert!(row.control.width() >= 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn disabled_sections_render_no_empty_cards() {
+        let mut config = Config::default();
+        config.taskbar.enabled = false;
+        config.widget.enabled = false;
+        config.media.enabled = false;
+        config.clipboard.enabled = false;
+        config.todo.enabled = false;
+        config.snip.enabled = false;
+        config.audio_switch.enabled = false;
+
+        for id in ["taskbar", "widget", "media", "clipboard", "todo", "snip", "audio"] {
+            let page = build(id, &config, 0.0);
+            assert_eq!(
+                page.content.cards.len(),
+                1,
+                "disabled section {id} should render only the master switch card"
+            );
+            assert_eq!(
+                page.content.cards[0].rows.len(),
+                1,
+                "disabled section {id} should have only the master switch row"
+            );
         }
     }
 
@@ -1230,12 +1268,12 @@ mod tests {
     #[test]
     fn dpi_scales_every_dimension() {
         let config = Config::default();
-        let normal = build("appearance", &config, 0.0);
+        let normal = build("taskbar", &config, 0.0);
         let metrics = Metrics::new(192);
         let scaled = layout(
             Rect::new(0.0, 0.0, 1800.0, 1280.0),
             &metrics,
-            crate::schema::section("appearance").unwrap(),
+            crate::schema::section("taskbar").unwrap(),
             &config,
             &Devices::default(),
             0.0,

@@ -75,17 +75,11 @@ pub struct Interaction {
     pub scrollbar_pressed: bool,
 }
 
-/// Live values the status rows show.
+/// Live values the settings window shows alongside controls and info rows.
 #[derive(Debug, Clone, Default)]
 pub struct StatusText {
-    pub taskbar: String,
-    pub taskbar_tone: Tone,
-    pub spectrum: String,
-    pub spectrum_tone: Tone,
     pub clipboard: String,
     pub clipboard_tone: Tone,
-    pub update: String,
-    pub update_tone: Tone,
     /// When `true`, the sidebar draws a bright green dot beside 「关于」.
     pub update_available: bool,
     /// Live values for the 关于 page's read-only rows.
@@ -395,7 +389,11 @@ impl Painter {
         for (index, item) in layout.nav.iter().enumerate() {
             let rect = item.rect.inset_by(metrics.content_padding() * 0.25, 0.0);
             if item.active {
-                canvas.fill_rounded(rect, metrics.px(6.0), palette.accent.with_alpha(0.18));
+                canvas.fill_rounded(
+                    rect,
+                    metrics.px(6.0),
+                    palette.accent.with_alpha(if palette.light { 0.12 } else { 0.16 }),
+                );
             } else if interaction.hover_nav == Some(index) {
                 canvas.fill_rounded(rect, metrics.px(6.0), palette.hover);
             }
@@ -445,7 +443,7 @@ impl Painter {
         for button in window_buttons(layout, metrics) {
             let hovered = interaction.hover_window == Some(button.kind);
             let (wash, ink) = match button.kind {
-                WindowButton::Close if hovered => (palette.danger, palette.on_accent),
+                WindowButton::Close if hovered => (palette.danger, Rgba::new(1.0, 1.0, 1.0, 1.0)),
                 WindowButton::Close => (Rgba::TRANSPARENT, palette.text_dim),
                 _ if hovered => (palette.hover, palette.text),
                 _ => (Rgba::TRANSPARENT, palette.text_dim),
@@ -578,6 +576,31 @@ impl Painter {
                 if !row.label.is_empty() {
                     let label = self.fitted(row.field.label, &label_format, row.label.width());
                     self.text_in(canvas, row.label, &label, &label_format, palette.text);
+                    if let Some(StatusKind::Clipboard) = row.field.badge {
+                        if config.clipboard.enabled && !status.clipboard.is_empty() {
+                            let label_w = self.text.measure(&label, &label_format, row.label.width());
+                            let badge_left = row.label.left + label_w + metrics.px(10.0);
+                            let avail = (row.label.right - badge_left).max(0.0);
+                            if avail > metrics.px(28.0) {
+                                let colour = match status.clipboard_tone {
+                                    Tone::On => palette.ok,
+                                    Tone::Warn => palette.warn,
+                                    Tone::Off => palette.text_dim,
+                                };
+                                let pill_h = (metrics.control_height() * 0.78)
+                                    .min(row.label.height() + metrics.px(2.0));
+                                let top = row.label.center_y() - pill_h * 0.5;
+                                let inner_max = (avail - metrics.px(16.0)).max(0.0);
+                                let text = self.fitted(&status.clipboard, &small_format, inner_max);
+                                let width = (self.text.measure(&text, &small_format, 4096.0).max(0.0)
+                                    + metrics.px(16.0))
+                                .min(avail);
+                                let pill = Rect::new(badge_left, top, badge_left + width, top + pill_h);
+                                canvas.fill_rounded(pill, pill_h * 0.5, colour.with_alpha(0.16));
+                                self.text_in(canvas, pill, &text, &box_format, colour);
+                            }
+                        }
+                    }
                 }
                 if !row.hint.is_empty() {
                     if let Some(hint) = row.field.hint {
@@ -688,7 +711,12 @@ impl Painter {
                     knob_left + knob,
                     rect.bottom - metrics.px(2.5),
                 );
-                canvas.fill_rounded(knob_rect, knob * 0.5, palette.on_accent);
+                let knob_color = if on {
+                    palette.on_accent
+                } else {
+                    palette.text_dim
+                };
+                canvas.fill_rounded(knob_rect, knob * 0.5, knob_color);
             }
             Kind::Slider(slider) => {
                 let Some(track) = parts.slider else {
@@ -823,29 +851,6 @@ impl Painter {
                     metrics,
                     self.typing(interaction, row_index),
                 );
-            }
-            Kind::Status(kind) => {
-                let slot = parts.boxes[0];
-                let (text, tone) = match kind {
-                    StatusKind::Taskbar => (&status.taskbar, status.taskbar_tone),
-                    StatusKind::Spectrum => (&status.spectrum, status.spectrum_tone),
-                    StatusKind::Clipboard => (&status.clipboard, status.clipboard_tone),
-                    StatusKind::Update => (&status.update, status.update_tone),
-                };
-                let colour = match tone {
-                    Tone::On => palette.ok,
-                    Tone::Warn => palette.warn,
-                    Tone::Off => palette.text_dim,
-                };
-                // Sized to the text, but never wider than its slot; the text
-                // itself is shortened with an ellipsis when even the full slot
-                // cannot hold it.
-                let text = self.fitted(text, small, (slot.width() - metrics.px(20.0)).max(0.0));
-                let width = (self.text.measure(&text, small, 4096.0).max(0.0) + metrics.px(20.0))
-                    .min(slot.width());
-                let pill = Rect::new(slot.left, slot.top, slot.left + width, slot.bottom);
-                canvas.fill_rounded(pill, pill.height() * 0.5, colour.with_alpha(0.16));
-                self.text_in(canvas, pill, &text, centred, colour);
             }
             Kind::Hotkey => {
                 let rect = parts.boxes[0];
@@ -1413,7 +1418,7 @@ mod tests {
         let layout = crate::layout::layout(
             Rect::new(0.0, 0.0, 900.0, 640.0),
             &metrics,
-            crate::schema::section("appearance").unwrap(),
+            crate::schema::section("taskbar").unwrap(),
             &beautify_core::config::Config::default(),
             &crate::devices::Devices::default(),
             0.0,
@@ -1447,7 +1452,7 @@ mod tests {
         let layout = crate::layout::layout(
             Rect::new(0.0, 0.0, 900.0, 640.0),
             &metrics,
-            crate::schema::section("appearance").unwrap(),
+            crate::schema::section("widget").unwrap(),
             &beautify_core::config::Config::default(),
             &crate::devices::Devices::default(),
             0.0,
@@ -1511,7 +1516,7 @@ mod tests {
         let layout = crate::layout::layout(
             window,
             &metrics,
-            crate::schema::section("appearance").unwrap(),
+            crate::schema::section("widget").unwrap(),
             &beautify_core::config::Config::default(),
             &crate::devices::Devices::default(),
             0.0,

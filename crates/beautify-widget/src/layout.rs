@@ -54,6 +54,25 @@ pub const MIN_BAR_HEIGHT: f32 = 26.0;
 /// Bar width is only recomputed when it changes by at least this much.
 pub const WIDTH_EPSILON: f32 = 2.0;
 
+/// Left-hand gap inside the taskbar for `WidgetAnchor::TaskbarLeft`, keeping a
+/// crisp inset from the screen corner at any DPI.
+pub fn taskbar_left_gap(margin: i32, dpi: u32) -> i32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    (margin.max(0) + (14.0 * scale).round() as i32).max(16)
+}
+
+/// Right-hand gap inside the taskbar before `TrayNotifyWnd` for `TaskbarRight`.
+pub fn taskbar_right_gap(margin: i32, dpi: u32) -> i32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    (margin.max(0) + (6.0 * scale).round() as i32).max(8)
+}
+
+/// Vertical breathing room from monitor work-area top for `ScreenTop` ("Dynamic Island").
+pub fn screen_top_gap(dpi: u32) -> i32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    (8.0 * scale).round() as i32
+}
+
 /// Which edge of the window the pill is pinned to.
 ///
 /// The bar animates its width, so "which way does it grow" is really "which
@@ -93,15 +112,15 @@ pub fn adaptive_scale(
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(BASE_TRAY_ICON_PX * dpi_scale);
 
-    // 1.4x tray icon gives photographic album art crisp prominence (~22 px @ 100%,
-    // ~28 px @ 125% on a 48 px taskbar), while scaling up on tall taskbars and
-    // safely capping below taskbar height so the bar never overflows vertically.
-    let tray_driven = tray_px * 1.4;
+    // 1.12x tray icon gives crisp prominence at 80% of the prior oversized
+    // default (~17.9 px @ 100%, ~22.4 px @ 125% on a 48 px taskbar), while
+    // scaling up proportionally on tall taskbars and capping cleanly.
+    let tray_driven = tray_px * 1.12;
     let base_px = match taskbar_height_px.filter(|h| *h > 0) {
         Some(h) => {
             let h_f = h as f32;
             let tall_target = if h_f > 52.0 * dpi_scale {
-                h_f * 0.45
+                h_f * 0.36
             } else {
                 0.0
             };
@@ -465,11 +484,15 @@ pub fn bar_width(
     content: &Content,
     limits: &Limits,
     metrics: &Metrics,
-    lyric_width: f32,
+    content_width: f32,
     reserve_controls: bool,
 ) -> f32 {
+    let h_pad = metrics.pad();
+    let mut width = 2.0 * h_pad;
+
     let spect = spectrum_width(metrics, content.audio && content.show_spectrum);
-    let natural = natural_audio_width(content, limits, metrics, lyric_width, spect, reserve_controls);
+    let natural =
+        natural_audio_width(content, limits, metrics, content_width, spect, reserve_controls);
     // Hug: the natural width already carries the one-character floor, so the
     // only bound left is the configured ceiling.
     let audio = if content.audio {
@@ -478,7 +501,6 @@ pub fn bar_width(
         0.0
     };
 
-    let mut width = 2.0 * metrics.pad();
     if content.show_launcher {
         width += metrics.launcher();
         if content.audio {
@@ -494,21 +516,19 @@ pub fn bar_width(
 /// The widest the bar can ever get, used to size the window once.
 ///
 /// The window is created at this width and never resized: the pill is drawn
-/// right-aligned inside it and animates its own width. Because a layered window
+/// aligned inside it and animates its own width. Because a layered window
 /// hit-tests by alpha, the transparent margin passes clicks straight through to
 /// the taskbar, so parking a wider window over it costs nothing.
 pub fn max_bar_width(content: &Content, limits: &Limits, metrics: &Metrics) -> f32 {
-    let mut width = 2.0 * metrics.pad();
+    let h_pad = metrics.pad();
+    let mut audio_room = 2.0 * h_pad;
     if content.show_launcher {
-        width += metrics.launcher();
-        if content.audio {
-            width += metrics.gap();
-        }
+        audio_room += metrics.launcher() + metrics.gap();
     }
     if content.audio {
-        width += limits.audio_max;
+        audio_room += limits.audio_max;
     }
-    width
+    audio_room
 }
 
 /// Lay out the pill and its contents inside `window`.
@@ -523,7 +543,8 @@ pub fn layout(
     metrics: &Metrics,
 ) -> Layout {
     let inset = metrics.inset();
-    let pad = metrics.pad();
+    let v_pad = metrics.pad();
+    let h_pad = metrics.pad();
     let gap = metrics.audio_gap();
     let cover_w = metrics.cover();
 
@@ -535,7 +556,7 @@ pub fn layout(
         Align::End => window.right - inset - width,
     };
     let usable_h = (window.height() - 2.0 * inset).max(0.0);
-    let desired_pill_h = (metrics.element_height() + 2.0 * pad).min(usable_h);
+    let desired_pill_h = (metrics.element_height() + 2.0 * v_pad).min(usable_h);
     let pill = Rect::new(
         left,
         window.center_y() - desired_pill_h * 0.5,
@@ -553,16 +574,16 @@ pub fn layout(
         Rect::ZERO
     } else if content.launcher_trailing {
         Rect::new(
-            pill.right - pad - launcher_w,
+            pill.right - h_pad - launcher_w,
             pill.center_y() - launcher_h * 0.5,
-            pill.right - pad,
+            pill.right - h_pad,
             pill.center_y() + launcher_h * 0.5,
         )
     } else {
         Rect::new(
-            pill.left + pad,
+            pill.left + h_pad,
             pill.center_y() - launcher_h * 0.5,
-            pill.left + pad + launcher_w,
+            pill.left + h_pad + launcher_w,
             pill.center_y() + launcher_h * 0.5,
         )
     };
@@ -577,16 +598,16 @@ pub fn layout(
 
     // Whatever the launcher left behind, on the opposite side of it.
     let (audio_left, audio_right) = if !content.show_launcher {
-        (pill.left + pad, (pill.right - pad).max(pill.left + pad))
+        (pill.left + h_pad, (pill.right - h_pad).max(pill.left + h_pad))
     } else if content.launcher_trailing {
         (
-            pill.left + pad,
-            (launcher.left - metrics.gap()).max(pill.left + pad),
+            pill.left + h_pad,
+            (launcher.left - metrics.gap()).max(pill.left + h_pad),
         )
     } else {
         (
             launcher.right + metrics.gap(),
-            (pill.right - pad).max(launcher.right + metrics.gap()),
+            (pill.right - h_pad).max(launcher.right + metrics.gap()),
         )
     };
     let audio_width = (audio_right - audio_left).max(0.0);
@@ -1197,26 +1218,26 @@ mod tests {
 
     #[test]
     fn adaptive_scale_matches_tray_icon_and_adapts_to_taskbar_height() {
-        // 125% DPI (120) with Windows SM_CXSMICON=20 and 48px taskbar -> ~27.8px cover
-        // (~58% of taskbar height) so album artwork is crisp and clear.
+        // 125% DPI (120) with Windows SM_CXSMICON=20 and 48px taskbar -> ~22.4px cover
+        // (80% of the prior ~28px baseline).
         let m_125 = Metrics::adaptive(120, Some(20.0), Some(48), 1.0);
         assert!(
-            m_125.cover() >= 27.0 && m_125.cover() <= 28.5,
+            m_125.cover() >= 21.8 && m_125.cover() <= 23.0,
             "got cover {}px",
             m_125.cover()
         );
 
-        // 150% DPI (144) with SM_CXSMICON=24 and 72px taskbar -> 33.6px cover.
+        // 150% DPI (144) with SM_CXSMICON=24 and 72px taskbar -> ~26.88px cover.
         let m_150 = Metrics::adaptive(144, Some(24.0), Some(72), 1.0);
         assert!(
-            (m_150.cover() - 33.6).abs() < 0.2,
+            (m_150.cover() - 26.88).abs() < 0.25,
             "got cover {}px",
             m_150.cover()
         );
 
-        // Enlarged 96 DPI taskbar (72px tall) scales cover up to ~32.4px.
+        // Enlarged 96 DPI taskbar (72px tall) scales cover up to ~25.9px.
         let m_tall = Metrics::adaptive(96, Some(16.0), Some(72), 1.0);
-        assert!(m_tall.cover() >= 30.0, "got cover {}px", m_tall.cover());
+        assert!(m_tall.cover() >= 25.0, "got cover {}px", m_tall.cover());
 
         // Compact 26px taskbar clamps gracefully without clipping.
         let m_compact = Metrics::adaptive(96, Some(16.0), Some(26), 1.0);
@@ -1243,5 +1264,13 @@ mod tests {
             l_wide.audio_max >= l_wide.lyric_max + m_150.cover() + m_150.audio_gap() * 2.0,
             "raising lyric_max_width must expand audio_max cleanly"
         );
+    }
+
+    #[test]
+    fn taskbar_and_screen_top_gaps_scale_with_dpi() {
+        assert!(taskbar_left_gap(8, 96) >= 20);
+        assert!(taskbar_left_gap(8, 144) > taskbar_left_gap(8, 96));
+        assert!(taskbar_right_gap(8, 96) >= 12);
+        assert!(screen_top_gap(96) >= 8);
     }
 }
