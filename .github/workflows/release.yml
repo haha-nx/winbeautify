@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: '以草稿形式发布 (Draft Release)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build, Test & Publish Release (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify version consistency across Cargo, manifest, NSIS & tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoMatch = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"'
+          if (-not $cargoMatch) { throw "Could not find workspace version in Cargo.toml" }
+          $version = $cargoMatch.Matches[0].Groups[1].Value
+          $tag = "v$version"
+
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne $tag) {
+            throw "Git tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version '$tag'"
+          }
+
+          $manifestOk = Select-String -Path app/winbeautify.manifest -Pattern "version=""$([regex]::Escape($version))\.0""" -Quiet
+          if (-not $manifestOk) {
+            throw "app/winbeautify.manifest assemblyIdentity version does not match '$version.0'"
+          }
+
+          $nsiOk = Select-String -Path tools/installer.nsi -Pattern "!define\s+VERSION\s+""$([regex]::Escape($version))""" -Quiet
+          if (-not $nsiOk) {
+            throw "tools/installer.nsi VERSION define does not match '$version'"
+          }
+
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Verified release version: $tag"
+
+      - name: Verify CHANGELOG.md entry
+        shell: pwsh
+        run: |
+          $notes = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/extract-changelog.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -ChangelogPath CHANGELOG.md `
+            -OutFile $notes
+
+      - name: Run workspace test suite
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Ensure NSIS (makensis.exe) is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Find-Makensis {
+            $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($p in @(
+              (Join-Path $env:LOCALAPPDATA "tauri\NSIS\makensis.exe"),
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            )) {
+              if ($p -and (Test-Path $p)) { return $p }
+            }
+            return $null
+          }
+
+          $nsis = Find-Makensis
+          if (-not $nsis) {
+            Write-Host "NSIS not found; installing via Chocolatey..."
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS via Chocolatey" }
+            $nsis = Find-Makensis
+          }
+          if (-not $nsis) { throw "makensis.exe still unavailable after installation" }
+          "MAKENSIS=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using NSIS: $nsis"
+
+      - name: Build installer & self-update zip via tools/make-release.ps1
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/make-release.ps1
+
+      - name: Generate final Release notes with SHA-256 checksums
+        shell: pwsh
+        run: |
+          $notes = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/extract-changelog.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -ChangelogPath CHANGELOG.md `
+            -DistDir "target/release/dist" `
+            -OutFile $notes
+          Get-Content $notes -Encoding utf8
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: winbeautify-${{ env.RELEASE_TAG }}-dist
+          path: target/release/dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $assets = @(
+            "target/release/dist/WinBeautify_${ver}_x64-setup.exe",
+            "target/release/dist/WinBeautify_${ver}_x64-setup.exe.sha256",
+            "target/release/dist/WinBeautify-v${ver}-x64.zip",
+            "target/release/dist/WinBeautify-v${ver}-x64.zip.sha256"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path $asset)) { throw "Missing release asset: $asset" }
+          }
+
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 1>$null 2>$null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            $editArgs = @("release", "edit", $tag, "--repo", $env:GITHUB_REPOSITORY, "--title", $tag, "--notes-file", $notesFile)
+            if ($env:RELEASE_DRAFT -eq "true") {
+              $editArgs += "--draft"
+            } else {
+              $editArgs += "--draft=false"
+            }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+
+            & gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+            $createArgs = @("release", "create", $tag) + $assets + @("--repo", $env:GITHUB_REPOSITORY, "--title", $tag, "--notes-file", $notesFile)
+            $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
+            if ($env:GITHUB_REF_TYPE -ne "tag" -and [string]::IsNullOrWhiteSpace($remoteTag)) {
+              $createArgs += @("--target", $env:GITHUB_SHA)
+            }
+            if ($env:RELEASE_DRAFT -eq "true") {
+              $createArgs += "--draft"
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

@@ -177,20 +177,10 @@ impl WidgetState {
             (false, false) => IslandPresentation::Hidden,
             (true, false) => IslandPresentation::MediaOnly,
             (false, true) => IslandPresentation::AgentBanner,
-            (true, true) => {
-                if self.lyric_width_preview {
-                    return IslandPresentation::MediaWithAgentSplit;
-                }
-                let urgent = self
-                    .agents
-                    .primary()
-                    .is_some_and(|t| t.state != AgentWorkState::Working);
-                if urgent {
-                    IslandPresentation::AgentBanner
-                } else {
-                    IslandPresentation::MediaWithAgentSplit
-                }
-            }
+            // Always keep active media visible alongside agent status pills so state
+            // changes (`Working` -> `Completed` / `WaitingApproval` / `Stopped` / `Error`)
+            // never hide or replace the playing media Dynamic Island.
+            (true, true) => IslandPresentation::MediaWithAgentSplit,
         }
     }
 
@@ -505,5 +495,56 @@ mod tests {
         assert_eq!(chips[1].task.source, AgentSource::Antigravity);
         assert_eq!(chips[1].label, "已完成");
         assert_eq!(chips[1].count, 1);
+    }
+
+    #[test]
+    fn media_island_never_disappears_when_agent_changes_to_non_working_states() {
+        use beautify_core::model::{AgentSnapshot, AgentSource};
+
+        let mut cfg = Config::default();
+        cfg.media.enabled = true;
+        cfg.island.enabled = true;
+        cfg.island.show_media = true;
+        cfg.island.agent_enabled = true;
+
+        let mut state = with_media();
+        state.config = Arc::new(cfg);
+        assert_eq!(state.island_presentation(), IslandPresentation::MediaOnly);
+
+        for agent_state in [
+            AgentWorkState::Working,
+            AgentWorkState::Completed,
+            AgentWorkState::Stopped,
+            AgentWorkState::WaitingApproval,
+            AgentWorkState::Error,
+        ] {
+            state.agents = Arc::new(AgentSnapshot {
+                tasks: vec![AgentTask {
+                    id: "agy:1".into(),
+                    source: AgentSource::Antigravity,
+                    label: "Antigravity".into(),
+                    title: "winbeautify".into(),
+                    detail: String::new(),
+                    state: agent_state,
+                    updated_at_ms: 1000,
+                    hwnd_raw: 0,
+                    pid: 0,
+                }],
+            });
+            assert_eq!(
+                state.island_presentation(),
+                IslandPresentation::MediaWithAgentSplit,
+                "active media must remain visible in split mode across agent state {agent_state:?}"
+            );
+            assert_eq!(
+                state.island_collapsed_text(),
+                Some("夜航西飞 - WinBeautify".to_string()),
+                "media collapsed text must not be replaced by agent status for {agent_state:?}"
+            );
+        }
+
+        // Without media, agent alerts still present as standalone AgentBanner.
+        state.media = Arc::new(MediaSnapshot::default());
+        assert_eq!(state.island_presentation(), IslandPresentation::AgentBanner);
     }
 }

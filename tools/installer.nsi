@@ -12,7 +12,7 @@ RequestExecutionLevel user
 !include "x64.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.3.1"
+  !define VERSION "0.3.2"
 !endif
 !ifndef BINARY_DIR
   !define BINARY_DIR "..\target\release"

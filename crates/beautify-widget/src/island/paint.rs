@@ -372,8 +372,8 @@ impl IslandPainter {
         };
 
         let follow_bg = state.config.island.agent_bg_follow_state;
-        // Media Dynamic Island background is ALWAYS pure black `#000000`; only standalone/takeover
-        // Agent island or the detached right-side Agent split pill changes fill with status.
+        // Media Dynamic Island background is ALWAYS pure black `#000000`; only the
+        // standalone Agent island or detached right-side Agent split pill tints with status.
         let (shell_bg, shell_rim, banner_text_override) =
             if presentation == IslandPresentation::AgentBanner {
                 if let Some(primary) = state.agents.primary() {
@@ -2889,5 +2889,100 @@ mod tests {
                 },
             )
             .expect("settled detached dual island render ok");
+    }
+
+    #[test]
+    fn media_island_keeps_artwork_and_lyric_when_agent_becomes_completed_or_waiting() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let mut cfg = beautify_core::Config::default();
+        cfg.media.enabled = true;
+        cfg.media.show_spectrum = true;
+        cfg.island.enabled = true;
+        cfg.island.show_media = true;
+        cfg.island.agent_enabled = true;
+        cfg.island.agent_bg_follow_state = true;
+
+        let mut state = WidgetState::new(cfg.clone());
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            title: "夜航西飞".into(),
+            artist: "WinBeautify".into(),
+            status: PlaybackStatus::Playing,
+            artwork: Some(tiny_artwork_bmp()),
+            ..Default::default()
+        });
+        state.agents = Arc::new(beautify_core::model::AgentSnapshot {
+            tasks: vec![AgentTask {
+                id: "agy:done".into(),
+                source: AgentSource::Antigravity,
+                label: "Antigravity".into(),
+                title: "winbeautify".into(),
+                detail: String::new(),
+                state: AgentWorkState::Completed,
+                updated_at_ms: 1000,
+                hwnd_raw: 0,
+                pid: 0,
+            }],
+        });
+
+        assert_eq!(state.island_presentation(), IslandPresentation::MediaWithAgentSplit);
+
+        let metrics = layout::island_metrics(&cfg, 96);
+        let size = layout::window_size(&cfg, &metrics);
+        let win = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let mut painter = IslandPainter::new().expect("painter init");
+        let chips = state.island_agent_chips();
+        let specs = painter.measure_chip_specs(&chips, &metrics);
+        let split_w = layout::collapsed_agent_chips_width(&specs, &metrics);
+        let card_h = layout::expanded_card_height(true, 1, &metrics);
+        let pill_w = 210.0;
+        let (media_shell, _, badge) =
+            layout::morphed_shell_with_split(win, pill_w, split_w, 0.0, card_h, &metrics);
+        let badge = badge.expect("split badge present when media plays with completed agent");
+        let col = layout::collapsed_layout(media_shell, true, &metrics);
+
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.8; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: pill_w,
+                    split_width: split_w,
+                    split_sep: 1.0,
+                    split_agents: None,
+                    expand_t: 0.0,
+                    position_ms: 0,
+                    pulse: 0.5,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    // Left media capsule must render album cover artwork pixels.
+                    let cx = col.cover.center_x().round() as usize;
+                    let cy = col.cover.center_y().round() as usize;
+                    let ci = cy * stride + cx * 4;
+                    assert!(
+                        pixels[ci] > 100 && pixels[ci + 3] == 255,
+                        "media cover art must remain visible in left capsule, got bgra={:?}",
+                        &pixels[ci..ci + 4]
+                    );
+                    // Right split agent capsule must remain visible and tinted emerald for Completed.
+                    let ax = badge.center_x().round() as usize;
+                    let ay = (badge.top + 3.0).round() as usize;
+                    let ai = ay * stride + ax * 4;
+                    assert!(
+                        pixels[ai + 1] > pixels[ai + 2] && pixels[ai + 3] == 255,
+                        "right split agent badge must render Completed emerald tint, got bgra={:?}",
+                        &pixels[ai..ai + 4]
+                    );
+                    Ok(())
+                },
+            )
+            .expect("media + completed agent split render ok");
     }
 }
