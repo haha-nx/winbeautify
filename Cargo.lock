@@ -47,8 +47,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "beautify-agent"
+version = "0.3.1"
+dependencies = [
+ "beautify-core",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "beautify-audio"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "parking_lot",
@@ -59,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-clipboard"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "parking_lot",
@@ -71,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "parking_lot",
  "serde",
@@ -84,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-flyout"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "beautify-ui",
@@ -94,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-media"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "parking_lot",
@@ -107,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-settings"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "beautify-ui",
@@ -119,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-snip"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-clipboard",
  "beautify-core",
@@ -129,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-taskbar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "beautify-taskbar-tap",
@@ -140,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-taskbar-tap"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "windows",
  "windows-core",
@@ -149,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-toast"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "beautify-ui",
@@ -159,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-todo"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "parking_lot",
@@ -172,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "tracing",
@@ -183,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-update"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "sha2",
@@ -193,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "beautify-widget"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "beautify-core",
  "beautify-taskbar",
@@ -1798,8 +1811,9 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "winbeautify"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "beautify-agent",
  "beautify-audio",
  "beautify-clipboard",
  "beautify-core",

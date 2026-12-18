@@ -57,7 +57,7 @@ impl Options {
     fn from_config(cfg: &Config) -> Self {
         Self {
             enabled: cfg.media.enabled,
-            show_lyrics: cfg.media.island_mode
+            show_lyrics: cfg.media_uses_island()
                 || cfg.media.slot_mode == beautify_core::config::MediaSlotMode::Lyrics,
             show_spectrum: cfg.media.show_spectrum,
             provider: cfg.media.lyric_provider,
@@ -328,7 +328,7 @@ impl Module for MediaModule {
     }
 
     fn is_enabled(&self, config: &Config) -> bool {
-        config.widget.enabled && config.media.enabled
+        config.media.enabled && (config.widget.enabled || config.media_uses_island())
     }
 
     fn start(&self, ctx: ModuleContext) -> ModuleResult {
@@ -881,12 +881,17 @@ mod tests {
     }
 
     #[test]
-    fn widget_master_switch_gates_media_module() {
+    fn widget_master_switch_gates_media_module_unless_island_takes_over() {
         let m = MediaModule::new();
         let mut cfg = Config::default();
         cfg.widget.enabled = false;
         cfg.media.enabled = true;
+        cfg.island.enabled = false;
         assert!(!m.is_enabled(&cfg));
+        cfg.island.enabled = true;
+        cfg.island.show_media = true;
+        assert!(m.is_enabled(&cfg));
+        cfg.island.enabled = false;
         cfg.widget.enabled = true;
         assert!(m.is_enabled(&cfg));
     }

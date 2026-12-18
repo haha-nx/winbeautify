@@ -5,10 +5,29 @@
 //! lock and cloned only for the fields that are cheap to clone.
 
 use beautify_core::config::{Config, MediaSlotMode};
-use beautify_core::model::{Lyrics, MediaSnapshot, SpectrumFrame};
+use beautify_core::model::{
+    AgentSnapshot, AgentSource, AgentTask, AgentWorkState, Lyrics, MediaSnapshot, SpectrumFrame,
+};
 use std::sync::Arc;
 
 use crate::layout::{Content, Hit, Limits, Metrics};
+
+/// High-level presentation mode for the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandPresentation {
+    Hidden,
+    MediaOnly,
+    MediaWithAgentSplit,
+    AgentBanner,
+}
+
+/// Collapsed Dynamic Island chip representing one `(AI tool, work state)` group.
+#[derive(Debug, Clone)]
+pub struct AgentChip<'a> {
+    pub task: &'a AgentTask,
+    pub label: String,
+    pub count: usize,
+}
 
 /// Everything the widget draws from.
 #[derive(Clone)]
@@ -18,6 +37,8 @@ pub struct WidgetState {
     pub lyrics: Arc<Lyrics>,
     pub lyric_index: Option<usize>,
     pub spectrum: Arc<SpectrumFrame>,
+    /// Tracked AI coding agent sessions displayed in Dynamic Island.
+    pub agents: Arc<AgentSnapshot>,
     /// Open task count, for the launcher badge.
     pub open_tasks: i64,
     pub hover: Option<Hit>,
@@ -35,6 +56,7 @@ impl WidgetState {
             lyrics: Arc::new(Lyrics::default()),
             lyric_index: None,
             spectrum: Arc::new(SpectrumFrame::default()),
+            agents: Arc::new(AgentSnapshot::default()),
             open_tasks: 0,
             hover: None,
             flyout_open: false,
@@ -49,10 +71,10 @@ impl WidgetState {
     /// Which parts of the bar are laid out at all.
     pub fn content(&self) -> Content {
         let cfg = &self.config;
-        let in_component_mode = !cfg.media.island_mode;
+        let in_component_mode = !cfg.media_uses_island();
         Content {
-            show_launcher: cfg.todo.enabled || cfg.clipboard.enabled,
-            audio: in_component_mode && self.has_audio(),
+            show_launcher: cfg.widget.enabled && (cfg.todo.enabled || cfg.clipboard.enabled),
+            audio: cfg.widget.enabled && in_component_mode && self.has_audio(),
             show_spectrum: cfg.media.enabled && cfg.media.show_spectrum,
             show_lyrics: cfg.media.enabled && cfg.media.slot_mode == MediaSlotMode::Lyrics,
             show_controls: cfg.media.enabled && cfg.media.slot_mode == MediaSlotMode::Controls,
@@ -63,7 +85,7 @@ impl WidgetState {
 
     pub fn has_audio(&self) -> bool {
         self.config.media.enabled
-            && !self.config.media.island_mode
+            && !self.config.media_uses_island()
             && (self.media.has_session
                 || (self.lyric_width_preview
                     && self.config.media.slot_mode == MediaSlotMode::Lyrics))
@@ -130,6 +152,100 @@ impl WidgetState {
         self.media.status == beautify_core::model::PlaybackStatus::Playing
     }
 
+    /// Whether the Dynamic Island currently has an active media session or lyric-width preview.
+    pub fn island_has_media(&self) -> bool {
+        self.config.media_uses_island()
+            && self.config.media.enabled
+            && (self.media.has_session || self.lyric_width_preview)
+    }
+
+    /// Whether the Dynamic Island currently has at least one visible agent task.
+    pub fn island_has_agents(&self) -> bool {
+        self.config.island.enabled
+            && self.config.island.agent_enabled
+            && !self.agents.tasks.is_empty()
+    }
+
+    /// Presentation mode for the Dynamic Island coordinating music and AI agent alerts.
+    pub fn island_presentation(&self) -> IslandPresentation {
+        if !self.config.island.enabled {
+            return IslandPresentation::Hidden;
+        }
+        let media = self.island_has_media();
+        let agent = self.island_has_agents();
+        match (media, agent) {
+            (false, false) => IslandPresentation::Hidden,
+            (true, false) => IslandPresentation::MediaOnly,
+            (false, true) => IslandPresentation::AgentBanner,
+            (true, true) => {
+                if self.lyric_width_preview {
+                    return IslandPresentation::MediaWithAgentSplit;
+                }
+                let urgent = self
+                    .agents
+                    .primary()
+                    .is_some_and(|t| t.state != AgentWorkState::Working);
+                if urgent {
+                    IslandPresentation::AgentBanner
+                } else {
+                    IslandPresentation::MediaWithAgentSplit
+                }
+            }
+        }
+    }
+
+    /// Concise status line for collapsed Agent banner capsules.
+    pub fn island_agent_banner_text(&self) -> Option<String> {
+        let primary = self.agents.primary()?;
+        Some(agent_state_tag(primary.state).to_string())
+    }
+
+    /// Text currently displayed inside the primary Dynamic Island capsule slot.
+    pub fn island_collapsed_text(&self) -> Option<String> {
+        match self.island_presentation() {
+            IslandPresentation::AgentBanner => self.island_agent_banner_text(),
+            IslandPresentation::MediaOnly | IslandPresentation::MediaWithAgentSplit => {
+                self.island_pill_line()
+            }
+            IslandPresentation::Hidden => None,
+        }
+    }
+
+    /// Up to 3 visible grouped agent status chips (`[RealIcon] + 状态文字 [+ 数量]`)
+    /// for collapsed display. Tasks sharing the same AI tool and work state merge
+    /// into one chip with a task count badge; differing states remain separate chips.
+    pub fn island_agent_chips(&self) -> Vec<AgentChip<'_>> {
+        if !self.island_has_agents() {
+            return Vec::new();
+        }
+        self.island_agent_chips_for(&self.agents)
+    }
+
+    /// Group an explicit [`AgentSnapshot`] into collapsed chips (used for live state
+    /// and transitional liquid-merge snapshots).
+    pub fn island_agent_chips_for<'a>(&self, agents: &'a AgentSnapshot) -> Vec<AgentChip<'a>> {
+        let mut groups: Vec<AgentChip<'_>> = Vec::new();
+        for task in &agents.tasks {
+            let custom_key = (task.source == AgentSource::Custom)
+                .then(|| task.label.trim().to_ascii_lowercase());
+            if let Some(existing) = groups.iter_mut().find(|g| {
+                g.task.source == task.source
+                    && g.task.state == task.state
+                    && (task.source != AgentSource::Custom
+                        || Some(g.task.label.trim().to_ascii_lowercase()) == custom_key)
+            }) {
+                existing.count += 1;
+            } else if groups.len() < 3 {
+                groups.push(AgentChip {
+                    task,
+                    label: agent_state_tag(task.state).to_string(),
+                    count: 1,
+                });
+            }
+        }
+        groups
+    }
+
     /// Spectrum bands, padded or truncated to the fixed band count.
     pub fn spectrum_bars(&self) -> Vec<f32> {
         let mut bands = self.spectrum.bands.clone();
@@ -137,6 +253,18 @@ impl WidgetState {
         bands.truncate(crate::layout::SPECTRUM_BARS);
         bands
     }
+}
+
+/// Compact localized tag for an [`AgentWorkState`].
+pub fn agent_state_tag(state: AgentWorkState) -> &'static str {
+    state.label()
+}
+
+/// Compact status labels used inside Dynamic Island capsules (`[Real Icon] + 状态文字`):
+/// always shows concise state text (`运行中`, `已完成`, `失败`, `待确认`, `已停止`)
+/// regardless of whether 1 or multiple agents are shown.
+pub fn agent_chip_label(task: &AgentTask, _chip_count: usize) -> String {
+    agent_state_tag(task.state).to_string()
 }
 
 #[cfg(test)]
@@ -295,5 +423,87 @@ mod tests {
             theme.foreground.a > 0.9,
             "the glyphs are still there: they are the whole bar"
         );
+    }
+
+    #[test]
+    fn single_and_multi_agent_chips_both_use_only_state_label() {
+        use beautify_core::model::{AgentSnapshot, AgentSource};
+
+        let mut cfg = Config::default();
+        cfg.island.enabled = true;
+        cfg.island.agent_enabled = true;
+        let mut state = WidgetState::new(cfg);
+        state.agents = Arc::new(AgentSnapshot {
+            tasks: vec![AgentTask {
+                id: "agy:1".into(),
+                source: AgentSource::Antigravity,
+                label: "Antigravity".into(),
+                title: "winbeautify".into(),
+                detail: String::new(),
+                state: AgentWorkState::Working,
+                updated_at_ms: 1000,
+                hwnd_raw: 0,
+                pid: 0,
+            }],
+        });
+        assert_eq!(state.island_agent_banner_text().as_deref(), Some("运行中"));
+        let chips = state.island_agent_chips();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].label, "运行中");
+        assert_eq!(chips[0].count, 1);
+    }
+
+    #[test]
+    fn same_tool_merges_only_when_work_state_matches() {
+        let mut cfg = Config::default();
+        cfg.island.enabled = true;
+        cfg.island.agent_enabled = true;
+        let mut state = WidgetState::new(cfg);
+        state.agents = Arc::new(AgentSnapshot {
+            tasks: vec![
+                AgentTask {
+                    id: "agy:1".into(),
+                    source: AgentSource::Antigravity,
+                    label: "Antigravity".into(),
+                    title: "Repo A".into(),
+                    detail: String::new(),
+                    state: AgentWorkState::Working,
+                    updated_at_ms: 2000,
+                    hwnd_raw: 0,
+                    pid: 0,
+                },
+                AgentTask {
+                    id: "agy:2".into(),
+                    source: AgentSource::Antigravity,
+                    label: "Antigravity".into(),
+                    title: "Repo B".into(),
+                    detail: String::new(),
+                    state: AgentWorkState::Working,
+                    updated_at_ms: 1900,
+                    hwnd_raw: 0,
+                    pid: 0,
+                },
+                AgentTask {
+                    id: "agy:3".into(),
+                    source: AgentSource::Antigravity,
+                    label: "Antigravity".into(),
+                    title: "Repo C".into(),
+                    detail: String::new(),
+                    state: AgentWorkState::Completed,
+                    updated_at_ms: 1800,
+                    hwnd_raw: 0,
+                    pid: 0,
+                },
+            ],
+        });
+
+        let chips = state.island_agent_chips();
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].task.source, AgentSource::Antigravity);
+        assert_eq!(chips[0].label, "运行中");
+        assert_eq!(chips[0].count, 2);
+        assert_eq!(chips[1].task.source, AgentSource::Antigravity);
+        assert_eq!(chips[1].label, "已完成");
+        assert_eq!(chips[1].count, 1);
     }
 }

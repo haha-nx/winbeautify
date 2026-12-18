@@ -15,11 +15,12 @@ members = [
     "crates/beautify-widget",
     "crates/beautify-toast",
     "crates/beautify-update",
+    "crates/beautify-agent",
     "app",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -41,6 +42,7 @@ beautify-audio = { path = "crates/beautify-audio" }
 beautify-ui = { path = "crates/beautify-ui" }
 beautify-toast = { path = "crates/beautify-toast" }
 beautify-update = { path = "crates/beautify-update" }
+beautify-agent = { path = "crates/beautify-agent" }
 
 windows = "0.62"
 # Direct2D takes windows_numerics::Vector2 / Matrix3x2 for points and

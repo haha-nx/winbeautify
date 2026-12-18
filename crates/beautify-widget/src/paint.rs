@@ -898,7 +898,7 @@ pub(crate) fn draw_spectrum_gradient(
     start: Rgba,
     end: Rgba,
     metrics: &Metrics,
-    style: beautify_core::config::SpectrumStyle,
+    _style: beautify_core::config::SpectrumStyle,
 ) {
     let count = bands.len();
     if count == 0 || area.width() < 2.0 || area.height() < 2.0 {
@@ -917,22 +917,17 @@ pub(crate) fn draw_spectrum_gradient(
             start.r + (end.r - start.r) * t,
             start.g + (end.g - start.g) * t,
             start.b + (end.b - start.b) * t,
-            1.0,
+            start.a + (end.a - start.a) * t,
         );
         let left = area.left + index as f32 * (bar + gap);
         let height = bar + level * travel;
-        let rect = match style {
-            beautify_core::config::SpectrumStyle::Bars => {
-                Rect::new(left, area.bottom - height, left + bar, area.bottom)
-            }
-            beautify_core::config::SpectrumStyle::Bounce => Rect::new(
-                left,
-                middle - height * 0.5,
-                left + bar,
-                middle + height * 0.5,
-            ),
-        };
-        canvas::set_brush(brush, color.with_alpha(0.26 + level * 0.74));
+        let rect = Rect::new(
+            left,
+            middle - height * 0.5,
+            left + bar,
+            middle + height * 0.5,
+        );
+        canvas::set_brush(brush, color.with_alpha(color.a * (0.26 + level * 0.74)));
         unsafe { target.FillRoundedRectangle(&canvas::rounded(rect, radius), brush) };
     }
 }

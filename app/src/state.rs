@@ -11,6 +11,7 @@ use beautify_core::event::EventBus;
 use beautify_core::model::{FlyoutTab, TaskbarState};
 use beautify_core::{ModuleContext, Registry};
 use beautify_media::MediaModule;
+use beautify_agent::AgentModule;
 use beautify_taskbar::TaskbarModule;
 use beautify_toast::Toast;
 use beautify_todo::TodoModule;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub todo: Arc<TodoModule>,
     /// Native (Direct2D) widget bar. Inert when the webview renderer is selected.
     pub widget: Arc<WidgetModule>,
+    pub agent: Arc<AgentModule>,
 
     /// Which flyout tab the launcher reopens.
     pub flyout_tab: RwLock<FlyoutTab>,
@@ -95,6 +97,7 @@ impl AppState {
         let clipboard = Arc::new(ClipboardModule::new());
         let todo = Arc::new(TodoModule::new());
         let widget = Arc::new(WidgetModule::new());
+        let agent = Arc::new(AgentModule::new());
 
         let mut registry = Registry::new();
         registry
@@ -102,7 +105,8 @@ impl AppState {
             .register(Arc::clone(&clipboard) as Arc<dyn beautify_core::Module>)
             .register(Arc::clone(&todo) as Arc<dyn beautify_core::Module>)
             .register(Arc::clone(&media) as Arc<dyn beautify_core::Module>)
-            .register(Arc::clone(&widget) as Arc<dyn beautify_core::Module>);
+            .register(Arc::clone(&widget) as Arc<dyn beautify_core::Module>)
+            .register(Arc::clone(&agent) as Arc<dyn beautify_core::Module>);
 
         Arc::new(Self {
             bus,
@@ -113,6 +117,7 @@ impl AppState {
             clipboard,
             todo,
             widget,
+            agent,
             flyout_tab: RwLock::new(FlyoutTab::Todo),
             widget_width: AtomicI32::new(0),
             taskbar_state: RwLock::new(TaskbarState::default()),

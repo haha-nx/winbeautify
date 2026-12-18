@@ -10,10 +10,10 @@ use crate::layout::{self, Metrics, Rect, Transport};
 pub const ISLAND_BASE_SCALE: f32 = 0.80;
 
 /// Effective pixel metrics for the Dynamic Island, driven independently by
-/// `media.island_scale` rather than the taskbar widget's `widget.scale`.
+/// `island.scale` rather than the taskbar widget's `widget.scale`.
 pub fn island_metrics(cfg: &Config, dpi: u32) -> Metrics {
-    let user = if cfg.media.island_scale.is_finite() {
-        cfg.media.island_scale.clamp(0.6, 1.8)
+    let user = if cfg.island.scale.is_finite() {
+        cfg.island.scale.clamp(0.6, 1.8)
     } else {
         1.0
     };
@@ -21,20 +21,44 @@ pub fn island_metrics(cfg: &Config, dpi: u32) -> Metrics {
 }
 
 /// Outer shadow/AA margin around the island inside the layered surface.
-pub const WINDOW_INSET: f32 = 4.0;
+pub const WINDOW_INSET: f32 = 5.5;
+/// Total duration of the two-stage spring entrance choreography (cover/icon bloom -> stretch).
+pub const ENTER_DURATION_SECS: f32 = 0.50;
 /// Collapsed capsule height in 96-DPI design pixels at `1.0x` design units.
-pub const PILL_HEIGHT: f32 = 34.0;
+pub const PILL_HEIGHT: f32 = 30.0;
 /// Unified element height shared by collapsed cover, lyric slot, and spectrum.
-pub const PILL_COVER_SIZE: f32 = 22.0;
-pub const PILL_COVER_LEFT_PAD: f32 = 6.0;
-pub const PILL_RIGHT_PAD: f32 = 10.0;
-pub const PILL_GAP: f32 = 8.0;
+pub const PILL_COVER_SIZE: f32 = 18.0;
+pub const PILL_COVER_LEFT_PAD: f32 = 7.0;
+pub const PILL_RIGHT_PAD: f32 = 9.0;
+pub const PILL_GAP: f32 = 7.0;
 pub const PILL_SLOT_MIN: f32 = 72.0;
 
-/// Enlarged corner radius multipliers so album artwork harmonises concentrically
-/// with the capsule silhouette instead of looking sharp.
-pub const PILL_COVER_RADIUS_RATIO: f32 = 0.36;
-pub const CARD_COVER_RADIUS_RATIO: f32 = 0.30;
+/// Detached secondary capsule shown beside the music pill when AI agents work.
+pub const SPLIT_GAP: f32 = 6.0;
+pub const SPLIT_BADGE_SIZE: f32 = 30.0;
+/// Maximum surface gap (`badge.left - shell.right` in 96-DPI design units) at which
+/// a concave metaball liquid meniscus bridge links the primary and split capsules.
+/// Strictly smaller than `SPLIT_GAP` so settled dual sub-islands separate cleanly.
+pub const BRIDGE_MAX_GAP: f32 = 4.8;
+
+/// Collapsed multi-agent chip strip metrics.
+pub const CHIP_GAP: f32 = 5.0;
+pub const CHIP_SEP_GAP: f32 = 12.0;
+pub const CHIP_COUNT_H: f32 = 16.0;
+pub const CHIP_COUNT_GAP: f32 = 4.0;
+pub const CHIP_COUNT_PX: f32 = 10.5;
+
+/// Expanded card AI agent task rows.
+pub const AGENT_ROW_H: f32 = 30.0;
+pub const AGENT_ROW_GAP: f32 = 6.0;
+pub const AGENT_MAX_ROWS_WITH_MEDIA: usize = 3;
+pub const AGENT_MAX_ROWS_SOLO: usize = 4;
+pub const AGENT_SOLO_HEADER_H: f32 = 26.0;
+
+/// Enlarged rounded-square corner ratios (squircle silhouette, intentionally < 0.50
+/// circle) keeping covers & agent icons safely inset from the capsule rim.
+pub const PILL_COVER_RADIUS_RATIO: f32 = 0.38;
+pub const CARD_COVER_RADIUS_RATIO: f32 = 0.36;
 
 /// Expanded card geometry in 96-DPI design units (scaled by `island_metrics`).
 pub const CARD_WIDTH: f32 = 384.0;
@@ -56,10 +80,13 @@ pub const CTRL_TOGGLE_W: f32 = 46.0;
 pub const CTRL_H: f32 = 30.0;
 pub const CTRL_GAP: f32 = 18.0;
 
-pub const PILL_LYRIC_PX: f32 = 19.5;
+pub const PILL_LYRIC_PX: f32 = 16.5;
 pub const CARD_LINE1_PX: f32 = 16.5;
 pub const CARD_LINE2_PX: f32 = 13.0;
 pub const CARD_TIME_PX: f32 = 10.5;
+pub const AGENT_SOLO_HEADER_PX: f32 = 14.0;
+pub const AGENT_ROW_TITLE_PX: f32 = 13.0;
+pub const AGENT_ROW_META_PX: f32 = 11.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandHit {
@@ -68,6 +95,8 @@ pub enum IslandHit {
     Progress,
     Transport(Transport),
     CardBody,
+    AgentBadge,
+    AgentItem(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,8 +131,99 @@ pub struct ExpandedLayout {
     pub next: Rect,
 }
 
+/// Two-stage elastic entrance choreography state computed at `elapsed_secs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntranceFrame {
+    pub scale: f32,
+    pub offset_y: f32,
+    pub shell_alpha: f32,
+    pub stretch: f32,
+    pub content_reveal: f32,
+    pub split_reveal: f32,
+    pub settled: bool,
+}
+
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0;
+    if span <= 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Damped spring starting at `start` (`t=0`), overshooting slightly past `1.0`,
+/// and smoothly settling to exact `1.0` at `t=1`.
+fn damped_spring(t: f32, start: f32, decay: f32, freq: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return start;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let raw = 1.0 - (1.0 - start) * (-decay * t).exp() * (freq * t).cos();
+    let tail = smoothstep(0.82, 1.0, t);
+    raw + (1.0 - raw) * tail
+}
+
+/// Stage-1 tight capsule width cradling only the album cover or first AI tool icon.
+pub fn seed_pill_width(metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    (PILL_COVER_SIZE * s + 2.0 * PILL_COVER_LEFT_PAD * s).max(PILL_HEIGHT * s)
+}
+
+/// Compute the lively two-stage spring entrance at `elapsed_secs`:
+/// - `0.00s..0.11s`: Cover / AI tool icon blooms in at `seed_pill_width` with spring scale & drop.
+/// - `0.11s..0.50s`: Capsule stretches with subtle elastic overshoot, revealing text, badges,
+///   spectrum bars, and split agent pill.
+pub fn entrance_frame(elapsed_secs: f32, metrics: &Metrics) -> EntranceFrame {
+    let sec = elapsed_secs.max(0.0);
+    if sec >= ENTER_DURATION_SECS {
+        return EntranceFrame {
+            scale: 1.0,
+            offset_y: 0.0,
+            shell_alpha: 1.0,
+            stretch: 1.0,
+            content_reveal: 1.0,
+            split_reveal: 1.0,
+            settled: true,
+        };
+    }
+    let t_alpha = (sec / 0.10).clamp(0.0, 1.0);
+    let shell_alpha = ease_out_cubic(t_alpha);
+
+    let t1 = (sec / 0.24).clamp(0.0, 1.0);
+    let scale = damped_spring(t1, 0.45, 7.5, 10.5);
+    let offset_y = -4.5 * metrics.scale * (1.0 - ease_out_cubic(t1));
+
+    let t2 = ((sec - 0.11) / (ENTER_DURATION_SECS - 0.11)).clamp(0.0, 1.0);
+    let stretch = if t2 <= 0.0 {
+        0.0
+    } else {
+        damped_spring(t2, 0.0, 5.6, 6.04)
+    };
+    let content_reveal = smoothstep(0.10, 0.74, t2);
+    let split_reveal = smoothstep(0.28, 0.92, t2);
+
+    EntranceFrame {
+        scale,
+        offset_y,
+        shell_alpha,
+        stretch,
+        content_reveal,
+        split_reveal,
+        settled: false,
+    }
 }
 
 pub fn inset(metrics: &Metrics) -> f32 {
@@ -120,6 +240,16 @@ pub fn collapsed_width(
     text_width: f32,
     preview_width: bool,
 ) -> f32 {
+    collapsed_width_for(cfg, metrics, text_width, preview_width, cfg.media.show_spectrum)
+}
+
+pub fn collapsed_width_for(
+    cfg: &Config,
+    metrics: &Metrics,
+    text_width: f32,
+    preview_width: bool,
+    show_spectrum: bool,
+) -> f32 {
     let s = metrics.scale;
     let cover = PILL_COVER_SIZE * s;
     let gap = PILL_GAP * s;
@@ -131,35 +261,270 @@ pub fn collapsed_width(
     } else {
         text_width.clamp(PILL_SLOT_MIN * s, slot_max)
     };
-    let spec_w = collapsed_spectrum_width(cfg.media.show_spectrum, metrics);
+    let spec_w = collapsed_spectrum_width(show_spectrum, metrics);
     let spec_part = if spec_w > 0.0 { gap + spec_w } else { 0.0 };
     left_pad + cover + gap + slot_w + spec_part + right_pad
 }
 
 pub fn max_collapsed_width(cfg: &Config, metrics: &Metrics) -> f32 {
-    collapsed_width(cfg, metrics, f32::MAX, true)
+    collapsed_width_for(cfg, metrics, f32::MAX, true, true)
 }
 
-/// Fixed backing layered window size covering both collapsed (up to max lyric width)
+pub fn visible_agent_rows(has_media: bool, agent_count: usize) -> usize {
+    let cap = if has_media {
+        AGENT_MAX_ROWS_WITH_MEDIA
+    } else {
+        AGENT_MAX_ROWS_SOLO
+    };
+    agent_count.min(cap)
+}
+
+pub fn expanded_card_height(has_media: bool, agent_count: usize, metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    let rows = visible_agent_rows(has_media, agent_count);
+    let rows_h = if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * AGENT_ROW_H * s + (rows - 1) as f32 * AGENT_ROW_GAP * s
+    };
+    if has_media {
+        let sep = if rows > 0 { 10.0 * s } else { 0.0 };
+        CARD_HEIGHT * s + sep + rows_h
+    } else {
+        let rows = rows.max(1);
+        let rows_h = rows as f32 * AGENT_ROW_H * s + (rows - 1) as f32 * AGENT_ROW_GAP * s;
+        (CARD_PAD * 2.0 + AGENT_SOLO_HEADER_H + 8.0) * s + rows_h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AgentChipSpec {
+    pub text_w: f32,
+    pub count_w: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AgentChipSlot {
+    pub icon: Rect,
+    pub text: Rect,
+    pub count_badge: Option<Rect>,
+}
+
+pub fn count_badge_width(count: usize, count_text_w: f32, metrics: &Metrics) -> f32 {
+    if count <= 1 {
+        return 0.0;
+    }
+    let s = metrics.scale;
+    let h = CHIP_COUNT_H * s;
+    (count_text_w + 7.0 * s).max(h)
+}
+
+pub fn collapsed_agent_chips_width(specs: &[AgentChipSpec], metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    let k = specs.len().min(3);
+    if k == 0 {
+        return PILL_SLOT_MIN * s;
+    }
+    let icon_d = PILL_COVER_SIZE * s;
+    let chip_gap = CHIP_GAP * s;
+    let count_gap = CHIP_COUNT_GAP * s;
+    let sep_gap = CHIP_SEP_GAP * s;
+    let sum_chips: f32 = specs
+        .iter()
+        .take(k)
+        .map(|spec| {
+            let badge_part = if spec.count_w > 0.0 {
+                count_gap + spec.count_w
+            } else {
+                0.0
+            };
+            icon_d + chip_gap + spec.text_w + badge_part
+        })
+        .sum();
+    let raw = PILL_COVER_LEFT_PAD * s
+        + sum_chips
+        + (k.saturating_sub(1) as f32) * sep_gap
+        + PILL_RIGHT_PAD * s;
+    raw.min(CARD_WIDTH * s)
+}
+
+/// Lay out `(icon, text, count_badge)` slots for 1..=3 grouped agents inside
+/// the collapsed capsule, keeping count badges unsqueezed alongside status labels.
+pub fn collapsed_agent_chips_layout(
+    shell: Rect,
+    specs: &[AgentChipSpec],
+    metrics: &Metrics,
+) -> Vec<AgentChipSlot> {
+    let s = metrics.scale;
+    let k = specs.len().min(3);
+    if k == 0 {
+        return Vec::new();
+    }
+    let icon_d = PILL_COVER_SIZE * s;
+    let chip_gap = CHIP_GAP * s;
+    let count_gap = CHIP_COUNT_GAP * s;
+    let sep_gap = CHIP_SEP_GAP * s;
+    let left_pad = PILL_COVER_LEFT_PAD * s;
+    let right_pad = PILL_RIGHT_PAD * s;
+    let badge_h = CHIP_COUNT_H * s;
+
+    let badge_sum: f32 = specs
+        .iter()
+        .take(k)
+        .map(|sp| if sp.count_w > 0.0 { count_gap + sp.count_w } else { 0.0 })
+        .sum();
+    let fixed = left_pad
+        + right_pad
+        + k as f32 * (icon_d + chip_gap)
+        + badge_sum
+        + (k.saturating_sub(1) as f32) * sep_gap;
+    let avail_text = (shell.width() - fixed).max(k as f32 * 16.0 * s);
+    let desired_total: f32 = specs.iter().take(k).map(|sp| sp.text_w.max(12.0 * s)).sum();
+    let ratio = if desired_total > avail_text && desired_total > 0.0 {
+        avail_text / desired_total
+    } else {
+        1.0
+    };
+
+    let cy = shell.center_y();
+    let mut x = shell.left + left_pad;
+    let mut out = Vec::with_capacity(k);
+    for spec in specs.iter().take(k) {
+        let icon = Rect::new(x, cy - icon_d * 0.5, x + icon_d, cy + icon_d * 0.5);
+        x = icon.right + chip_gap;
+        let tw = (spec.text_w.max(12.0 * s) * ratio).max(8.0 * s);
+        let text = Rect::new(x, cy - icon_d * 0.5, x + tw, cy + icon_d * 0.5);
+        x = text.right;
+        let count_badge = if spec.count_w > 0.0 {
+            x += count_gap;
+            let b = Rect::new(x, cy - badge_h * 0.5, x + spec.count_w, cy + badge_h * 0.5);
+            x = b.right;
+            Some(b)
+        } else {
+            None
+        };
+        out.push(AgentChipSlot {
+            icon,
+            text,
+            count_badge,
+        });
+        x += sep_gap;
+    }
+    out
+}
+
+/// Fixed backing layered window size covering both collapsed (including multi-agent split chips)
 /// and expanded card shapes with zero runtime window resizes during animations.
 pub fn window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
+    let s = metrics.scale;
     let pad = 2.0 * inset(metrics);
-    let w = (CARD_WIDTH * metrics.scale).max(max_collapsed_width(cfg, metrics)) + pad;
-    let h = CARD_HEIGHT * metrics.scale + pad;
+    let max_split_w = 280.0 * s;
+    let split_extra = SPLIT_GAP * s + max_split_w;
+    let w = (CARD_WIDTH * s).max(max_collapsed_width(cfg, metrics) + split_extra) + pad;
+    let h = expanded_card_height(true, AGENT_MAX_ROWS_WITH_MEDIA, metrics) + pad;
     (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32)
 }
 
 /// Interpolated outer capsule geometry anchored horizontally centered at `window` top.
 pub fn morphed_shell(window: Rect, pill_width: f32, expand_t: f32, metrics: &Metrics) -> (Rect, f32) {
+    let (shell, radius, _) = morphed_shell_with_split(
+        window,
+        pill_width,
+        0.0,
+        expand_t,
+        CARD_HEIGHT * metrics.scale,
+        metrics,
+    );
+    (shell, radius)
+}
+
+/// Interpolated outer capsule plus optional detached/merging secondary capsule.
+///
+/// - `card_t` (`0.0..=1.0`): collapsed pill (`0`) vs expanded card (`1`).
+/// - `split_sep` (`0.0..=1.12`): merged inside primary pill (`0`) vs detached sub-island (`1`).
+pub fn morphed_shell_liquid(
+    window: Rect,
+    pill_width: f32,
+    split_badge_w: f32,
+    card_t: f32,
+    split_sep: f32,
+    card_height: f32,
+    metrics: &Metrics,
+) -> (Rect, f32, Option<Rect>) {
     let s = metrics.scale;
     let ins = inset(metrics);
-    let t = expand_t.clamp(0.0, 1.0);
+    let t = card_t.clamp(0.0, 1.0);
+    let sep = split_sep.clamp(0.0, 1.12);
     let w = lerp(pill_width, CARD_WIDTH * s, t);
-    let h = lerp(PILL_HEIGHT * s, CARD_HEIGHT * s, t);
+    let h = lerp(PILL_HEIGHT * s, card_height, t);
     let r = lerp(PILL_HEIGHT * s * 0.5, CARD_RADIUS * s, t);
+    let pill_h = PILL_HEIGHT * s;
+
+    let badge_w = if split_badge_w > 0.0 && sep > 0.002 && t < 0.08 {
+        lerp(pill_h, split_badge_w.max(pill_h), (sep * 1.18).clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
     let cx = window.center_x();
     let top = window.top + ins;
-    (Rect::new(cx - w * 0.5, top, cx + w * 0.5, top + h), r)
+    let shell = Rect::new(cx - w * 0.5, top, cx + w * 0.5, top + h);
+
+    let badge = if badge_w > 0.0 {
+        // Map `sep` so any split capsule width (`1..=3` chips) emerges into view smoothly,
+        // lingers visibly across `gap ∈ [-1*s .. BRIDGE_MAX_GAP*s]` for liquid meniscus drawing,
+        // and snaps off cleanly to `SPLIT_GAP * s` at rest (`sep = 1.0`).
+        let gap = if sep <= 0.44 {
+            let k = smoothstep(0.0, 0.44, sep);
+            lerp(-badge_w, -1.5 * s, k)
+        } else if sep <= 0.88 {
+            let k = (sep - 0.44) / 0.44;
+            lerp(-1.5 * s, BRIDGE_MAX_GAP * s, k)
+        } else {
+            let k = (sep - 0.88) / 0.12;
+            BRIDGE_MAX_GAP * s + (SPLIT_GAP - BRIDGE_MAX_GAP) * s * k
+        };
+        let b_left = shell.right + gap;
+        let cy = shell.top + pill_h * 0.5;
+        let d = SPLIT_BADGE_SIZE * s;
+        Some(Rect::new(b_left, cy - d * 0.5, b_left + badge_w, cy + d * 0.5))
+    } else {
+        None
+    };
+
+    let (shell, badge) = if let Some(b) = badge {
+        let protrusion = (b.right - shell.right).max(0.0);
+        let shift = 0.5 * protrusion * (1.0 - t);
+        let recentered_shell = Rect::new(
+            shell.left - shift,
+            shell.top,
+            shell.right - shift,
+            shell.bottom,
+        );
+        let recentered_badge = Rect::new(b.left - shift, b.top, b.right - shift, b.bottom);
+        (recentered_shell, Some(recentered_badge))
+    } else {
+        (shell, None)
+    };
+
+    (shell, r, badge)
+}
+
+/// Interpolated outer capsule plus optional detached secondary capsule (width `split_badge_w`)
+/// for 1..=3 active AI agent chips when music plays alongside running agents.
+pub fn morphed_shell_with_split(
+    window: Rect,
+    pill_width: f32,
+    split_badge_w: f32,
+    expand_t: f32,
+    card_height: f32,
+    metrics: &Metrics,
+) -> (Rect, f32, Option<Rect>) {
+    let sep = if expand_t < 0.38 {
+        1.0 - (expand_t / 0.38).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    morphed_shell_liquid(window, pill_width, split_badge_w, expand_t, sep, card_height, metrics)
 }
 
 pub fn collapsed_layout(shell: Rect, show_spectrum: bool, metrics: &Metrics) -> CollapsedLayout {
@@ -239,11 +604,11 @@ pub fn expanded_layout(
     } else {
         Rect::new(inner_right, cover.center_y(), inner_right, cover.center_y())
     };
-    let meta_left = cover.right + 12.0 * s;
+    let meta_left = cover.right + 10.0 * s;
     let meta_right = if show_spectrum {
         (spectrum.left - 10.0 * s).max(meta_left)
     } else {
-        inner_right.max(meta_left)
+        (inner_right - 10.0 * s).max(meta_left)
     };
     let line1 = Rect::new(
         meta_left,
@@ -332,6 +697,46 @@ pub fn expanded_layout(
     }
 }
 
+pub fn solo_agent_header_rect(shell: Rect, metrics: &Metrics) -> Rect {
+    let s = metrics.scale;
+    let pad = CARD_PAD * s;
+    Rect::new(
+        shell.left + pad,
+        shell.top + pad,
+        (shell.right - pad).max(shell.left + pad),
+        shell.top + pad + AGENT_SOLO_HEADER_H * s,
+    )
+}
+
+pub fn agent_rows_in_card(
+    shell: Rect,
+    has_media: bool,
+    agent_count: usize,
+    metrics: &Metrics,
+) -> Vec<Rect> {
+    let rows = visible_agent_rows(has_media, agent_count);
+    if rows == 0 {
+        return Vec::new();
+    }
+    let s = metrics.scale;
+    let pad = CARD_PAD * s;
+    let left = shell.left + pad;
+    let right = (shell.right - pad).max(left);
+    let start_y = if has_media {
+        shell.top + (CARD_HEIGHT - 4.0) * s
+    } else {
+        shell.top + (CARD_PAD + AGENT_SOLO_HEADER_H + 8.0) * s
+    };
+    let row_h = AGENT_ROW_H * s;
+    let gap = AGENT_ROW_GAP * s;
+    (0..rows)
+        .map(|i| {
+            let top = start_y + i as f32 * (row_h + gap);
+            Rect::new(left, top, right, top + row_h)
+        })
+        .collect()
+}
+
 pub fn hit_test(
     shell: Rect,
     expand_t: f32,
@@ -340,11 +745,47 @@ pub fn hit_test(
     y: f32,
     metrics: &Metrics,
 ) -> Option<IslandHit> {
+    hit_test_full(shell, None, expand_t, true, show_spectrum, 0, x, y, metrics)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_full(
+    shell: Rect,
+    badge: Option<Rect>,
+    expand_t: f32,
+    has_media: bool,
+    show_spectrum: bool,
+    agent_count: usize,
+    x: f32,
+    y: f32,
+    metrics: &Metrics,
+) -> Option<IslandHit> {
+    if expand_t < 0.5 {
+        if badge.is_some_and(|b| b.contains(x, y)) {
+            return Some(IslandHit::AgentBadge);
+        }
+        return if shell.contains(x, y) {
+            Some(IslandHit::Expand)
+        } else {
+            None
+        };
+    }
     if !shell.contains(x, y) {
         return None;
     }
-    if expand_t < 0.5 {
-        return Some(IslandHit::Expand);
+    for (idx, row) in agent_rows_in_card(shell, has_media, agent_count, metrics)
+        .into_iter()
+        .enumerate()
+    {
+        if row.contains(x, y) {
+            return Some(IslandHit::AgentItem(idx));
+        }
+    }
+    if !has_media {
+        if solo_agent_header_rect(shell, metrics).contains(x, y) {
+            return Some(IslandHit::Collapse);
+        }
+        return Some(IslandHit::CardBody);
     }
     let exp = expanded_layout(shell, show_spectrum, 0.0, metrics);
     if exp.previous.contains(x, y) {
@@ -402,11 +843,15 @@ mod tests {
         let mut cfg = Config::default();
         let m = island_metrics(&cfg, 96);
         assert!((m.scale - 0.80).abs() < 1e-4, "default island shrinks to 80% baseline");
+        assert!(
+            (PILL_LYRIC_PX - CARD_LINE1_PX).abs() < f32::EPSILON,
+            "collapsed pill lyric font size must match expanded card line1 size"
+        );
 
-        // Changing widget.scale must NOT alter Dynamic Island metrics; media.island_scale does.
+        // Changing widget.scale must NOT alter Dynamic Island metrics; island.scale does.
         cfg.widget.scale = 1.6;
         assert!((island_metrics(&cfg, 96).scale - 0.80).abs() < 1e-4);
-        cfg.media.island_scale = 1.25;
+        cfg.island.scale = 1.25;
         assert!((island_metrics(&cfg, 96).scale - 1.0).abs() < 1e-4);
 
         let (win_w, win_h) = window_size(&cfg, &m);
@@ -420,6 +865,75 @@ mod tests {
         assert!(collapsed.cover_radius < collapsed.cover.width() * 0.49);
         assert!((collapsed.cover.height() - collapsed.slot.height()).abs() < 0.01);
         assert!((collapsed.cover.height() - collapsed.spectrum.height()).abs() < 0.01);
+    }
+
+    #[test]
+    fn split_agent_badge_is_horizontally_balanced_and_hit_testable() {
+        let cfg = Config::default();
+        let m = island_metrics(&cfg, 96);
+        let (win_w, win_h) = window_size(&cfg, &m);
+        let win = Rect::new(0.0, 0.0, win_w as f32, win_h as f32);
+        let card_h = expanded_card_height(true, 2, &m);
+        let specs = [
+            AgentChipSpec {
+                text_w: 40.0 * m.scale,
+                count_w: count_badge_width(2, 7.0 * m.scale, &m),
+            },
+            AgentChipSpec {
+                text_w: 40.0 * m.scale,
+                count_w: 0.0,
+            },
+        ];
+        let badge_w = collapsed_agent_chips_width(&specs, &m);
+        let (shell, _, badge) = morphed_shell_with_split(win, 180.0, badge_w, 0.0, card_h, &m);
+        let badge = badge.expect("split badge present while collapsed");
+        let chips = collapsed_agent_chips_layout(badge, &specs, &m);
+        assert_eq!(chips.len(), 2);
+        let b0 = chips[0].count_badge.expect("count > 1 gets rounded square badge");
+        assert!(b0.left > chips[0].text.right);
+        assert!(chips[1].count_badge.is_none());
+        assert!(chips[1].icon.left > b0.right);
+
+        let left_margin = shell.left - win.left;
+        let right_margin = win.right - badge.right;
+        assert!(
+            (left_margin - right_margin).abs() < 0.5,
+            "combined media pill + split badge should sit centered in window"
+        );
+        assert_eq!(
+            hit_test_full(
+                shell,
+                Some(badge),
+                0.0,
+                true,
+                true,
+                2,
+                badge.center_x(),
+                badge.center_y(),
+                &m
+            ),
+            Some(IslandHit::AgentBadge)
+        );
+
+        let (exp_shell, _, exp_badge) =
+            morphed_shell_with_split(win, 180.0, badge_w, 1.0, card_h, &m);
+        assert!(exp_badge.is_none());
+        let rows = agent_rows_in_card(exp_shell, true, 2, &m);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            hit_test_full(
+                exp_shell,
+                None,
+                1.0,
+                true,
+                true,
+                2,
+                rows[1].center_x(),
+                rows[1].center_y(),
+                &m
+            ),
+            Some(IslandHit::AgentItem(1))
+        );
     }
 
     #[test]
@@ -457,5 +971,64 @@ mod tests {
         assert_eq!(format_mm_ss(0, true), "--:--");
         assert_eq!(format_mm_ss(0, false), "00:00");
         assert_eq!(format_mm_ss(84_000, true), "01:24");
+    }
+
+    #[test]
+    fn entrance_choreography_blooms_seed_first_then_elastically_stretches_to_rest() {
+        let cfg = Config::default();
+        let m = island_metrics(&cfg, 96);
+        let seed_w = seed_pill_width(&m);
+        assert!(seed_w >= PILL_HEIGHT * m.scale && seed_w <= 36.0 * m.scale);
+
+        // Stage 1 (50ms): only seed pill is shown, zero horizontal stretch or inner text reveal.
+        let stage1 = entrance_frame(0.05, &m);
+        assert!(!stage1.settled);
+        assert!(stage1.scale > 0.45 && stage1.scale < 1.10);
+        assert_eq!(stage1.stretch, 0.0);
+        assert_eq!(stage1.content_reveal, 0.0);
+        assert_eq!(stage1.split_reveal, 0.0);
+
+        // Stage 2 mid-stretch (~310ms): capsule stretches with lively elastic overshoot past 1.0.
+        let mid = entrance_frame(0.31, &m);
+        assert!(!mid.settled);
+        assert!(mid.stretch > 1.01, "expected elastic stretch overshoot, got {}", mid.stretch);
+        assert!(mid.content_reveal > 0.4);
+
+        // End of entrance: cleanly settled to exact identity resting values.
+        let end = entrance_frame(ENTER_DURATION_SECS, &m);
+        assert!(end.settled);
+        assert_eq!(end.scale, 1.0);
+        assert_eq!(end.offset_y, 0.0);
+        assert_eq!(end.shell_alpha, 1.0);
+        assert_eq!(end.stretch, 1.0);
+        assert_eq!(end.content_reveal, 1.0);
+        assert_eq!(end.split_reveal, 1.0);
+    }
+
+    #[test]
+    fn liquid_split_keeps_center_of_mass_balanced_across_merge_and_detach() {
+        let cfg = Config::default();
+        let m = island_metrics(&cfg, 96);
+        let (win_w, win_h) = window_size(&cfg, &m);
+        let win = Rect::new(0.0, 0.0, win_w as f32, win_h as f32);
+        let card_h = expanded_card_height(true, 1, &m);
+        let split_w = 68.0 * m.scale;
+
+        let (s0, _, b0) = morphed_shell_liquid(win, 180.0, split_w, 0.0, 0.0, card_h, &m);
+        assert!(b0.is_none());
+        assert!(((s0.left - win.left) - (win.right - s0.right)).abs() < 0.5);
+
+        let (sm, _, bm) = morphed_shell_liquid(win, 180.0, split_w, 0.0, 0.45, card_h, &m);
+        let bm = bm.expect("mid-separation badge present");
+        let gap_mid = bm.left - sm.right;
+        assert!(gap_mid < BRIDGE_MAX_GAP * m.scale);
+        let span_right = bm.right.max(sm.right);
+        assert!(((sm.left - win.left) - (win.right - span_right)).abs() < 0.5);
+
+        let (s1, _, b1) = morphed_shell_liquid(win, 180.0, split_w, 0.0, 1.0, card_h, &m);
+        let b1 = b1.expect("settled badge present");
+        let gap_end = b1.left - s1.right;
+        assert!(gap_end > BRIDGE_MAX_GAP * m.scale);
+        assert!(((s1.left - win.left) - (win.right - b1.right)).abs() < 0.5);
     }
 }

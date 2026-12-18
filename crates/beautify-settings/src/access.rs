@@ -444,6 +444,6 @@ mod tests {
             schema::spectrum_style_from_id("bounce"),
             SpectrumStyle::Bounce
         );
-        assert_eq!(schema::spectrum_style_from_id("bars"), SpectrumStyle::Bars);
+        assert_eq!(schema::spectrum_style_from_id("bars"), SpectrumStyle::Bounce);
     }
 }

@@ -43,6 +43,9 @@ fn main() {
     if let Some(code) = update::helper_main(std::env::args().skip(1)) {
         std::process::exit(code);
     }
+    if let Some(code) = beautify_agent::pipe::cli_main(std::env::args().skip(1)) {
+        std::process::exit(code);
+    }
 
     if !instance::claim() {
         instance::activate_running();
@@ -145,6 +148,9 @@ fn wire_widget_actions(ctx: &AppContext) {
             WidgetAction::Seek(pos_ms) => {
                 ctx.state().media.control(MediaCommand::Seek(pos_ms));
             }
+            WidgetAction::ActivateAgent(task_id) => {
+                let _ = ctx.state().agent.activate_task(&task_id);
+            }
         });
     });
 }
@@ -158,12 +164,7 @@ fn sync_flyout_state(ctx: &AppContext) {
 pub fn push_widget_state(ctx: &AppContext) {
     let state = ctx.state();
     let config = state.config.get();
-    if !config.widget.enabled {
-        state.widget.set_open_tasks(0);
-        sync_flyout_state(ctx);
-        return;
-    }
-    if config.media.enabled {
+    if config.media.enabled && (config.widget.enabled || config.media_uses_island()) {
         state.widget.set_media(Arc::new(state.media.snapshot()));
         let index = state.media.lyric_index();
         state.widget.set_lyrics(state.media.lyrics(), index);
@@ -171,7 +172,16 @@ pub fn push_widget_state(ctx: &AppContext) {
         state.widget.set_media(Arc::default());
         state.widget.set_lyrics(Default::default(), None);
     }
+    if config.island.enabled && config.island.agent_enabled {
+        state.widget.set_agents(Arc::new(state.agent.snapshot()));
+    } else {
+        state.widget.set_agents(Arc::default());
+    }
     sync_flyout_state(ctx);
+    if !config.widget.enabled {
+        state.widget.set_open_tasks(0);
+        return;
+    }
     if config.todo.enabled {
         if let Some(store) = state.todo.store() {
             if let Ok(count) = store.open_count() {
@@ -225,7 +235,8 @@ fn bridge_events(ctx: &AppContext) {
             Event::MediaChanged(_)
             | Event::LyricsChanged(_)
             | Event::LyricLineChanged { .. }
-            | Event::Spectrum(_) => {}
+            | Event::Spectrum(_)
+            | Event::AgentChanged(_) => {}
         }
     });
     state.subscriptions.lock().push(subscription);

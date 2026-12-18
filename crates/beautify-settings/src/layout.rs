@@ -1149,19 +1149,20 @@ mod tests {
         let config = Config::default();
         let top = build("media", &config, 0.0);
         assert!(top.scroll_max > 0.0, "the media page should overflow");
+        let offset = (top.scroll_max * 0.5).floor().max(1.0);
 
-        let scrolled = build("media", &config, 60.0);
+        let scrolled = build("media", &config, offset);
         let first_top = top.content.cards[0].rows[0].rect.top;
         let first_scrolled = scrolled.content.cards[0].rows[0].rect.top;
         assert!(
-            (first_top - first_scrolled - 60.0).abs() < 0.01,
-            "scrolling by 60 must move the page by exactly 60"
+            (first_top - first_scrolled - offset).abs() < 0.01,
+            "scrolling by {offset} must move the page by exactly {offset}"
         );
         assert_eq!(
             scrolled.content.height, top.content.height,
             "the page height does not depend on the scroll offset"
         );
-        assert_eq!(scrolled.scroll, 60.0, "an offset inside the range is kept");
+        assert_eq!(scrolled.scroll, offset, "an offset inside the range is kept");
 
         // Past the end it clamps, so the scrollbar cannot be dragged off.
         let over = build("media", &config, 100_000.0);
@@ -1216,13 +1217,14 @@ mod tests {
         let mut config = Config::default();
         config.taskbar.enabled = false;
         config.widget.enabled = false;
+        config.island.enabled = false;
         config.media.enabled = false;
         config.clipboard.enabled = false;
         config.todo.enabled = false;
         config.snip.enabled = false;
         config.audio_switch.enabled = false;
 
-        for id in ["taskbar", "widget", "media", "clipboard", "todo", "snip", "audio"] {
+        for id in ["taskbar", "widget", "island", "media", "clipboard", "todo", "snip", "audio"] {
             let page = build(id, &config, 0.0);
             assert_eq!(
                 page.content.cards.len(),

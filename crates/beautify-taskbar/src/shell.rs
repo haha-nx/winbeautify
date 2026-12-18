@@ -268,6 +268,102 @@ pub fn work_area_of(window: HWND) -> Option<Rect> {
     monitor_info(window).map(|m| m.1)
 }
 
+/// Host monitor handle id, screen geometry, work area, and effective DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayTarget {
+    pub monitor_id: isize,
+    pub monitor: Rect,
+    pub work: Rect,
+    pub dpi: u32,
+}
+
+/// Resolve the display hosting the mouse cursor when `follow_cursor` is enabled,
+/// falling back cleanly to the primary taskbar's monitor otherwise.
+pub fn display_target(follow_cursor: bool) -> Option<DisplayTarget> {
+    if follow_cursor {
+        if let Some(target) = cursor_display_target() {
+            return Some(target);
+        }
+    }
+    let taskbar = primary_taskbar()?;
+    let (monitor, work) = monitor_info(taskbar)?;
+    let monitor_handle = unsafe {
+        windows::Win32::Graphics::Gdi::MonitorFromWindow(
+            taskbar,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    let dpi = monitor_dpi(monitor_handle)
+        .unwrap_or_else(|| unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(taskbar) })
+        .max(96);
+    Some(DisplayTarget {
+        monitor_id: if monitor_handle.is_invalid() {
+            0
+        } else {
+            monitor_handle.0 as isize
+        },
+        monitor,
+        work,
+        dpi,
+    })
+}
+
+/// Resolve the monitor currently under the OS mouse cursor.
+pub fn cursor_display_target() -> Option<DisplayTarget> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    display_target_from_hmonitor(monitor)
+}
+
+/// Resolve display info from a previously stored `DisplayTarget::monitor_id`.
+pub fn display_target_by_id(monitor_id: isize) -> Option<DisplayTarget> {
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+    if monitor_id == 0 {
+        return None;
+    }
+    display_target_from_hmonitor(HMONITOR(monitor_id as *mut core::ffi::c_void))
+}
+
+fn display_target_from_hmonitor(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<DisplayTarget> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let full = info.rcMonitor;
+    let work = info.rcWork;
+    let dpi = monitor_dpi(monitor).unwrap_or(96);
+    Some(DisplayTarget {
+        monitor_id: monitor.0 as isize,
+        monitor: Rect::new(full.left, full.top, full.right, full.bottom),
+        work: Rect::new(work.left, work.top, work.right, work.bottom),
+        dpi,
+    })
+}
+
+fn monitor_dpi(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<u32> {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    if monitor.is_invalid() {
+        return None;
+    }
+    let (mut dx, mut dy) = (0u32, 0u32);
+    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.ok()?;
+    Some(dx.max(dy).max(96))
+}
+
 /// `(monitor, work_area)` for the monitor nearest `window`.
 fn monitor_info(window: HWND) -> Option<(Rect, Rect)> {
     use windows::Win32::Graphics::Gdi::{
@@ -307,6 +403,8 @@ mod tests {
         let _ = primary_taskbar();
         let _ = all_taskbars();
         let _ = tray_rect();
+        let _ = display_target(true);
+        let _ = display_target(false);
     }
 
     #[test]

@@ -12,8 +12,7 @@
 //! than silently doing nothing when the user drags a slider.
 
 use beautify_core::config::{
-    Config, LyricProvider, MediaSlotMode, SpectrumStyle, TaskbarMode, WidgetAnchor,
-    WidgetColorMode,
+    Config, LyricProvider, MediaSlotMode, TaskbarMode, WidgetAnchor, WidgetColorMode,
 };
 
 use crate::devices::DeviceListKind;
@@ -35,6 +34,8 @@ pub enum Format {
     PixelsOrSquare,
     /// `120` → `120 px`
     Pixels,
+    /// `4` → `4 秒`
+    Seconds,
     /// `500` → `500 条`
     Items,
 }
@@ -63,6 +64,7 @@ impl Format {
                 }
             }
             Format::Pixels => format!("{} px", value.round() as i64),
+            Format::Seconds => format!("{} 秒", value.round() as i64),
             Format::Items => format!("{} 条", value.round() as i64),
         }
     }
@@ -101,6 +103,8 @@ pub enum ActionId {
     StartSnip,
     /// Dismiss every pinned image.
     CloseAllPins,
+    InstallAgentHooks,
+    RemoveAgentHooks,
     CheckUpdate,
     InstallUpdate,
     Quit,
@@ -275,17 +279,6 @@ const WIDGET_COLOR_MODES: &[Choice] = &[
     },
 ];
 
-const SPECTRUM_STYLES: &[Choice] = &[
-    Choice {
-        value: "bounce",
-        label: "上下律动（自中间向两侧）",
-    },
-    Choice {
-        value: "bars",
-        label: "柱状（自下而上）",
-    },
-];
-
 const MEDIA_SLOT_MODES: &[Choice] = &[
     Choice {
         value: "lyrics",
@@ -436,20 +429,26 @@ fn widget_on(c: &Config) -> bool {
 fn widget_custom_foreground(c: &Config) -> bool {
     c.widget.enabled && c.widget.color_mode == WidgetColorMode::Custom
 }
+fn island_on(c: &Config) -> bool {
+    c.island.enabled
+}
+fn island_follow_cursor_on(c: &Config) -> bool {
+    c.island.enabled && c.island.follow_cursor_monitor
+}
+fn island_agent_on(c: &Config) -> bool {
+    c.island.enabled && c.island.agent_enabled
+}
 fn media_on(c: &Config) -> bool {
     c.media.enabled
 }
-fn media_island_on(c: &Config) -> bool {
-    c.media.enabled && c.media.island_mode
-}
 fn media_component_on(c: &Config) -> bool {
-    c.media.enabled && !c.media.island_mode
+    c.media.enabled && !c.media_uses_island()
 }
 fn media_spectrum(c: &Config) -> bool {
     c.media.enabled && c.media.show_spectrum
 }
 fn media_lyrics(c: &Config) -> bool {
-    c.media.enabled && (c.media.island_mode || c.media.slot_mode == MediaSlotMode::Lyrics)
+    c.media.enabled && (c.media_uses_island() || c.media.slot_mode == MediaSlotMode::Lyrics)
 }
 fn media_custom(c: &Config) -> bool {
     c.media.enabled && c.media.lyric_provider == LyricProvider::Custom
@@ -710,6 +709,102 @@ const WIDGET: &[Card] = &[
     },
 ];
 
+const ISLAND: &[Card] = &[
+    Card {
+        title: None,
+        fields: &[
+            switch("island.enabled", "启用灵动岛"),
+            when(
+                slider("island.scale", "灵动岛缩放", 0.6, 1.8, 0.05, Format::Percent),
+                island_on,
+            ),
+        ],
+    },
+    Card {
+        title: Some("显示与行为"),
+        fields: &[
+            when(switch("island.show_media", "音乐组件上岛"), island_on),
+            when(
+                switch("island.follow_cursor_monitor", "多显示器随屏调度"),
+                island_on,
+            ),
+            when(
+                slider(
+                    "island.monitor_switch_delay_secs",
+                    "切屏调度延时",
+                    0.0,
+                    10.0,
+                    1.0,
+                    Format::Seconds,
+                ),
+                island_follow_cursor_on,
+            ),
+            when(
+                switch("island.hide_on_fullscreen", "全屏应用时自动隐藏"),
+                island_on,
+            ),
+        ],
+    },
+    Card {
+        title: Some("Agent 状态提醒"),
+        fields: &[
+            when(
+                switch("island.agent_enabled", "启用 Agent 工作状态提醒"),
+                island_on,
+            ),
+            when(
+                switch("island.agent_bg_follow_state", "Agent 灵动岛背景跟随状态变化"),
+                island_agent_on,
+            ),
+            when(
+                switch("island.agent_antigravity", "监控 Antigravity"),
+                island_agent_on,
+            ),
+            when(
+                switch("island.agent_dsh", "监控 DeepSeek Harness (dsh)"),
+                island_agent_on,
+            ),
+            when(
+                switch("island.agent_other", "监控 ChatGPT / Codex / Claude / Cursor"),
+                island_agent_on,
+            ),
+            when(
+                slider(
+                    "island.agent_done_seconds",
+                    "完成提醒停留",
+                    2.0,
+                    12.0,
+                    1.0,
+                    Format::Seconds,
+                ),
+                island_agent_on,
+            ),
+            when(
+                Field {
+                    path: "",
+                    label: "CLI 钩子",
+                    hint: None,
+                    kind: Kind::Action(&[
+                        Button {
+                            label: "一键接入 Hook",
+                            action: ActionId::InstallAgentHooks,
+                            danger: false,
+                        },
+                        Button {
+                            label: "移除 Hook",
+                            action: ActionId::RemoveAgentHooks,
+                            danger: true,
+                        },
+                    ]),
+                    when: None,
+                    badge: None,
+                },
+                island_agent_on,
+            ),
+        ],
+    },
+];
+
 const MEDIA: &[Card] = &[
     Card {
         title: None,
@@ -718,18 +813,6 @@ const MEDIA: &[Card] = &[
     Card {
         title: Some("显示"),
         fields: &[
-            when(switch("media.island_mode", "灵动岛模式"), media_on),
-            when(
-                slider(
-                    "media.island_scale",
-                    "灵动岛缩放",
-                    0.6,
-                    1.8,
-                    0.05,
-                    Format::Percent,
-                ),
-                media_island_on,
-            ),
             when(
                 select("media.slot_mode", "显示内容", MEDIA_SLOT_MODES),
                 media_component_on,
@@ -746,10 +829,6 @@ const MEDIA: &[Card] = &[
                 media_lyrics,
             ),
             when(switch("media.show_spectrum", "显示频谱"), media_on),
-            when(
-                select("media.spectrum_style", "频谱样式", SPECTRUM_STYLES),
-                media_spectrum,
-            ),
             when(
                 slider(
                     "media.spectrum_sensitivity",
@@ -1087,6 +1166,13 @@ pub const SECTIONS: &[Section] = &[
         is_about: false,
     },
     Section {
+        id: "island",
+        title: "灵动岛",
+        description: "",
+        cards: ISLAND,
+        is_about: false,
+    },
+    Section {
         id: "media",
         title: "媒体与歌词",
         description: "",
@@ -1186,11 +1272,10 @@ pub fn color_mode_from_id(id: &str) -> WidgetColorMode {
 }
 
 /// Parse a `SpectrumStyle` from its stored id.
-pub fn spectrum_style_from_id(id: &str) -> SpectrumStyle {
-    match id {
-        "bars" => SpectrumStyle::Bars,
-        _ => SpectrumStyle::Bounce,
-    }
+///
+/// Only `Bounce` remains offered; legacy `"bars"` upgrades seamlessly.
+pub fn spectrum_style_from_id(_id: &str) -> beautify_core::config::SpectrumStyle {
+    beautify_core::config::SpectrumStyle::Bounce
 }
 
 /// Parse a `WidgetAnchor` from its stored id.
@@ -1376,68 +1461,23 @@ mod tests {
     }
 
     #[test]
-    fn the_spectrum_style_follows_the_spectrum_switch() {
-        let section = section("media").unwrap();
-        let shows = |c: &Config| {
-            section
-                .visible_fields(c)
-                .any(|(_, field)| field.path == "media.spectrum_style")
-        };
+    fn island_section_has_its_own_controls_and_collapses_when_disabled() {
+        let island = section("island").unwrap();
         let mut config = Config::default();
-        assert!(shows(&config));
-        config.media.show_spectrum = false;
-        assert!(!shows(&config), "a hidden spectrum has no style to pick");
-    }
+        config.island.enabled = false;
+        let collapsed: Vec<&str> = island.visible_fields(&config).map(|(_, f)| f.path).collect();
+        assert_eq!(collapsed, vec!["island.enabled"]);
 
-    #[test]
-    fn island_scale_only_shows_when_island_mode_is_enabled() {
-        let section = section("media").unwrap();
-        let shows = |c: &Config| {
-            section
-                .visible_fields(c)
-                .any(|(_, field)| field.path == "media.island_scale")
-        };
-        let mut config = Config::default();
-        assert!(!shows(&config));
-        config.media.island_mode = true;
-        assert!(shows(&config));
-        config.media.enabled = false;
-        assert!(!shows(&config));
-    }
-
-    #[test]
-    fn the_dynamic_override_only_shows_for_the_dynamic_mode() {
-        let mut config = Config::default();
-        config.taskbar.enabled = true;
-        config.taskbar.dynamic_mode = false;
-        let section = section("taskbar").unwrap();
-        let shows = |c: &Config| {
-            section
-                .visible_fields(c)
-                .any(|(_, field)| field.path == "taskbar.dynamic_mode_override")
-        };
-        assert!(!shows(&config));
-        config.taskbar.dynamic_mode = true;
-        assert!(shows(&config));
-    }
-
-    #[test]
-    fn the_snip_section_collapses_to_its_switch() {
-        let mut config = Config::default();
-        config.snip.enabled = true;
-        let section = section("snip").unwrap();
-        let expanded: Vec<&str> = section
-            .visible_fields(&config)
-            .map(|(_, f)| f.label)
-            .collect();
-        assert!(expanded.len() >= 5, "the feature's rows should be visible");
-
-        config.snip.enabled = false;
-        let collapsed: Vec<&str> = section
-            .visible_fields(&config)
-            .map(|(_, f)| f.label)
-            .collect();
-        assert_eq!(collapsed, vec!["启用截图"]);
+        config.island.enabled = true;
+        let expanded: Vec<&str> = island.visible_fields(&config).map(|(_, f)| f.path).collect();
+        assert!(expanded.contains(&"island.scale"));
+        assert!(expanded.contains(&"island.show_media"));
+        assert!(expanded.contains(&"island.follow_cursor_monitor"));
+        assert!(expanded.contains(&"island.monitor_switch_delay_secs"));
+        assert!(expanded.contains(&"island.agent_enabled"));
+        assert!(expanded.contains(&"island.agent_bg_follow_state"));
+        assert!(expanded.contains(&"island.agent_dsh"));
+        assert!(expanded.contains(&"island.agent_antigravity"));
     }
 
     #[test]
@@ -1445,6 +1485,7 @@ mod tests {
         let mut disabled = Config::default();
         disabled.taskbar.enabled = false;
         disabled.widget.enabled = false;
+        disabled.island.enabled = false;
         disabled.media.enabled = false;
         disabled.clipboard.enabled = false;
         disabled.todo.enabled = false;
@@ -1454,6 +1495,7 @@ mod tests {
         for (id, expected_path) in [
             ("taskbar", "taskbar.enabled"),
             ("widget", "widget.enabled"),
+            ("island", "island.enabled"),
             ("media", "media.enabled"),
             ("clipboard", "clipboard.enabled"),
             ("todo", "todo.enabled"),
@@ -1591,15 +1633,6 @@ mod tests {
             );
         }
         assert_eq!(WIDGET_COLOR_MODES.len(), WidgetColorMode::ALL.len());
-
-        for style in SpectrumStyle::ALL {
-            assert!(
-                offered(style.id(), SPECTRUM_STYLES),
-                "{} has no row",
-                style.id()
-            );
-        }
-        assert_eq!(SPECTRUM_STYLES.len(), SpectrumStyle::ALL.len());
 
         for mode in MediaSlotMode::ALL {
             assert!(

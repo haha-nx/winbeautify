@@ -29,7 +29,7 @@ pub mod window;
 use beautify_core::config::Config;
 use beautify_core::event::Event;
 use beautify_core::geometry::Rect;
-use beautify_core::model::{Lyrics, MediaSnapshot};
+use beautify_core::model::{AgentSnapshot, Lyrics, MediaSnapshot};
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -48,7 +48,7 @@ pub enum TransportAction {
 }
 
 /// Something the user did to the bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WidgetAction {
     /// The launcher was clicked.
     ToggleFlyout,
@@ -57,6 +57,8 @@ pub enum WidgetAction {
     Transport(TransportAction),
     /// Seek active track playback position in milliseconds.
     Seek(i64),
+    /// Focus / handle an AI coding agent task row from the Dynamic Island.
+    ActivateAgent(String),
 }
 
 impl From<Transport> for TransportAction {
@@ -194,6 +196,16 @@ impl WidgetModule {
         });
     }
 
+    /// Replace the active AI agent snapshot (used on island/widget startup to sync live state).
+    pub fn set_agents(&self, agents: Arc<AgentSnapshot>) {
+        if *self.shared.state.read().agents == *agents {
+            return;
+        }
+        update(&self.shared, |state| {
+            state.agents = agents;
+        });
+    }
+
     /// Lyrics for the current track. Pushed by the host, which already tracks
     /// them for the webview front end.
     pub fn set_lyrics(&self, lyrics: Lyrics, index: Option<usize>) {
@@ -260,6 +272,9 @@ impl WidgetModule {
             match event {
                 Event::MediaChanged(snapshot) => {
                     update(&shared, |state| state.media = Arc::clone(snapshot));
+                }
+                Event::AgentChanged(snapshot) => {
+                    update(&shared, |state| state.agents = Arc::clone(snapshot));
                 }
                 Event::LyricsChanged(lyrics) => {
                     let changed = {
@@ -342,7 +357,7 @@ impl Module for WidgetModule {
     }
 
     fn is_enabled(&self, config: &Config) -> bool {
-        config.widget.enabled && config.any_widget_source()
+        (config.widget.enabled && config.any_widget_source()) || config.island.enabled
     }
 
     fn start(&self, ctx: ModuleContext) -> ModuleResult {

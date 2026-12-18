@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::model::{Lyrics, MediaSnapshot, SpectrumFrame, TaskbarState};
+use crate::model::{AgentSnapshot, Lyrics, MediaSnapshot, SpectrumFrame, TaskbarState};
 
 /// Events broadcast across module boundaries.
 #[derive(Debug, Clone)]
@@ -20,6 +20,8 @@ pub enum Event {
     ConfigChanged,
     /// The media session snapshot changed (track, status, capabilities).
     MediaChanged(Arc<MediaSnapshot>),
+    /// Active or recent AI agent sessions changed.
+    AgentChanged(Arc<AgentSnapshot>),
     /// The lyric document changed (track changed or online lyrics arrived).
     LyricsChanged(Arc<Lyrics>),
     /// The highlighted lyric line changed. Carries only the index; the UI
@@ -48,6 +50,7 @@ impl Event {
         match self {
             Event::ConfigChanged => "config-changed",
             Event::MediaChanged(_) => "media-changed",
+            Event::AgentChanged(_) => "agent-changed",
             Event::LyricsChanged(_) => "lyrics-changed",
             Event::LyricLineChanged { .. } => "lyric-line-changed",
             Event::Spectrum(_) => "spectrum",

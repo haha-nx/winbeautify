@@ -303,3 +303,146 @@ pub mod base64 {
         }
     }
 }
+
+/// Which AI agent tool originated an activity entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentSource {
+    Antigravity,
+    Dsh,
+    ChatGpt,
+    Codex,
+    Claude,
+    Cursor,
+    Custom,
+}
+
+impl AgentSource {
+    pub const fn id(self) -> &'static str {
+        match self {
+            AgentSource::Antigravity => "antigravity",
+            AgentSource::Dsh => "dsh",
+            AgentSource::ChatGpt => "chatgpt",
+            AgentSource::Codex => "codex",
+            AgentSource::Claude => "claude",
+            AgentSource::Cursor => "cursor",
+            AgentSource::Custom => "custom",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            AgentSource::Antigravity => "Antigravity",
+            AgentSource::Dsh => "dsh",
+            AgentSource::ChatGpt => "ChatGPT",
+            AgentSource::Codex => "Codex",
+            AgentSource::Claude => "Claude",
+            AgentSource::Cursor => "Cursor",
+            AgentSource::Custom => "Agent",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" | "gemini" => AgentSource::Antigravity,
+            "dsh" | "deepseek" | "deepseek-harness" | "dsh-desktop" => AgentSource::Dsh,
+            "chatgpt" | "openai" => AgentSource::ChatGpt,
+            "codex" => AgentSource::Codex,
+            "claude" | "claude-code" => AgentSource::Claude,
+            "cursor" => AgentSource::Cursor,
+            _ => AgentSource::Custom,
+        }
+    }
+}
+
+/// Live execution state of a monitored AI agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentWorkState {
+    Working,
+    WaitingApproval,
+    Completed,
+    Stopped,
+    Error,
+}
+
+impl AgentWorkState {
+    pub const fn rank(self) -> u8 {
+        match self {
+            AgentWorkState::WaitingApproval => 4,
+            AgentWorkState::Error => 3,
+            AgentWorkState::Stopped => 2,
+            AgentWorkState::Completed => 1,
+            AgentWorkState::Working => 0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            AgentWorkState::Working => "运行中",
+            AgentWorkState::WaitingApproval => "待确认",
+            AgentWorkState::Completed => "已完成",
+            AgentWorkState::Stopped => "已停止",
+            AgentWorkState::Error => "失败",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "working" | "running" | "thinking" | "busy" => Some(AgentWorkState::Working),
+            "waiting" | "waiting-approval" | "waiting_approval" | "approval" | "permission" => {
+                Some(AgentWorkState::WaitingApproval)
+            }
+            "completed" | "done" | "finished" | "stop" => Some(AgentWorkState::Completed),
+            "stopped" | "canceled" | "cancelled" | "interrupt" | "aborted" => {
+                Some(AgentWorkState::Stopped)
+            }
+            "error" | "failed" | "failure" => Some(AgentWorkState::Error),
+            _ => None,
+        }
+    }
+}
+
+/// A tracked agent session or notification surfaced by the Dynamic Island.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTask {
+    pub id: String,
+    pub source: AgentSource,
+    /// User-friendly label (e.g. `"Antigravity"` or custom source name).
+    pub label: String,
+    pub title: String,
+    pub detail: String,
+    pub state: AgentWorkState,
+    /// Unix epoch milliseconds when state last updated.
+    pub updated_at_ms: u64,
+    /// Optional window handle (`HWND as isize`) to focus when clicked.
+    pub hwnd_raw: isize,
+    /// Optional OS PID for window lookup fallback.
+    pub pid: u32,
+}
+
+/// Snapshot of all active or recently completed AI agent tasks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSnapshot {
+    pub tasks: Vec<AgentTask>,
+}
+
+impl AgentSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub fn working_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| t.state == AgentWorkState::Working)
+            .count()
+    }
+
+    /// Highest-priority task requiring user attention (`WaitingApproval` > `Error` > `Completed` > `Working`).
+    pub fn primary(&self) -> Option<&AgentTask> {
+        self.tasks
+            .iter()
+            .max_by_key(|t| (t.state.rank(), t.updated_at_ms))
+    }
+}

@@ -237,6 +237,18 @@ impl Host for SettingsHost {
                 beautify_snip::close_all_pins();
                 self.note("已关闭全部贴图");
             }
+            ActionId::InstallAgentHooks => {
+                match beautify_agent::hooks::install_for_current_exe() {
+                    Ok(report) => self.note(&report.summary(true)),
+                    Err(err) => self.note(&format!("配置钩子失败：{err}")),
+                }
+            }
+            ActionId::RemoveAgentHooks => {
+                match beautify_agent::hooks::remove_for_current_user() {
+                    Ok(report) => self.note(&report.summary(false)),
+                    Err(err) => self.note(&format!("清理钩子失败：{err}")),
+                }
+            }
             ActionId::CheckUpdate => {
                 crate::update::check_manual(&self.app);
                 self.note("正在检查版本更新");

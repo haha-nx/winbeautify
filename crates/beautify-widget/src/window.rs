@@ -376,7 +376,7 @@ impl Pump {
         let fullscreen = monitor.is_some_and(shell::is_fullscreen_foreground);
         let content = state.content();
         let empty_bar = !content.show_launcher && !content.audio;
-        let should_hide = fullscreen || empty_bar;
+        let should_hide = !state.config.widget.enabled || fullscreen || empty_bar;
 
         if should_hide {
             if !self.hidden {

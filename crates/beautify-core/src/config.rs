@@ -17,6 +17,7 @@ pub struct Config {
     pub version: u32,
     pub general: GeneralConfig,
     pub taskbar: TaskbarConfig,
+    pub island: IslandConfig,
     pub media: MediaConfig,
     pub clipboard: ClipboardConfig,
     pub todo: TodoConfig,
@@ -32,6 +33,7 @@ impl Default for Config {
             version: CONFIG_VERSION,
             general: GeneralConfig::default(),
             taskbar: TaskbarConfig::default(),
+            island: IslandConfig::default(),
             media: MediaConfig::default(),
             clipboard: ClipboardConfig::default(),
             todo: TodoConfig::default(),
@@ -39,6 +41,57 @@ impl Default for Config {
             snip: SnipConfig::default(),
             audio_switch: AudioSwitchConfig::default(),
             ui: UiConfig::default(),
+        }
+    }
+}
+
+/// Top-center Dynamic Island configuration (media handoff + AI agent alerts).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IslandConfig {
+    /// Master switch for the independent top-center Dynamic Island.
+    pub enabled: bool,
+    /// Independent size multiplier (`0.6 ..= 1.8`, default `1.0`).
+    pub scale: f32,
+    /// Show media cover/lyrics/spectrum & expanded card on the Dynamic Island when media plays
+    /// (removing inline media from the taskbar widget bar).
+    pub show_media: bool,
+    /// Follow the monitor containing the mouse cursor focus in multi-display setups.
+    pub follow_cursor_monitor: bool,
+    /// Dwell delay in seconds (`0..=10`) before moving the Dynamic Island onto a newly hovered monitor.
+    pub monitor_switch_delay_secs: u32,
+    /// Hide the Dynamic Island automatically while a fullscreen app or video is active.
+    pub hide_on_fullscreen: bool,
+    /// Surface AI coding agent states (Working / Waiting Approval / Completed / Error).
+    pub agent_enabled: bool,
+    /// Monitor Antigravity sessions and window notifications.
+    pub agent_antigravity: bool,
+    /// Monitor DeepSeek Harness (`dsh` / `dsh-desktop`) turns and sessions.
+    pub agent_dsh: bool,
+    /// Monitor ChatGPT / Codex / Claude / Cursor hooks & Windows notifications.
+    pub agent_other: bool,
+    /// How long finished (`Completed`) agent alerts remain highlighted, in seconds (`2..=12`).
+    pub agent_done_seconds: u32,
+    /// Tint the Agent status Dynamic Island background with active work state colors
+    /// (media playback island background stays pure black `#000000`).
+    pub agent_bg_follow_state: bool,
+}
+
+impl Default for IslandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scale: 1.0,
+            show_media: true,
+            follow_cursor_monitor: true,
+            monitor_switch_delay_secs: 3,
+            hide_on_fullscreen: true,
+            agent_enabled: true,
+            agent_antigravity: true,
+            agent_dsh: true,
+            agent_other: true,
+            agent_done_seconds: 4,
+            agent_bg_follow_state: false,
         }
     }
 }
@@ -216,19 +269,22 @@ impl LyricProvider {
 }
 
 /// How the spectrum bars grow.
+///
+/// Only bidirectional centre-bounce waveform (`Bounce`) is offered in Settings;
+/// legacy `"bars"` values in existing config files parse without error and are
+/// normalised to `Bounce` in [`Config::clamp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpectrumStyle {
-    /// Level-meter bars standing on the bottom edge.
+    /// Legacy bottom-anchored bar mode; coerced to [`Bounce`] by [`Config::clamp`].
     Bars,
-    /// Bars growing both ways from a centre line, so the display pulses up and
-    /// down instead of rising from the floor.
+    /// Bars growing both ways from a centre line.
     #[default]
     Bounce,
 }
 
 impl SpectrumStyle {
-    pub const ALL: [SpectrumStyle; 2] = [SpectrumStyle::Bars, SpectrumStyle::Bounce];
+    pub const ALL: [SpectrumStyle; 1] = [SpectrumStyle::Bounce];
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -271,10 +327,6 @@ impl MediaSlotMode {
 #[serde(default)]
 pub struct MediaConfig {
     pub enabled: bool,
-    /// Show media as an independent top-center Dynamic Island instead of inside the taskbar bar.
-    pub island_mode: bool,
-    /// Independent size multiplier for Dynamic Island mode (`0.6 ..= 1.8`, default `1.0`).
-    pub island_scale: f32,
     /// What displays in the main media slot (lyrics, persistent controls, or neither).
     pub slot_mode: MediaSlotMode,
     pub show_spectrum: bool,
@@ -304,8 +356,6 @@ impl Default for MediaConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            island_mode: false,
-            island_scale: 1.0,
             slot_mode: MediaSlotMode::default(),
             show_spectrum: true,
             spectrum_style: SpectrumStyle::default(),
@@ -770,6 +820,15 @@ impl Config {
             {
                 cfg.media.slot_mode = MediaSlotMode::Off;
             }
+            if raw.get("island").is_none() {
+                if let Some(mode) = media.get("island_mode").and_then(|v| v.as_bool()) {
+                    cfg.island.enabled = mode;
+                    cfg.island.show_media = true;
+                }
+                if let Some(scale) = media.get("island_scale").and_then(|v| v.as_float()) {
+                    cfg.island.scale = scale as f32;
+                }
+            }
         }
         cfg.version = CONFIG_VERSION;
         cfg.clamp();
@@ -837,14 +896,15 @@ impl Config {
         self.widget.flyout_height = self.widget.flyout_height.clamp(240, 1200);
         self.widget.animation_ms = self.widget.animation_ms.min(1000);
 
+        self.media.spectrum_style = SpectrumStyle::Bounce;
         self.media.spectrum_sensitivity =
             finite_or(self.media.spectrum_sensitivity, defaults.media.spectrum_sensitivity)
                 .clamp(0.1, 8.0);
         self.media.spectrum_smoothing =
             finite_or(self.media.spectrum_smoothing, defaults.media.spectrum_smoothing)
                 .clamp(0.0, 0.95);
-        self.media.island_scale =
-            finite_or(self.media.island_scale, defaults.media.island_scale).clamp(0.6, 1.8);
+        self.island.scale = finite_or(self.island.scale, defaults.island.scale).clamp(0.6, 1.8);
+        self.island.agent_done_seconds = self.island.agent_done_seconds.clamp(2, 12);
         self.media.lyric_offset_ms = self.media.lyric_offset_ms.clamp(-10_000, 10_000);
         self.media.poll_interval_ms = self.media.poll_interval_ms.clamp(250, 30_000);
 
@@ -872,6 +932,11 @@ impl Config {
     /// True when at least one module that owns a widget-bar surface is on.
     pub fn any_widget_source(&self) -> bool {
         self.todo.enabled || self.clipboard.enabled || self.media.enabled
+    }
+
+    /// True when Dynamic Island is active and takes over media presentation.
+    pub fn media_uses_island(&self) -> bool {
+        self.island.enabled && self.island.show_media
     }
 }
 
@@ -1227,11 +1292,21 @@ mod tests {
         let too_big = Config::from_toml("[widget]\nscale = 9.0\n").unwrap();
         assert!((too_big.widget.scale - 1.8).abs() < f32::EPSILON);
 
-        assert_eq!(Config::default().media.island_scale, 1.0);
-        let island_small = Config::from_toml("[media]\nisland_scale = 0.2\n").unwrap();
-        assert!((island_small.media.island_scale - 0.6).abs() < f32::EPSILON);
-        let island_big = Config::from_toml("[media]\nisland_scale = 4.0\n").unwrap();
-        assert!((island_big.media.island_scale - 1.8).abs() < f32::EPSILON);
+        assert_eq!(Config::default().island.scale, 1.0);
+        let island_small = Config::from_toml("[island]\nscale = 0.2\n").unwrap();
+        assert!((island_small.island.scale - 0.6).abs() < f32::EPSILON);
+        let island_big = Config::from_toml("[island]\nscale = 4.0\n").unwrap();
+        assert!((island_big.island.scale - 1.8).abs() < f32::EPSILON);
+
+        // Legacy `[media].island_mode` and `[media].island_scale` migrate cleanly to `[island]`.
+        let legacy_island = Config::from_toml(
+            "[media]\nisland_mode = true\nisland_scale = 1.25\nspectrum_style = \"bars\"\n",
+        )
+        .unwrap();
+        assert!(legacy_island.island.enabled);
+        assert!(legacy_island.island.show_media);
+        assert!((legacy_island.island.scale - 1.25).abs() < f32::EPSILON);
+        assert_eq!(legacy_island.media.spectrum_style, SpectrumStyle::Bounce);
     }
 
     #[test]
@@ -1257,6 +1332,6 @@ mod tests {
             );
         }
         assert_eq!(Config::default().widget.offset_x, 0);
-        assert!(!Config::default().media.island_mode);
+        assert!(!Config::default().island.enabled);
     }
 }
