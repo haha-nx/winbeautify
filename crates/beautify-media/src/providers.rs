@@ -1332,16 +1332,11 @@ fn is_usable_lyrics(lyrics: &Lyrics) -> bool {
         "arranger",
         "演唱",
     ];
-    if non_empty.len() <= 3
+    !(non_empty.len() <= 3
         && non_empty.iter().all(|line| {
             let lower = line.to_lowercase();
             CREDIT_MARKERS.iter().any(|m| lower.contains(m))
-        })
-    {
-        return false;
-    }
-
-    true
+        }))
 }
 
 /// Search strings for providers, most specific first.
