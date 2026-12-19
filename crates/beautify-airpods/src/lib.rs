@@ -537,10 +537,11 @@ impl AirPodsModule {
         };
 
         {
+            let now_ms = beautify_core::now_millis().max(0) as u64;
             let mut tr = self.shared.tracker.lock();
             tr.snapshot.connecting = true;
-            tr.snapshot.lid_open = false;
-            tr.snapshot.popup_until_ms = 0;
+            tr.snapshot.lid_open = true;
+            tr.snapshot.popup_until_ms = now_ms.saturating_add(15_000);
             tr.ignore_until_gap = true;
             tr.ignored_lid_count = tr.last_lid_count;
         }
@@ -593,8 +594,16 @@ impl AirPodsModule {
                     }
                 }
                 {
+                    let cfg = shared.config.read().clone();
+                    let hold_ms = (cfg.airpods.popup_seconds.clamp(2, 30) as u64) * 1000;
+                    let now_ms = beautify_core::now_millis().max(0) as u64;
                     let mut tr = shared.tracker.lock();
                     tr.snapshot.connecting = false;
+                    // Keep the headset section surfaced long enough to show the outcome inline.
+                    if tr.snapshot.lid_open || tr.snapshot.popup_until_ms != 0 {
+                        tr.snapshot.lid_open = true;
+                        tr.snapshot.popup_until_ms = now_ms.saturating_add(hold_ms);
+                    }
                 }
                 shared.refresh_classic();
                 shared.publish_if_changed(true);

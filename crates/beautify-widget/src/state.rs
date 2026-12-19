@@ -217,18 +217,19 @@ impl WidgetState {
         out
     }
 
-    /// True when AirPods has an active lid-open popup eligible for Dynamic Island.
+    /// True when AirPods/headset has an active popup or connection in progress eligible for Dynamic Island.
     pub fn has_airpods_island(&self, now_ms: u64) -> bool {
         self.config.island.enabled
             && self.config.airpods.enabled
             && self.config.airpods.show_in_island
-            && self.config.airpods.lid_open_popup
-            && self.airpods.is_active()
-            && if self.airpods.popup_until_ms != 0 {
-                now_ms < self.airpods.popup_until_ms
-            } else {
-                self.airpods.lid_open
-            }
+            && (self.airpods.connecting
+                || (self.config.airpods.lid_open_popup
+                    && self.airpods.is_active()
+                    && if self.airpods.popup_until_ms != 0 {
+                        now_ms < self.airpods.popup_until_ms
+                    } else {
+                        self.airpods.lid_open
+                    }))
     }
 
     /// Which parts of the bar are laid out at all.

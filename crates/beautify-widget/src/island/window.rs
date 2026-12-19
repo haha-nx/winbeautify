@@ -78,15 +78,17 @@ fn should_auto_collapse_on_pointer_leave(
     visible: bool,
     expanded: bool,
     dragging_seek: bool,
+    connecting: bool,
     pointer_inside: bool,
 ) -> bool {
-    visible && expanded && !dragging_seek && !pointer_inside
+    visible && expanded && !dragging_seek && !connecting && !pointer_inside
 }
 
 fn should_auto_expand_headset_popup(needs_manual_connect: bool) -> bool {
     needs_manual_connect
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_auto_collapse_on_airpods_end(
     has_airpods: bool,
     expanded: bool,
@@ -95,8 +97,9 @@ fn should_auto_collapse_on_airpods_end(
     has_agents: bool,
     dragging_seek: bool,
     holding_hover: bool,
+    connecting: bool,
 ) -> bool {
-    if has_airpods || !expanded || dragging_seek || holding_hover {
+    if has_airpods || !expanded || dragging_seek || holding_hover || connecting {
         return false;
     }
     airpods_auto_expanded || (!has_media && !has_agents)
@@ -354,20 +357,6 @@ impl IslandPump {
         }
         self.sync_notice_pause();
         self.sync_progress_timer();
-        let now_ms = beautify_core::now_millis().max(0) as u64;
-        let mut dispatch_dismiss = false;
-        {
-            let mut st = self.shared.state.write();
-            if st.airpods_expand_seq > st.airpods_dismiss_seq {
-                st.airpods_dismiss_seq = st.airpods_expand_seq;
-                dispatch_dismiss = true;
-            } else if st.has_airpods_card_at(now_ms) {
-                dispatch_dismiss = true;
-            }
-        }
-        if dispatch_dismiss {
-            self.shared.dispatch(WidgetAction::DismissAirPodsPopup);
-        }
         let state = self.shared.snapshot();
         self.sync_cursor_timer(&state);
         self.sync_airpods_timer(&state);
@@ -803,6 +792,7 @@ impl IslandPump {
                 self.hover,
                 Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
             ),
+            state.airpods.connecting,
         ) {
             self.expanded = false;
             self.airpods_auto_expanded = false;
@@ -944,10 +934,12 @@ impl IslandPump {
     }
 
     fn sync_auto_collapse(&mut self, pointer_inside: bool) {
+        let connecting = self.shared.snapshot().airpods.connecting;
         if should_auto_collapse_on_pointer_leave(
             self.visible,
             self.expanded,
             self.dragging_seek,
+            connecting,
             pointer_inside,
         ) {
             self.schedule_auto_collapse();
@@ -1692,8 +1684,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         None
                     }
                     IslandHit::AirPodsConnect => {
-                        if pump.airpods_auto_expanded {
-                            pump.collapse();
+                        // Keep the current expanded/collapsed state stable throughout connect steps.
+                        if pump.expanded {
+                            pump.airpods_auto_expanded = false;
+                            pump.cancel_auto_collapse();
                         }
                         Some(WidgetAction::ConnectAirPods)
                     }
@@ -2087,6 +2081,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             pump.visible,
                             pump.expanded,
                             pump.dragging_seek,
+                            state.airpods.connecting,
                             pointer_inside,
                         ) {
                             pump.collapse();
@@ -2122,38 +2117,45 @@ mod tests {
     fn airpods_auto_expanded_collapses_back_to_media_pill_after_popup_ends() {
         // Music playing + auto-expanded by AirPods -> must shrink once AirPods popup ends.
         assert!(should_auto_collapse_on_airpods_end(
-            false, true, true, true, false, false, false
+            false, true, true, true, false, false, false, false
         ));
         // Still hovering Connect/Ignore -> hold off collapse until mouse leaves.
         assert!(!should_auto_collapse_on_airpods_end(
-            false, true, true, true, false, false, true
+            false, true, true, true, false, false, true, false
+        ));
+        // Active connection attempt -> keep card expanded through connecting and result.
+        assert!(!should_auto_collapse_on_airpods_end(
+            false, true, true, true, false, false, false, true
         ));
         // User expanded music manually before AirPods arrived -> remain expanded.
         assert!(!should_auto_collapse_on_airpods_end(
-            false, true, false, true, false, false, false
+            false, true, false, true, false, false, false, false
         ));
         // AirPods solo banner -> collapses when popup ends even if not tracked via flag.
         assert!(should_auto_collapse_on_airpods_end(
-            false, true, false, false, false, false, false
+            false, true, false, false, false, false, false, false
         ));
     }
 
     #[test]
     fn pointer_leave_auto_collapse_respects_visibility_drag_and_hover() {
         assert!(should_auto_collapse_on_pointer_leave(
-            true, true, false, false
+            true, true, false, false, false
         ));
         assert!(!should_auto_collapse_on_pointer_leave(
-            true, true, false, true
+            true, true, false, true, false
         ));
         assert!(!should_auto_collapse_on_pointer_leave(
-            true, true, true, false
+            true, true, false, false, true
         ));
         assert!(!should_auto_collapse_on_pointer_leave(
-            true, false, false, false
+            true, true, true, false, false
         ));
         assert!(!should_auto_collapse_on_pointer_leave(
-            false, true, false, false
+            true, false, false, false, false
+        ));
+        assert!(!should_auto_collapse_on_pointer_leave(
+            false, true, false, false, false
         ));
     }
 
