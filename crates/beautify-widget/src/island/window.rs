@@ -1809,13 +1809,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 active = true;
                             }
                         } else {
-                            let mut any_secondary_open = false;
+                            let width_ease = pump.easing.max(0.36);
+                            let mut max_secondary_presence = 0.0f32;
                             for (idx, slot) in pump.slots.iter_mut().enumerate() {
                                 let dw = slot.target_width - slot.width;
                                 if dw.abs() <= crate::layout::WIDTH_EPSILON {
                                     slot.width = slot.target_width;
                                 } else {
-                                    slot.width += dw * pump.easing;
+                                    slot.width += dw * width_ease;
                                     if (slot.target_width - slot.width).abs()
                                         <= crate::layout::WIDTH_EPSILON
                                     {
@@ -1824,32 +1825,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                         active = true;
                                     }
                                 }
-                                if pump.expanded && idx > 0 && slot.presence > 0.008 {
+                                if pump.expanded && idx > 0 && slot.presence > 0.015 {
                                     step_spring(
                                         &mut slot.presence,
                                         &mut slot.presence_vel,
                                         0.0,
-                                        380.0,
-                                        36.0,
+                                        620.0,
+                                        42.0,
                                         DT_SECS,
                                     );
                                     slot.presence = slot.presence.max(0.0);
-                                    if slot.presence <= 0.008 {
+                                    if slot.presence <= 0.015 {
                                         slot.presence = 0.0;
                                         slot.presence_vel = 0.0;
                                     } else {
-                                        any_secondary_open = true;
+                                        max_secondary_presence =
+                                            max_secondary_presence.max(slot.presence);
                                     }
                                     active = true;
-                                } else if !pump.expanded && pump.card_t <= 0.008 {
+                                } else if !pump.expanded && pump.card_t <= 0.30 {
                                     let target_p = if slot.exiting { 0.0 } else { 1.0 };
                                     if target_p > 0.5 {
                                         if step_spring(
                                             &mut slot.presence,
                                             &mut slot.presence_vel,
                                             1.0,
-                                            260.0,
-                                            18.0,
+                                            420.0,
+                                            26.0,
                                             DT_SECS,
                                         ) {
                                             active = true;
@@ -1860,12 +1862,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                             &mut slot.presence,
                                             &mut slot.presence_vel,
                                             0.0,
-                                            340.0,
-                                            33.0,
+                                            520.0,
+                                            38.0,
                                             DT_SECS,
                                         );
                                         slot.presence = slot.presence.max(0.0);
-                                        if !moving || slot.presence <= 0.004 {
+                                        if !moving || slot.presence <= 0.008 {
                                             slot.presence = 0.0;
                                             slot.presence_vel = 0.0;
                                         } else {
@@ -1874,16 +1876,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     }
                                 }
                             }
-                            pump.slots.retain(|s| !s.exiting || s.presence > 0.004);
+                            pump.slots.retain(|s| !s.exiting || s.presence > 0.008);
 
                             if pump.expanded {
-                                if !any_secondary_open {
+                                // Overlap card expansion once secondary islands have mostly merged
+                                // so multi-island merge -> expand feels brisk and continuous.
+                                if max_secondary_presence < 0.45 {
                                     if step_spring(
                                         &mut pump.card_t,
                                         &mut pump.card_vel,
                                         1.0,
-                                        310.0,
-                                        30.0,
+                                        460.0,
+                                        34.0,
                                         DT_SECS,
                                     ) {
                                         active = true;
@@ -1895,8 +1899,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     &mut pump.card_t,
                                     &mut pump.card_vel,
                                     0.0,
-                                    340.0,
-                                    32.0,
+                                    480.0,
+                                    36.0,
                                     DT_SECS,
                                 );
                                 pump.card_t = pump.card_t.clamp(0.0, 1.0);

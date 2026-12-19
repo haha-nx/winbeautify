@@ -37,6 +37,26 @@ pub fn is_tab_enabled(
         }
 }
 
+/// Resolve the launcher square button's target onto the last enabled Todo/Clipboard tab,
+/// never returning the headset tab so only the battery icon opens the headset page.
+pub fn resolve_main_tab(
+    config: &beautify_core::Config,
+    preferred: beautify_core::model::FlyoutTab,
+) -> Option<beautify_core::model::FlyoutTab> {
+    use beautify_core::model::FlyoutTab;
+    if matches!(preferred, FlyoutTab::Todo | FlyoutTab::Clipboard)
+        && is_tab_enabled(config, preferred)
+    {
+        Some(preferred)
+    } else if is_tab_enabled(config, FlyoutTab::Todo) {
+        Some(FlyoutTab::Todo)
+    } else if is_tab_enabled(config, FlyoutTab::Clipboard) {
+        Some(FlyoutTab::Clipboard)
+    } else {
+        None
+    }
+}
+
 /// Resolve the active flyout tab onto an enabled tab, or `None` if none are active.
 pub fn resolve_tab(
     config: &beautify_core::Config,
@@ -127,6 +147,12 @@ pub fn show(app: &AppContext, tab: beautify_core::model::FlyoutTab) {
         return;
     }
     *state.flyout_tab.write() = tab;
+    if matches!(
+        tab,
+        beautify_core::model::FlyoutTab::Todo | beautify_core::model::FlyoutTab::Clipboard
+    ) {
+        *state.flyout_main_tab.write() = tab;
+    }
 
     let mut panel = state.flyout_panel.lock();
     let panel = panel.get_or_insert_with(|| {
@@ -563,11 +589,18 @@ impl Host for FlyoutHost {
 
     fn remember_tab(&self, tab: Tab) {
         let state = self.state();
-        *state.flyout_tab.write() = match tab {
+        let mapped = match tab {
             Tab::Clipboard => beautify_core::model::FlyoutTab::Clipboard,
             Tab::Todo => beautify_core::model::FlyoutTab::Todo,
             Tab::AirPods => beautify_core::model::FlyoutTab::AirPods,
         };
+        *state.flyout_tab.write() = mapped;
+        if matches!(
+            mapped,
+            beautify_core::model::FlyoutTab::Todo | beautify_core::model::FlyoutTab::Clipboard
+        ) {
+            *state.flyout_main_tab.write() = mapped;
+        }
     }
 
     fn airpods_view(&self) -> AirPodsView {
@@ -754,5 +787,37 @@ mod tests {
         assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), None);
         assert_eq!(resolve_tab(&cfg, FlyoutTab::Clipboard), None);
         assert_eq!(resolve_tab(&cfg, FlyoutTab::AirPods), None);
+    }
+
+    #[test]
+    fn resolve_main_tab_remembers_only_todo_or_clipboard() {
+        use beautify_core::model::FlyoutTab;
+        let mut cfg = beautify_core::Config::default();
+        cfg.widget.enabled = true;
+        cfg.todo.enabled = true;
+        cfg.clipboard.enabled = true;
+        cfg.airpods.enabled = true;
+
+        assert_eq!(
+            resolve_main_tab(&cfg, FlyoutTab::Clipboard),
+            Some(FlyoutTab::Clipboard)
+        );
+        assert_eq!(
+            resolve_main_tab(&cfg, FlyoutTab::Todo),
+            Some(FlyoutTab::Todo)
+        );
+        assert_eq!(
+            resolve_main_tab(&cfg, FlyoutTab::AirPods),
+            Some(FlyoutTab::Todo)
+        );
+
+        cfg.todo.enabled = false;
+        assert_eq!(
+            resolve_main_tab(&cfg, FlyoutTab::AirPods),
+            Some(FlyoutTab::Clipboard)
+        );
+
+        cfg.clipboard.enabled = false;
+        assert_eq!(resolve_main_tab(&cfg, FlyoutTab::AirPods), None);
     }
 }

@@ -666,17 +666,9 @@ fn draw_airpods_widget(
         scene.theme.foreground
     };
 
-    let hover_bg = if hovered || airpods.is_default_audio {
-        Some(if hovered {
-            scene.theme.active.with_alpha(0.14)
-        } else {
-            scene.theme.foreground.with_alpha(0.08)
-        })
-    } else {
-        None
-    };
-    if let Some(fill) = hover_bg {
-        canvas::set_brush(brush, fill);
+    // Only draw the pill highlight on mouse hover; no resting shadow/backdrop between rings.
+    if hovered {
+        canvas::set_brush(brush, scene.theme.active.with_alpha(0.14));
         unsafe {
             target.FillRoundedRectangle(
                 &canvas::rounded(layout.bounds, layout.bounds.height() * 0.5),

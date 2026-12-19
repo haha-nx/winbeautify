@@ -25,8 +25,8 @@ use crate::island::layout::{self, IslandHit};
 use crate::layout::{Metrics, Rect, Transport, BUTTON, BUTTON_HEIGHT, BUTTON_PRIMARY};
 use crate::paint::{draw_airpods_icon, draw_quaver, draw_spectrum_gradient, Glyphs};
 use crate::state::{
-    agent_state_tag, AgentChip, IslandNotice, IslandPresentation, IslandSlotKind, NoticeIconKind,
-    WidgetState,
+    agent_state_tag, headset_short_name, AgentChip, IslandNotice, IslandPresentation,
+    IslandSlotKind, NoticeIconKind, WidgetState,
 };
 use beautify_core::model::{
     AgentSnapshot, AgentSource, AgentTask, AgentWorkState, AirPodsSnapshot, BatterySlotKind,
@@ -1551,18 +1551,15 @@ fn draw_airpods_split_pill(
     );
 
     let status = if airpods.connecting {
-        "连接中".to_string()
+        "连接中"
     } else if airpods.connected {
-        airpods
-            .primary_battery()
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "已连接".to_string())
+        "已连接"
     } else if airpods.paired {
-        "待连接".to_string()
+        "待连接"
     } else {
-        airpods.compact_label()
+        "附近"
     };
-    let label = format!("{} · {status}", airpods.display_name());
+    let label = format!("{} · {status}", headset_short_name(airpods));
     let label_rect = Rect::new(
         icon_rect.right + 5.0 * s,
         badge.top,
@@ -1630,12 +1627,16 @@ fn draw_airpods_card(
             airpods.model,
             airpods.any_charging(),
         );
-        let mut summary = format!("{} · {}", airpods.display_name(), airpods.compact_label());
-        if airpods.model.has_case() {
-            if let Some(c) = airpods.case.battery {
-                summary.push_str(&format!(" · 盒{c}%"));
-            }
-        }
+        let status = if airpods.connecting {
+            "连接中"
+        } else if airpods.connected {
+            "已连接"
+        } else if airpods.paired {
+            "待连接"
+        } else {
+            "附近"
+        };
+        let summary = format!("{} · {status}", headset_short_name(airpods));
         let text_rect = Rect::new(
             icon_rect.right + 7.0 * scale,
             layout_rect.header.top,

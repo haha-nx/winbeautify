@@ -37,8 +37,10 @@ pub struct AppState {
     pub agent: Arc<AgentModule>,
     pub airpods: Arc<AirPodsModule>,
 
-    /// Which flyout tab the launcher reopens.
+    /// Which flyout tab is currently active.
     pub flyout_tab: RwLock<FlyoutTab>,
+    /// Last opened non-headset flyout tab (`Todo` or `Clipboard`) reopened by the launcher square.
+    pub flyout_main_tab: RwLock<FlyoutTab>,
     /// Width the widget bar last asked for, so a config change can reposition
     /// without waiting for the webview to re-measure.
     pub widget_width: AtomicI32,
@@ -124,6 +126,7 @@ impl AppState {
             agent,
             airpods,
             flyout_tab: RwLock::new(FlyoutTab::Todo),
+            flyout_main_tab: RwLock::new(FlyoutTab::Todo),
             widget_width: AtomicI32::new(0),
             taskbar_state: RwLock::new(TaskbarState::default()),
             flyout_visible: AtomicBool::new(false),

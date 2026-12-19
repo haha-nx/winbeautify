@@ -43,6 +43,18 @@ pub fn reconcile_island_order(
     next
 }
 
+/// Short, readable Bluetooth headset label for Dynamic Island pills (strips `" - Find My"`).
+pub(crate) fn headset_short_name(airpods: &AirPodsSnapshot) -> &str {
+    if airpods.model.is_apple_audio() {
+        return airpods.model.short_name();
+    }
+    let name = airpods.display_name();
+    name.strip_suffix(" - Find My")
+        .or_else(|| name.strip_suffix(" - 查找"))
+        .unwrap_or(name)
+        .trim()
+}
+
 /// High-level presentation mode for the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandPresentation {
@@ -423,24 +435,21 @@ impl WidgetState {
         out
     }
 
-    /// Concise `名称 · 状态` text for compact Bluetooth headset islands (solo or right-split).
+    /// Concise `名称 · 状态` text for compact Bluetooth headset islands (no battery percentage).
     pub fn island_headset_pill_text(&self) -> Option<String> {
         if !self.airpods.is_active() {
             return None;
         }
         let status = if self.airpods.connecting {
-            "连接中".to_string()
+            "连接中"
         } else if self.airpods.connected {
-            self.airpods
-                .primary_battery()
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "已连接".to_string())
+            "已连接"
         } else if self.airpods.paired {
-            "待连接".to_string()
+            "待连接"
         } else {
-            self.airpods.compact_label()
+            "附近"
         };
-        Some(format!("{} · {status}", self.airpods.display_name()))
+        Some(format!("{} · {status}", headset_short_name(&self.airpods)))
     }
 
     /// Concise status line for collapsed Agent banner capsules.
@@ -1012,6 +1021,48 @@ mod tests {
                 Some(AirPodsSlotKind::Right),
                 Some(AirPodsSlotKind::Case),
             ]
+        );
+    }
+
+    #[test]
+    fn island_headset_pill_text_is_short_and_excludes_battery_percentage() {
+        use beautify_core::model::{AirPodsModel, AirPodsPodState, AirPodsSnapshot};
+        let mut state = WidgetState::new(Config::default());
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::AirPodsPro3,
+            device_name: "AirPods Pro - Find My".into(),
+            connected: true,
+            paired: true,
+            left: AirPodsPodState {
+                battery: Some(60),
+                charging: false,
+            },
+            right: AirPodsPodState {
+                battery: Some(70),
+                charging: false,
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            state.island_headset_pill_text().as_deref(),
+            Some("AirPods Pro 3 · 已连接")
+        );
+
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::GenericHeadset,
+            device_name: "Sony WH-1000XM5 - Find My".into(),
+            connected: false,
+            paired: true,
+            ble_visible: true,
+            overall_battery: AirPodsPodState {
+                battery: Some(85),
+                charging: false,
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            state.island_headset_pill_text().as_deref(),
+            Some("Sony WH-1000XM5 · 待连接")
         );
     }
 }

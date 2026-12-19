@@ -173,12 +173,14 @@ fn wire_widget_actions(ctx: &AppContext) {
             WidgetAction::ToggleFlyout => {
                 let state = ctx.state();
                 let visible = state.flyout_visible.load(Ordering::Acquire);
-                if visible {
+                let current_is_airpods =
+                    *state.flyout_tab.read() == beautify_core::model::FlyoutTab::AirPods;
+                if visible && !current_is_airpods {
                     flyout::hide(ctx);
                 } else {
                     let config = state.config.get();
-                    let preferred = *state.flyout_tab.read();
-                    if let Some(tab) = flyout::resolve_tab(&config, preferred) {
+                    let preferred = *state.flyout_main_tab.read();
+                    if let Some(tab) = flyout::resolve_main_tab(&config, preferred) {
                         flyout::show(ctx, tab);
                     }
                 }
