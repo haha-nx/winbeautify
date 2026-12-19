@@ -13,6 +13,36 @@ use std::sync::Arc;
 
 use crate::layout::{Content, Hit, Limits, Metrics};
 
+/// Independent capsule slots rendered left-to-right on the Dynamic Island.
+/// New slots always append strictly to the far right of already-visible slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IslandSlotKind {
+    Media,
+    Agents,
+    Headset,
+    Notice,
+}
+
+/// Reconcile the ordered Dynamic Island slot queue:
+/// 1. Drop inactive kinds while strictly preserving the relative order of surviving slots.
+/// 2. Append newly active kinds strictly to the back (far right), never inserting left/middle.
+pub fn reconcile_island_order(
+    current: &[IslandSlotKind],
+    active: &[IslandSlotKind],
+) -> Vec<IslandSlotKind> {
+    let mut next: Vec<IslandSlotKind> = current
+        .iter()
+        .copied()
+        .filter(|kind| active.contains(kind))
+        .collect();
+    for &kind in active {
+        if !next.contains(&kind) {
+            next.push(kind);
+        }
+    }
+    next
+}
+
 /// High-level presentation mode for the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandPresentation {
@@ -167,29 +197,22 @@ impl WidgetState {
             && (self.airpods.is_active() || self.airpods.connecting)
     }
 
-    /// Individual battery units shown in the taskbar AirPods strip (if detected).
+    /// Individual battery units shown in the taskbar headset strip (if detected),
+    /// derived directly from the shared `AirPodsSnapshot::battery_slots()`.
     pub fn airpods_slots(&self) -> [Option<crate::layout::AirPodsSlotKind>; 3] {
         use crate::layout::AirPodsSlotKind;
+        use beautify_core::model::BatterySlotKind;
         if !self.has_airpods_widget() {
             return [None; 3];
         }
-        if self.airpods.model.is_over_ear() {
-            return [Some(AirPodsSlotKind::Headset), None, None];
-        }
         let mut out = [None; 3];
-        let mut idx = 0usize;
-        for (has_batt, kind) in [
-            (self.airpods.left.battery.is_some(), AirPodsSlotKind::Left),
-            (self.airpods.right.battery.is_some(), AirPodsSlotKind::Right),
-            (self.airpods.case.battery.is_some(), AirPodsSlotKind::Case),
-        ] {
-            if has_batt {
-                out[idx] = Some(kind);
-                idx += 1;
-            }
-        }
-        if idx == 0 {
-            out[0] = Some(AirPodsSlotKind::Headset);
+        for (idx, kind) in self.airpods.battery_slots().iter().take(3).enumerate() {
+            out[idx] = Some(match kind {
+                BatterySlotKind::Left => AirPodsSlotKind::Left,
+                BatterySlotKind::Right => AirPodsSlotKind::Right,
+                BatterySlotKind::Case => AirPodsSlotKind::Case,
+                BatterySlotKind::Overall => AirPodsSlotKind::Headset,
+            });
         }
         out
     }
@@ -378,27 +401,56 @@ impl WidgetState {
         }
     }
 
+    /// Active island kinds in deterministic cold-start tie-break order (`Media, Agents, Headset, Notice`).
+    pub fn active_island_kinds_at(&self, now_ms: u64) -> Vec<IslandSlotKind> {
+        if !self.config.island.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if self.island_has_media() {
+            out.push(IslandSlotKind::Media);
+        }
+        if self.island_has_agents() {
+            out.push(IslandSlotKind::Agents);
+        }
+        if self.has_airpods_island(now_ms) {
+            out.push(IslandSlotKind::Headset);
+        }
+        if self.has_notice_at(now_ms) {
+            out.push(IslandSlotKind::Notice);
+        }
+        out
+    }
+
+    /// Concise `名称 · 状态` text for compact Bluetooth headset islands (solo or right-split).
+    pub fn island_headset_pill_text(&self) -> Option<String> {
+        if !self.airpods.is_active() {
+            return None;
+        }
+        let status = if self.airpods.connecting {
+            "连接中".to_string()
+        } else if self.airpods.connected {
+            self.airpods
+                .primary_battery()
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "已连接".to_string())
+        } else if self.airpods.paired {
+            "待连接".to_string()
+        } else {
+            self.airpods.compact_label()
+        };
+        Some(format!("{} · {status}", self.airpods.display_name()))
+    }
+
     /// Concise status line for collapsed Agent banner capsules.
     pub fn island_agent_banner_text(&self) -> Option<String> {
         let primary = self.agents.primary()?;
         Some(agent_state_tag(primary.state).to_string())
     }
 
-    /// Concise battery & model text for standalone collapsed AirPods banner.
+    /// Concise battery & model text for standalone collapsed headset banner.
     pub fn island_airpods_banner_text(&self) -> Option<String> {
-        if !self.airpods.is_active() {
-            return None;
-        }
-        let name = self.airpods.model.short_name();
-        let batt = self.airpods.compact_label();
-        if self.airpods.model.has_case() {
-            if let Some(c) = self.airpods.case.battery {
-                if self.airpods.lid_open {
-                    return Some(format!("{name} · {batt} · 盒{c}%"));
-                }
-            }
-        }
-        Some(format!("{name} · {batt}"))
+        self.island_headset_pill_text()
     }
 
     /// Text currently displayed inside the primary Dynamic Island capsule slot.
@@ -878,5 +930,87 @@ mod tests {
             IslandPresentation::Hidden
         );
         assert!(!state.has_notice_split_at(1_000));
+    }
+
+    #[test]
+    fn island_order_always_appends_new_islands_to_far_right() {
+        use IslandSlotKind::*;
+        assert_eq!(reconcile_island_order(&[], &[Agents]), vec![Agents]);
+        assert_eq!(
+            reconcile_island_order(&[Agents], &[Agents, Headset]),
+            vec![Agents, Headset]
+        );
+        assert_eq!(
+            reconcile_island_order(&[Media, Agents], &[Media, Agents, Headset]),
+            vec![Media, Agents, Headset]
+        );
+        assert_eq!(
+            reconcile_island_order(&[Media, Agents], &[Media, Agents, Notice]),
+            vec![Media, Agents, Notice]
+        );
+        assert_eq!(
+            reconcile_island_order(&[Agents, Headset], &[Media, Agents, Headset]),
+            vec![Agents, Headset, Media]
+        );
+        assert_eq!(
+            reconcile_island_order(&[Media, Agents, Headset], &[Media, Headset]),
+            vec![Media, Headset]
+        );
+    }
+
+    #[test]
+    fn taskbar_airpods_slots_match_shared_battery_slots() {
+        use crate::layout::AirPodsSlotKind;
+        use beautify_core::model::{AirPodsModel, AirPodsPodState, AirPodsSnapshot};
+        let pod = |b| AirPodsPodState {
+            battery: Some(b),
+            charging: false,
+        };
+        let mut state = WidgetState::new(Config::default());
+        assert_eq!(state.airpods_slots(), [None, None, None]);
+
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::GenericHeadset,
+            connected: true,
+            overall_battery: pod(80),
+            ..Default::default()
+        });
+        assert_eq!(
+            state.airpods_slots(),
+            [Some(AirPodsSlotKind::Headset), None, None]
+        );
+
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::AirPodsPro2,
+            connected: true,
+            left: pod(90),
+            right: pod(85),
+            ..Default::default()
+        });
+        assert_eq!(
+            state.airpods_slots(),
+            [
+                Some(AirPodsSlotKind::Left),
+                Some(AirPodsSlotKind::Right),
+                None
+            ]
+        );
+
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::AirPodsPro2,
+            connected: true,
+            left: pod(90),
+            right: pod(85),
+            case: pod(60),
+            ..Default::default()
+        });
+        assert_eq!(
+            state.airpods_slots(),
+            [
+                Some(AirPodsSlotKind::Left),
+                Some(AirPodsSlotKind::Right),
+                Some(AirPodsSlotKind::Case),
+            ]
+        );
     }
 }

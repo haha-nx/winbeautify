@@ -1156,7 +1156,7 @@ impl Painter {
             } else if snap.paired {
                 format!("{} · 已配对（未连接）", snap.model.short_name())
             } else {
-                "请打开耳机盒靠近电脑或先在系统蓝牙中配对".to_string()
+                "请连接蓝牙耳机或打开耳机盒靠近电脑".to_string()
             }
         };
         let info_l = icon_box.right + metrics.px(10.0);
@@ -1233,24 +1233,36 @@ impl Painter {
         }
         self.text_in(canvas, ap.audio_btn, audio_label, &btn_fmt, audio_fg);
 
-        // 2. Battery Meters Row
-        let labels = if snap.model.is_over_ear() {
-            [snap.model.short_name(), "", ""]
+        // 2. Adaptive 3 / 2 / 1 Battery Meters Row driven by shared `battery_slots()`.
+        let raw_slots = snap.battery_slots();
+        let display_slots: &[beautify_core::model::BatterySlotKind] = if raw_slots.is_empty() {
+            &[beautify_core::model::BatterySlotKind::Overall]
         } else {
-            ["左耳", "右耳", "充电盒"]
+            raw_slots
         };
-        let pods = if snap.is_active() {
-            [snap.left, snap.right, snap.case]
-        } else {
-            [Default::default(); 3]
-        };
-        for i in 0..3 {
+        for (i, &slot_kind) in display_slots.iter().take(3).enumerate() {
             let Some(cell) = ap.meters[i] else {
                 continue;
             };
             canvas.fill_rounded(cell, card_r, palette.control);
             canvas.stroke_rounded(cell, card_r, palette.control_border, 1.0);
-            let pod = pods[i];
+            let pod = if snap.is_active() {
+                snap.slot_state(slot_kind)
+            } else {
+                Default::default()
+            };
+            let lbl_text = match slot_kind {
+                beautify_core::model::BatterySlotKind::Left => "左耳",
+                beautify_core::model::BatterySlotKind::Right => "右耳",
+                beautify_core::model::BatterySlotKind::Case => "充电盒",
+                beautify_core::model::BatterySlotKind::Overall => {
+                    if snap.is_active() && snap.model.is_over_ear() {
+                        snap.model.short_name()
+                    } else {
+                        "整机电量"
+                    }
+                }
+            };
             let lbl_r = Rect::new(
                 cell.left + metrics.px(10.0),
                 cell.top + metrics.px(5.0),
@@ -1263,7 +1275,7 @@ impl Painter {
                 cell.right - metrics.px(10.0),
                 cell.bottom - metrics.px(12.0),
             );
-            self.text_in(canvas, lbl_r, labels[i], &sub_fmt, palette.text_dim);
+            self.text_in(canvas, lbl_r, lbl_text, &sub_fmt, palette.text_dim);
 
             let val_color = if pod.charging {
                 rgba(0x2E, 0xCC, 0x71, 1.0)

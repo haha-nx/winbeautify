@@ -5,6 +5,7 @@ use beautify_core::model::AirPodsModel;
 use beautify_core::Config;
 
 use crate::layout::{self, Metrics, Rect, Transport};
+use crate::state::IslandSlotKind;
 
 /// Scale multiplier shrinking the Dynamic Island default `100%` to 80% of
 /// the prior oversized baseline.
@@ -63,6 +64,7 @@ pub const AIRPODS_STRIP_H: f32 = 42.0;
 pub const AIRPODS_STRIP_GAP: f32 = 8.0;
 
 /// Transient notification capsule & expanded banner metrics.
+pub const HEADSET_SPLIT_MAX_W: f32 = 168.0;
 pub const NOTICE_SPLIT_MAX_W: f32 = 168.0;
 pub const NOTICE_TEXT_MAX_W: f32 = 128.0;
 pub const NOTICE_HEADER_H: f32 = 22.0;
@@ -97,7 +99,7 @@ pub const CTRL_TOGGLE_W: f32 = 46.0;
 pub const CTRL_H: f32 = 30.0;
 pub const CTRL_GAP: f32 = 18.0;
 
-pub const PILL_LYRIC_PX: f32 = 16.5;
+pub const PILL_LYRIC_PX: f32 = 13.5;
 pub const CARD_LINE1_PX: f32 = 16.5;
 pub const CARD_LINE2_PX: f32 = 13.0;
 pub const CARD_TIME_PX: f32 = 10.5;
@@ -456,7 +458,123 @@ pub fn split_airpods_pill_width(text_w: f32, metrics: &Metrics) -> f32 {
     let left_pad = 7.0 * s;
     let gap = 5.0 * s;
     let right_pad = 8.0 * s;
-    (left_pad + icon_d + gap + text_w + right_pad).max(SPLIT_BADGE_SIZE * s)
+    let clamped_tw = text_w.clamp(12.0 * s, (HEADSET_SPLIT_MAX_W - 38.0) * s);
+    (left_pad + icon_d + gap + clamped_tw + right_pad)
+        .clamp(SPLIT_BADGE_SIZE * s, HEADSET_SPLIT_MAX_W * s)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IslandSlotGeom {
+    pub kind: IslandSlotKind,
+    pub width: f32,
+    pub presence: f32,
+}
+
+/// Lay out 1..=4 independent island capsules left-to-right, centered within `window`
+/// and clamped inside `max_total_w` so settled capsules never overlap or overflow the screen.
+pub fn layout_island_slots(
+    window: Rect,
+    slots: &[IslandSlotGeom],
+    metrics: &Metrics,
+    max_total_w: f32,
+) -> Vec<(IslandSlotKind, Rect)> {
+    let s = metrics.scale;
+    let pill_h = PILL_HEIGHT * s;
+    let top = window.top + inset(metrics);
+    let cy = top + pill_h * 0.5;
+    let d = SPLIT_BADGE_SIZE * s;
+    let max_w = max_total_w.max(pill_h);
+
+    let mut items: Vec<(IslandSlotKind, f32, f32)> = Vec::with_capacity(slots.len());
+    for (idx, slot) in slots.iter().enumerate() {
+        let sep = slot.presence.clamp(0.0, 1.12);
+        if idx > 0 && sep <= 0.002 {
+            continue;
+        }
+        let bw = if idx == 0 {
+            slot.width.max(pill_h)
+        } else {
+            lerp(pill_h, slot.width.max(pill_h), (sep * 1.18).clamp(0.0, 1.0))
+        };
+        let gap = if idx == 0 {
+            0.0
+        } else if sep <= 0.44 {
+            let k = smoothstep(0.0, 0.44, sep);
+            lerp(-bw, -1.5 * s, k)
+        } else if sep <= 0.88 {
+            let k = (sep - 0.44) / 0.44;
+            lerp(-1.5 * s, BRIDGE_MAX_GAP * s, k)
+        } else {
+            let k = (sep - 0.88) / 0.12;
+            BRIDGE_MAX_GAP * s + (SPLIT_GAP - BRIDGE_MAX_GAP) * s * k
+        };
+        items.push((slot.kind, bw, gap));
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    // Clamp total settled span inside `max_w` by compressing flexible widths first.
+    let gap_sum: f32 = items.iter().skip(1).map(|(_, _, g)| g.max(0.0)).sum();
+    let width_sum: f32 = items.iter().map(|(_, w, _)| *w).sum();
+    if width_sum + gap_sum > max_w {
+        let avail = (max_w - gap_sum).max(items.len() as f32 * (pill_h * 0.6));
+        let flex_sum: f32 = items.iter().map(|(_, w, _)| (*w - pill_h).max(0.0)).sum();
+        if avail >= items.len() as f32 * pill_h && flex_sum > 0.0 {
+            let excess = (width_sum - avail).min(flex_sum);
+            for item in &mut items {
+                let flex = (item.1 - pill_h).max(0.0);
+                item.1 -= excess * (flex / flex_sum);
+            }
+        } else {
+            let scale_f = (avail / width_sum.max(1.0)).clamp(0.2, 1.0);
+            for item in &mut items {
+                item.1 *= scale_f;
+            }
+        }
+    }
+
+    let mut rects = Vec::with_capacity(items.len());
+    let mut prev_right = 0.0f32;
+    let mut min_left = f32::MAX;
+    let mut max_right = f32::MIN;
+    for (idx, (kind, w, gap)) in items.into_iter().enumerate() {
+        let left = if idx == 0 { 0.0 } else { prev_right + gap };
+        let right = left + w;
+        min_left = min_left.min(left);
+        max_right = max_right.max(right);
+        prev_right = right;
+        rects.push((kind, Rect::new(left, cy - d * 0.5, right, cy + d * 0.5)));
+    }
+    let group_w = (max_right - min_left).max(0.0);
+    let ins = inset(metrics);
+    let target_left = (window.center_x() - group_w * 0.5)
+        .max(window.left + ins)
+        .min((window.right - ins - group_w).max(window.left + ins));
+    let shift = target_left - min_left;
+    for (_, r) in &mut rects {
+        r.left += shift;
+        r.right += shift;
+    }
+    rects
+}
+
+pub fn hit_test_collapsed_slots(
+    rects: &[(IslandSlotKind, Rect)],
+    x: f32,
+    y: f32,
+) -> Option<IslandHit> {
+    for &(kind, rect) in rects.iter().rev() {
+        if rect.contains(x, y) {
+            return Some(match kind {
+                IslandSlotKind::Media => IslandHit::Expand,
+                IslandSlotKind::Agents => IslandHit::AgentBadge,
+                IslandSlotKind::Headset => IslandHit::AirPodsBadge,
+                IslandSlotKind::Notice => IslandHit::NoticeBadge,
+            });
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -582,26 +700,29 @@ pub fn collapsed_agent_chips_layout(
 }
 
 /// Compact backing layered window size for the settled collapsed capsule state
-/// (including multi-agent split chips and entrance bounce headroom), cutting
-/// steady-state pixel buffer memory by ~7–8× compared to the full expanded card.
+fn max_island_strip_width(cfg: &Config, metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    let agents_w = 240.0 * s;
+    let headset_w = HEADSET_SPLIT_MAX_W * s;
+    let notice_w = NOTICE_SPLIT_MAX_W * s;
+    let gaps = SPLIT_GAP * s * 3.0;
+    (CARD_WIDTH * s).max(max_collapsed_width(cfg, metrics) + gaps + agents_w + headset_w + notice_w)
+}
+
+/// Steady-state backing layered window size covering collapsed multi-island strips.
 pub fn collapsed_window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
     let s = metrics.scale;
     let pad = 2.0 * inset(metrics);
-    let max_split_w = 280.0 * s;
-    let split_extra = SPLIT_GAP * s + max_split_w;
-    let w = (CARD_WIDTH * s).max(max_collapsed_width(cfg, metrics) + split_extra) + pad;
+    let w = max_island_strip_width(cfg, metrics) + pad;
     let h = PILL_HEIGHT.max(SPLIT_BADGE_SIZE) * s + pad + 14.0 * s;
     (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32)
 }
 
-/// Fixed backing layered window size covering both collapsed (including multi-agent split chips)
+/// Fixed backing layered window size covering both collapsed multi-island strips
 /// and expanded card shapes with zero runtime window resizes during animations.
 pub fn window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
-    let s = metrics.scale;
     let pad = 2.0 * inset(metrics);
-    let max_split_w = 280.0 * s;
-    let split_extra = SPLIT_GAP * s + max_split_w;
-    let w = (CARD_WIDTH * s).max(max_collapsed_width(cfg, metrics) + split_extra) + pad;
+    let w = max_island_strip_width(cfg, metrics) + pad;
     let h = expanded_card_height_with_notice(
         true,
         cfg.airpods.enabled && cfg.airpods.show_in_island,
@@ -902,10 +1023,64 @@ pub fn expanded_layout(
     }
 }
 
+/// Divide the battery meter row evenly into 3 (L/R/Case), 2 (L/R), or 1 (overall) card.
+pub fn headset_card_meters(
+    left: f32,
+    right: f32,
+    top: f32,
+    height: f32,
+    gap: f32,
+    slot_count: usize,
+) -> [Option<Rect>; 3] {
+    match slot_count {
+        3.. => {
+            let cell_w = ((right - left - gap * 2.0) / 3.0).max(24.0);
+            [
+                Some(Rect::new(left, top, left + cell_w, top + height)),
+                Some(Rect::new(
+                    left + cell_w + gap,
+                    top,
+                    left + cell_w * 2.0 + gap,
+                    top + height,
+                )),
+                Some(Rect::new(
+                    left + (cell_w + gap) * 2.0,
+                    top,
+                    right,
+                    top + height,
+                )),
+            ]
+        }
+        2 => {
+            let cell_w = ((right - left - gap) * 0.5).max(24.0);
+            [
+                Some(Rect::new(left, top, left + cell_w, top + height)),
+                Some(Rect::new(left + cell_w + gap, top, right, top + height)),
+                None,
+            ]
+        }
+        _ => [Some(Rect::new(left, top, right, top + height)), None, None],
+    }
+}
+
 pub fn airpods_card_layout(
     shell: Rect,
     has_media: bool,
     model: AirPodsModel,
+    metrics: &Metrics,
+) -> AirPodsCardLayout {
+    airpods_card_layout_slots(
+        shell,
+        has_media,
+        if model.is_over_ear() { 1 } else { 3 },
+        metrics,
+    )
+}
+
+pub fn airpods_card_layout_slots(
+    shell: Rect,
+    has_media: bool,
+    slot_count: usize,
     metrics: &Metrics,
 ) -> AirPodsCardLayout {
     let s = metrics.scale;
@@ -948,7 +1123,7 @@ pub fn airpods_card_layout(
         };
     }
 
-    // Standalone lid-open popup card: Name + Battery cards + Connect / Ignore buttons.
+    // Standalone popup card: Name + adaptive 3/2/1 Battery cards + Connect / Ignore buttons.
     let hdr_top = shell.top + pad;
     let hdr_h = AIRPODS_SOLO_HDR_H * s;
     let header = Rect::new(left, hdr_top, right, hdr_top + hdr_h);
@@ -956,52 +1131,7 @@ pub fn airpods_card_layout(
     let meters_top = hdr_top + hdr_h + 8.0 * s;
     let meters_h = AIRPODS_METERS_H * s;
     let meter_gap = 8.0 * s;
-    let meters = if model.is_over_ear() {
-        [
-            Some(Rect::new(left, meters_top, right, meters_top + meters_h)),
-            None,
-            None,
-        ]
-    } else if model.has_case() {
-        let cell_w = ((right - left - meter_gap * 2.0) / 3.0).max(24.0);
-        [
-            Some(Rect::new(
-                left,
-                meters_top,
-                left + cell_w,
-                meters_top + meters_h,
-            )),
-            Some(Rect::new(
-                left + cell_w + meter_gap,
-                meters_top,
-                left + cell_w * 2.0 + meter_gap,
-                meters_top + meters_h,
-            )),
-            Some(Rect::new(
-                left + (cell_w + meter_gap) * 2.0,
-                meters_top,
-                right,
-                meters_top + meters_h,
-            )),
-        ]
-    } else {
-        let cell_w = ((right - left - meter_gap) * 0.5).max(24.0);
-        [
-            Some(Rect::new(
-                left,
-                meters_top,
-                left + cell_w,
-                meters_top + meters_h,
-            )),
-            Some(Rect::new(
-                left + cell_w + meter_gap,
-                meters_top,
-                right,
-                meters_top + meters_h,
-            )),
-            None,
-        ]
-    };
+    let meters = headset_card_meters(left, right, meters_top, meters_h, meter_gap, slot_count);
 
     let act_top = meters_top + meters_h + 10.0 * s;
     let act_h = AIRPODS_ACTION_BAR_H * s;
@@ -1286,9 +1416,10 @@ mod tests {
             "default island shrinks to 80% baseline"
         );
         assert!(
-            (PILL_LYRIC_PX - CARD_LINE1_PX).abs() < f32::EPSILON,
-            "collapsed pill lyric font size must match expanded card line1 size"
+            (PILL_LYRIC_PX - 13.5).abs() < f32::EPSILON,
+            "collapsed pill lyric font size must unify with chip text at 13.5"
         );
+        const { assert!(CARD_LINE1_PX >= PILL_LYRIC_PX) };
 
         // Changing widget.scale must NOT alter Dynamic Island metrics; island.scale does.
         cfg.widget.scale = 1.6;
@@ -1554,5 +1685,66 @@ mod tests {
             ch * 4 < eh,
             "collapsed backing height ({ch}) should be at least 4x smaller than expanded ({eh})"
         );
+    }
+
+    #[test]
+    fn layout_island_slots_orders_left_to_right_without_overlap_and_clamps_to_screen() {
+        let cfg = Config::default();
+        let m = island_metrics(&cfg, 96);
+        let win = Rect::new(0.0, 0.0, 520.0, 60.0);
+        let max_total = win.width() - 2.0 * inset(&m);
+        let specs = [
+            IslandSlotGeom {
+                kind: IslandSlotKind::Agents,
+                width: 180.0,
+                presence: 1.0,
+            },
+            IslandSlotGeom {
+                kind: IslandSlotKind::Headset,
+                width: 168.0,
+                presence: 1.0,
+            },
+            IslandSlotGeom {
+                kind: IslandSlotKind::Media,
+                width: 240.0,
+                presence: 1.0,
+            },
+            IslandSlotGeom {
+                kind: IslandSlotKind::Notice,
+                width: 168.0,
+                presence: 1.0,
+            },
+        ];
+        let rects = layout_island_slots(win, &specs, &m, max_total);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects[0].0, IslandSlotKind::Agents);
+        assert_eq!(rects[1].0, IslandSlotKind::Headset);
+        assert_eq!(rects[2].0, IslandSlotKind::Media);
+        assert_eq!(rects[3].0, IslandSlotKind::Notice);
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0].1.right < pair[1].1.left,
+                "capsules must not overlap"
+            );
+        }
+        assert!(rects[0].1.left >= win.left + inset(&m) - 0.5);
+        assert!(rects[3].1.right <= win.right - inset(&m) + 0.5);
+    }
+
+    #[test]
+    fn headset_card_meters_handles_3_2_and_1_slots() {
+        let m3 = headset_card_meters(10.0, 310.0, 0.0, 50.0, 10.0, 3);
+        assert!(m3.iter().all(Option::is_some));
+        assert!((m3[0].unwrap().width() - m3[1].unwrap().width()).abs() < 0.5);
+        assert!((m3[2].unwrap().right - 310.0).abs() < 0.5);
+
+        let m2 = headset_card_meters(10.0, 310.0, 0.0, 50.0, 10.0, 2);
+        assert!(m2[0].is_some() && m2[1].is_some() && m2[2].is_none());
+        assert!((m2[0].unwrap().width() - m2[1].unwrap().width()).abs() < 0.5);
+        assert!((m2[1].unwrap().right - 310.0).abs() < 0.5);
+
+        let m1 = headset_card_meters(10.0, 310.0, 0.0, 50.0, 10.0, 1);
+        assert!(m1[0].is_some() && m1[1].is_none() && m1[2].is_none());
+        assert!((m1[0].unwrap().width() - 300.0).abs() < 0.5);
     }
 }

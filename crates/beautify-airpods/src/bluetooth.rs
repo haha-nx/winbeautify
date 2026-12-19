@@ -13,6 +13,11 @@ use windows::Devices::Bluetooth::Advertisement::{
     BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
     BluetoothLEScanningMode,
 };
+use windows::Devices::Bluetooth::BluetoothLEDevice;
+use windows::Devices::Bluetooth::GenericAttributeProfile::{
+    GattCharacteristic, GattCharacteristicUuids, GattCommunicationStatus, GattDescriptorUuids,
+    GattDeviceService, GattServiceUuids,
+};
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Bluetooth::{
@@ -21,8 +26,14 @@ use windows::Win32::Devices::Bluetooth::{
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
     BLUETOOTH_SERVICE_ENABLE,
 };
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+    HDEVINFO, SP_DEVINFO_DATA,
+};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Devices::Properties::{DEVPROPTYPE, DEVPROP_TYPE_BYTE};
+use windows::Win32::Foundation::{CloseHandle, DEVPROPKEY};
 use windows::Win32::Media::Audio::{
     eRender, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, IPart, MMDeviceEnumerator,
     DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED,
@@ -42,6 +53,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_future::{AsyncStatus, IAsyncOperation};
 
 use crate::ble::{
     decode_apple_manufacturer_data, infer_model_from_name, model_from_usb_pid, BleContinuityPacket,
@@ -53,8 +65,22 @@ const BT_HANDSFREE_GUID: GUID = GUID::from_u128(0x0000111e_0000_1000_8000_00805f
 const KSPROPSETID_BT_AUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d);
 const KSPROPERTY_ONESHOT_RECONNECT: u32 = 0;
 const KSPROPERTY_ONESHOT_DISCONNECT: u32 = 1;
+const DEVPKEY_BLUETOOTH_BATTERY_LEVEL: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
+    pid: 2,
+};
+const GATT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A Classic Bluetooth AirPods / Beats entry discovered from Windows Bluetooth device registry.
+/// Optional battery readings fetched once from standard BLE GATT Battery Service (`0x180F`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GattBatteryReading {
+    pub overall: Option<u8>,
+    pub left: Option<u8>,
+    pub right: Option<u8>,
+    pub case: Option<u8>,
+}
+
+/// A Classic Bluetooth audio headset entry discovered from Windows Bluetooth device registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassicAirPodsDevice {
     pub address: u64,
@@ -85,10 +111,10 @@ impl Drop for ComGuard {
     }
 }
 
-/// Query Windows paired/connected Bluetooth devices without issuing a slow radio inquiry.
+/// Query Windows paired/connected Classic Bluetooth audio headsets without issuing a slow radio inquiry.
 ///
-/// Matches by Bluetooth friendly name (`AirPods` / `Beats`) AND falls back to Windows
-/// `BTHPORT` registry `VendorID == 0x004C` + `ProductID` so renamed AirPods still match.
+/// Includes Apple/Beats devices (exact VID/PID model mapping) and generic Bluetooth headsets
+/// matching Bluetooth Audio/Video headset CoD minor classes or headset naming hints.
 pub fn query_classic_airpods() -> Vec<ClassicAirPodsDevice> {
     let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
         dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
@@ -114,25 +140,18 @@ pub fn query_classic_airpods() -> Vec<ClassicAirPodsDevice> {
     loop {
         let address = unsafe { info.Address.Anonymous.ullLong };
         let name = utf16_cstr(&info.szName);
-        let major_audio = (info.ulClassofDevice & 0x1F00) == 0x0400;
-        if !is_find_my_subdevice(&name, major_audio) {
-            let model = infer_model_from_name(&name).or_else(|| {
-                if major_audio {
-                    registry_apple_product_model(address)
-                } else {
-                    None
-                }
+        let cod = info.ulClassofDevice;
+        let major_audio = (cod & 0x1F00) == 0x0400;
+        if !is_find_my_subdevice(&name, major_audio) && is_headset_cod(cod, &name) {
+            let apple_pid_model = registry_apple_product_model(address);
+            let model = classify_bluetooth_model(&name, cod, apple_pid_model);
+            devices.push(ClassicAirPodsDevice {
+                address,
+                name,
+                model,
+                connected: info.fConnected.as_bool(),
+                paired: info.fAuthenticated.as_bool() || info.fRemembered.as_bool(),
             });
-
-            if let Some(model) = model {
-                devices.push(ClassicAirPodsDevice {
-                    address,
-                    name,
-                    model,
-                    connected: info.fConnected.as_bool(),
-                    paired: info.fAuthenticated.as_bool() || info.fRemembered.as_bool(),
-                });
-            }
         }
 
         info = BLUETOOTH_DEVICE_INFO {
@@ -150,6 +169,316 @@ pub fn query_classic_airpods() -> Vec<ClassicAirPodsDevice> {
 
     devices.sort_by_key(|d| (!d.connected, !d.paired));
     devices
+}
+
+/// Returns true when a Classic Bluetooth device Class of Device (CoD) or name indicates a headset/earbuds.
+/// Filters out pure speakers, microphones, car kits, and TVs unless the name explicitly indicates a headset.
+pub fn is_headset_cod(cod: u32, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let name_is_headset = infer_model_from_name(name).is_some()
+        || [
+            "headphone",
+            "headset",
+            "earbud",
+            "earphone",
+            "buds",
+            "freebuds",
+            "airpods",
+            "beats",
+            "tws",
+            "wh-",
+            "wf-",
+            "耳机",
+            "耳麦",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    if name_is_headset {
+        return true;
+    }
+    let major_audio = (cod & 0x1F00) == 0x0400;
+    if !major_audio {
+        return false;
+    }
+    let minor = (cod & 0x00FC) >> 2;
+    matches!(minor, 0x01 | 0x02 | 0x06 | 0x07)
+}
+
+/// Map a Bluetooth headset to an exact Apple/Beats model or generic over-ear/earbuds class.
+pub fn classify_bluetooth_model(
+    name: &str,
+    _cod: u32,
+    apple_pid_model: Option<AirPodsModel>,
+) -> AirPodsModel {
+    if let Some(m) = apple_pid_model.filter(|m| *m != AirPodsModel::Unknown) {
+        return m;
+    }
+    if let Some(m) = infer_model_from_name(name) {
+        return m;
+    }
+    let lower = name.to_ascii_lowercase();
+    let looks_earbuds = [
+        "buds",
+        "pods",
+        "earbud",
+        "earphone",
+        "freebuds",
+        "tws",
+        "wf-",
+        "in-ear",
+        "入耳",
+        "真无线",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if looks_earbuds {
+        AirPodsModel::GenericEarbuds
+    } else {
+        AirPodsModel::GenericHeadset
+    }
+}
+
+struct DevInfoGuard(HDEVINFO);
+
+impl Drop for DevInfoGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_pnp_battery_byte(raw: Option<u8>) -> Option<u8> {
+    raw.filter(|&pct| pct <= 100)
+}
+
+/// Read the standard Windows PnP `DEVPKEY_Bluetooth_BatteryLevel` (0..=100) for a Classic BT MAC address.
+pub fn query_pnp_battery_level(address: u64) -> Option<u8> {
+    if address == 0 {
+        return None;
+    }
+    let addr_hex = format!("{address:012X}");
+    let raw_set =
+        unsafe { SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES) }.ok()?;
+    let guard = DevInfoGuard(raw_set);
+
+    let mut idx = 0u32;
+    let mut best: Option<u8> = None;
+    let mut id_buf = [0u16; 512];
+    loop {
+        let mut dev_info = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe { SetupDiEnumDeviceInfo(guard.0, idx, &mut dev_info) }.is_err() {
+            break;
+        }
+        idx = idx.saturating_add(1);
+
+        let mut needed = 0u32;
+        if unsafe {
+            SetupDiGetDeviceInstanceIdW(guard.0, &dev_info, Some(&mut id_buf), Some(&mut needed))
+        }
+        .is_err()
+        {
+            continue;
+        }
+        let instance_id = utf16_cstr(&id_buf).to_ascii_uppercase();
+        if !instance_id.starts_with("BTHENUM\\") && !instance_id.starts_with("BTHLE\\") {
+            continue;
+        }
+        if !instance_id.contains(&addr_hex) {
+            continue;
+        }
+
+        let mut prop_type = DEVPROPTYPE::default();
+        let mut byte = [0u8; 1];
+        let mut req_size = 0u32;
+        let ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                guard.0,
+                &dev_info,
+                &DEVPKEY_BLUETOOTH_BATTERY_LEVEL,
+                &mut prop_type,
+                Some(&mut byte),
+                Some(&mut req_size),
+                0,
+            )
+        };
+        if ok.is_ok() && prop_type == DEVPROP_TYPE_BYTE && req_size >= 1 {
+            if let Some(pct) = parse_pnp_battery_byte(Some(byte[0])) {
+                best = Some(pct);
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn map_gatt_battery_readings(readings: &[(Option<String>, u8)]) -> GattBatteryReading {
+    let mut out = GattBatteryReading::default();
+    let valid: Vec<_> = readings
+        .iter()
+        .filter_map(|(label, pct)| (*pct <= 100).then_some((label.as_deref(), *pct)))
+        .collect();
+    if valid.is_empty() {
+        return out;
+    }
+    if valid.len() == 1 && valid[0].0.is_none() {
+        out.overall = Some(valid[0].1);
+        return out;
+    }
+    let mut matched_labeled = false;
+    for (label, pct) in &valid {
+        if let Some(lbl) = label {
+            let lower = lbl.to_ascii_lowercase();
+            if lower.contains("left") || lower.contains("左") {
+                out.left = Some(*pct);
+                matched_labeled = true;
+            } else if lower.contains("right") || lower.contains("右") {
+                out.right = Some(*pct);
+                matched_labeled = true;
+            } else if lower.contains("case")
+                || lower.contains("box")
+                || lower.contains("充电盒")
+                || lower.contains("仓")
+            {
+                out.case = Some(*pct);
+                matched_labeled = true;
+            }
+        }
+    }
+    if !matched_labeled {
+        out.overall = Some(valid[0].1);
+    }
+    out
+}
+
+fn wait_async<T: windows::core::RuntimeType>(
+    op: &windows::core::Result<IAsyncOperation<T>>,
+) -> Option<T> {
+    let op = op.as_ref().ok()?;
+    let deadline = std::time::Instant::now() + GATT_TIMEOUT;
+    loop {
+        match op.Status() {
+            Ok(AsyncStatus::Completed) => return op.GetResults().ok(),
+            Ok(AsyncStatus::Error) | Ok(AsyncStatus::Canceled) | Err(_) => return None,
+            Ok(AsyncStatus::Started) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = op.Cancel();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Perform one-shot read of standard BLE GATT Battery Service (`0x180F` / `0x2A19`),
+/// immediately closing and dropping all WinRT services and device handles afterward.
+pub fn probe_gatt_batteries_once(address: u64) -> GattBatteryReading {
+    if address == 0 {
+        return GattBatteryReading::default();
+    }
+    let dev_res = BluetoothLEDevice::FromBluetoothAddressAsync(address);
+    let Some(device) = wait_async(&dev_res) else {
+        tracing::debug!(address, "BLE GATT battery probe: device unavailable");
+        return GattBatteryReading::default();
+    };
+    let mut readings = Vec::new();
+    let svc_uuid = GattServiceUuids::Battery().ok();
+    if let Some(uuid) = svc_uuid {
+        let svc_op = device.GetGattServicesForUuidAsync(uuid);
+        if let Some(result) = wait_async(&svc_op) {
+            if result.Status().ok() == Some(GattCommunicationStatus::Success) {
+                if let Ok(services) = result.Services() {
+                    for service in services {
+                        collect_service_batteries(&service, &mut readings);
+                        let _ = service.Close();
+                    }
+                }
+            }
+        }
+    }
+    let _ = device.Close();
+    map_gatt_battery_readings(&readings)
+}
+
+fn collect_service_batteries(
+    service: &GattDeviceService,
+    readings: &mut Vec<(Option<String>, u8)>,
+) {
+    let Ok(batt_uuid) = GattCharacteristicUuids::BatteryLevel() else {
+        return;
+    };
+    let chars_op = service.GetCharacteristicsForUuidAsync(batt_uuid);
+    let Some(char_res) = wait_async(&chars_op) else {
+        return;
+    };
+    if char_res.Status().ok() != Some(GattCommunicationStatus::Success) {
+        return;
+    }
+    let Ok(chars) = char_res.Characteristics() else {
+        return;
+    };
+    for ch in chars {
+        let val_op = ch.ReadValueAsync();
+        let Some(val_res) = wait_async(&val_op) else {
+            continue;
+        };
+        if val_res.Status().ok() != Some(GattCommunicationStatus::Success) {
+            continue;
+        }
+        let Ok(buf) = val_res.Value() else {
+            continue;
+        };
+        let Ok(len) = buf.Length() else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        let Ok(reader) = DataReader::FromBuffer(&buf) else {
+            continue;
+        };
+        let Ok(pct) = reader.ReadByte() else {
+            continue;
+        };
+        let label = read_characteristic_description(&ch);
+        readings.push((label, pct));
+    }
+}
+
+fn read_characteristic_description(ch: &GattCharacteristic) -> Option<String> {
+    let desc_uuid = GattDescriptorUuids::CharacteristicUserDescription().ok()?;
+    let desc_op = ch.GetDescriptorsForUuidAsync(desc_uuid);
+    let desc_res = wait_async(&desc_op)?;
+    if desc_res.Status().ok() != Some(GattCommunicationStatus::Success) {
+        return None;
+    }
+    let descs = desc_res.Descriptors().ok()?;
+    let desc = descs.GetAt(0).ok()?;
+    let val_op = desc.ReadValueAsync();
+    let val_res = wait_async(&val_op)?;
+    if val_res.Status().ok() != Some(GattCommunicationStatus::Success) {
+        return None;
+    }
+    let buf = val_res.Value().ok()?;
+    let len = buf.Length().ok()? as usize;
+    if len == 0 || len > 128 {
+        return None;
+    }
+    let reader = DataReader::FromBuffer(&buf).ok()?;
+    let mut bytes = vec![0u8; len];
+    reader.ReadBytes(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes)
+        .trim_matches(char::from(0))
+        .trim()
+        .to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 fn is_find_my_subdevice(name: &str, major_audio: bool) -> bool {
@@ -183,8 +512,9 @@ fn registry_apple_product_model(address: u64) -> Option<AirPodsModel> {
     {
         return None;
     }
-    let vid = reg_read_dword(key, w!("VendorID"));
-    let pid = reg_read_dword(key, w!("ProductID"));
+    // Windows BTHPORT stores `VID`/`PID` (not `VendorID`/`ProductID`) on paired Bluetooth devices.
+    let vid = reg_read_dword(key, w!("VID")).or_else(|| reg_read_dword(key, w!("VendorID")));
+    let pid = reg_read_dword(key, w!("PID")).or_else(|| reg_read_dword(key, w!("ProductID")));
     unsafe {
         let _ = RegCloseKey(key);
     }
@@ -242,11 +572,10 @@ pub(crate) fn pick_best_airpods_endpoint(
     let matches_airpods = |ep: &device::AudioDevice| {
         let lower = ep.name.to_ascii_lowercase();
         if let Some(target) = &target_lower {
-            if lower.contains(target) || target.contains(&lower) {
-                return true;
-            }
+            lower.contains(target) || target.contains(&lower)
+        } else {
+            infer_model_from_name(&ep.name).is_some()
         }
-        infer_model_from_name(&ep.name).is_some()
     };
 
     let mut best: Option<&device::AudioDevice> = None;
@@ -308,10 +637,11 @@ fn find_all_airpods_endpoint_ids(device_name: Option<&str>) -> Vec<String> {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        let matched = target_lower
-            .as_ref()
-            .is_some_and(|t| lower.contains(t) || t.contains(&lower))
-            || infer_model_from_name(&name).is_some();
+        let matched = if let Some(t) = target_lower.as_ref() {
+            lower.contains(t) || t.contains(&lower)
+        } else {
+            infer_model_from_name(&name).is_some()
+        };
         if !matched {
             continue;
         }
@@ -472,7 +802,7 @@ pub fn connect_classic_airpods(
         Err(errors
             .into_iter()
             .next()
-            .unwrap_or_else(|| "未找到可连接的已配对 AirPods 设备".to_string()))
+            .unwrap_or_else(|| "未找到可连接的已配对蓝牙耳机设备".to_string()))
     }
 }
 
@@ -632,5 +962,96 @@ mod tests {
         assert!(is_find_my_subdevice("AirPods 查找", false));
         assert!(!is_find_my_subdevice("AirPods Pro", false));
         assert!(!is_find_my_subdevice("AirPods Pro - Find My", true));
+    }
+
+    #[test]
+    fn accepts_headset_cod_and_rejects_speakers_and_cars() {
+        assert!(is_headset_cod(0x240404, "Office Headset"));
+        assert!(is_headset_cod(0x240408, "Handsfree Ear"));
+        assert!(is_headset_cod(0x240418, "Studio Headphones"));
+        assert!(is_headset_cod(0x24041C, "Portable Audio"));
+        assert!(!is_headset_cod(0x240414, "Living Room Speaker"));
+        assert!(!is_headset_cod(0x240420, "My Car"));
+        assert!(is_headset_cod(0x000000, "Sony WH-1000XM5"));
+        assert!(is_headset_cod(0x000000, "Galaxy Buds3"));
+    }
+
+    #[test]
+    fn classifies_generic_headset_vs_earbuds_and_prefers_apple_pid() {
+        assert_eq!(
+            classify_bluetooth_model("AirPods Pro", 0x240418, Some(AirPodsModel::AirPodsPro2UsbC)),
+            AirPodsModel::AirPodsPro2UsbC
+        );
+        assert_eq!(
+            classify_bluetooth_model("Galaxy Buds3", 0x240418, None),
+            AirPodsModel::GenericEarbuds
+        );
+        assert_eq!(
+            classify_bluetooth_model("Sony WF-1000XM5", 0x240404, None),
+            AirPodsModel::GenericEarbuds
+        );
+        assert_eq!(
+            classify_bluetooth_model("WH-1000XM5", 0x240418, None),
+            AirPodsModel::GenericHeadset
+        );
+    }
+
+    #[test]
+    fn pick_best_airpods_endpoint_prefers_exact_device_name_over_other_headset() {
+        let endpoints = vec![
+            device::AudioDevice {
+                id: "ap-1".into(),
+                name: "耳机 (AirPods Pro Stereo)".into(),
+                kind: DeviceKind::Headphones,
+                is_default: true,
+            },
+            device::AudioDevice {
+                id: "sony-1".into(),
+                name: "耳机 (WH-1000XM5 Stereo)".into(),
+                kind: DeviceKind::Headphones,
+                is_default: false,
+            },
+        ];
+        let (id, is_default) = pick_best_airpods_endpoint(&endpoints, Some("WH-1000XM5"));
+        assert_eq!(id.as_deref(), Some("sony-1"));
+        assert!(!is_default);
+    }
+
+    #[test]
+    fn parse_pnp_battery_byte_clamps_valid_range() {
+        assert_eq!(parse_pnp_battery_byte(Some(0)), Some(0));
+        assert_eq!(parse_pnp_battery_byte(Some(85)), Some(85));
+        assert_eq!(parse_pnp_battery_byte(Some(100)), Some(100));
+        assert_eq!(parse_pnp_battery_byte(Some(101)), None);
+        assert_eq!(parse_pnp_battery_byte(Some(255)), None);
+        assert_eq!(parse_pnp_battery_byte(None), None);
+    }
+
+    #[test]
+    fn map_gatt_battery_readings_handles_single_and_labeled_multi() {
+        assert_eq!(
+            map_gatt_battery_readings(&[(None, 82)]),
+            GattBatteryReading {
+                overall: Some(82),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            map_gatt_battery_readings(&[
+                (Some("Left Earbud".into()), 90),
+                (Some("Right Earbud".into()), 80),
+                (Some("Charging Case".into()), 60),
+            ]),
+            GattBatteryReading {
+                overall: None,
+                left: Some(90),
+                right: Some(80),
+                case: Some(60),
+            }
+        );
+        assert_eq!(
+            map_gatt_battery_readings(&[(None, 120)]),
+            GattBatteryReading::default()
+        );
     }
 }

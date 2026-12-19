@@ -68,6 +68,7 @@ dependencies = [
  "parking_lot",
  "tracing",
  "windows",
+ "windows-future",
 ]
 
 [[package]]

@@ -62,25 +62,25 @@ pub fn connect_airpods(app: &AppContext) {
     match state.airpods.connect_airpods(move |result| {
         dispatch_ctx.dispatch(move |c| {
             match result {
-                Ok(name) => c.state().notify("AirPods 已连接", &name),
-                Err(err) => c.state().notify("AirPods 连接失败", &err),
+                Ok(name) => c.state().notify("耳机已连接", &name),
+                Err(err) => c.state().notify("耳机连接失败", &err),
             }
             refresh(c);
             crate::settings::refresh(c);
         });
     }) {
         Ok(beautify_airpods::ConnectOutcome::ConnectedAudio(name)) => {
-            state.notify("AirPods 已连接", &name);
+            state.notify("耳机已连接", &name);
             refresh(app);
         }
         Ok(beautify_airpods::ConnectOutcome::Connecting(name)) => {
-            state.notify("正在连接 AirPods", &name);
+            state.notify("正在连接耳机", &name);
             refresh(app);
         }
         Ok(beautify_airpods::ConnectOutcome::OpenedPairingSettings) => {
-            state.notify("请先配对 AirPods", "已打开系统蓝牙设置，请完成配对");
+            state.notify("请先配对耳机", "已打开系统蓝牙设置，请完成配对");
         }
-        Err(err) => state.notify("AirPods 连接提示", &err),
+        Err(err) => state.notify("耳机连接提示", &err),
     }
 }
 
@@ -90,21 +90,21 @@ pub fn disconnect_airpods(app: &AppContext) {
     match state.airpods.disconnect_airpods(move |result| {
         dispatch_ctx.dispatch(move |c| {
             match result {
-                Ok(()) => c.state().notify("AirPods", "已断开蓝牙音频连接"),
-                Err(err) => c.state().notify("AirPods 断开提示", &err),
+                Ok(()) => c.state().notify("耳机", "已断开蓝牙音频连接"),
+                Err(err) => c.state().notify("耳机断开提示", &err),
             }
             refresh(c);
             crate::settings::refresh(c);
         });
     }) {
         Ok(true) => {
-            state.notify("正在断开 AirPods", "正在断开蓝牙音频连接…");
+            state.notify("正在断开耳机", "正在断开蓝牙音频连接…");
             refresh(app);
         }
         Ok(false) => {
-            state.notify("AirPods", "正在断开中，请稍候…");
+            state.notify("耳机", "正在断开中，请稍候…");
         }
-        Err(err) => state.notify("AirPods 断开提示", &err),
+        Err(err) => state.notify("耳机断开提示", &err),
     }
 }
 

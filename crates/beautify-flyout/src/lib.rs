@@ -52,7 +52,7 @@ impl Tab {
         match self {
             Tab::Todo => "任务清单",
             Tab::Clipboard => "剪贴板",
-            Tab::AirPods => "AirPods",
+            Tab::AirPods => "耳机",
         }
     }
 }

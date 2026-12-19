@@ -11,17 +11,21 @@ beautify-audio.workspace = true
 beautify-core.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
+windows-future = "0.3.2"
 
 [dependencies.windows]
 workspace = true
 features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
     "Foundation",
     "Foundation_Collections",
     "Storage_Streams",
     "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",

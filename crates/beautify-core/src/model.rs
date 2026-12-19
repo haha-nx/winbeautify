@@ -471,12 +471,15 @@ pub enum AirPodsModel {
     AirPodsMaxUsbC,
     BeatsFitPro,
     PowerbeatsPro,
+    GenericHeadset,
+    GenericEarbuds,
 }
 
 impl AirPodsModel {
     pub const fn display_name(self) -> &'static str {
         match self {
-            AirPodsModel::Unknown => "AirPods",
+            AirPodsModel::Unknown | AirPodsModel::GenericHeadset => "蓝牙耳机",
+            AirPodsModel::GenericEarbuds => "无线耳机",
             AirPodsModel::AirPods1 => "AirPods",
             AirPodsModel::AirPods2 => "AirPods (第 2 代)",
             AirPodsModel::AirPods3 => "AirPods (第 3 代)",
@@ -495,7 +498,10 @@ impl AirPodsModel {
 
     pub const fn short_name(self) -> &'static str {
         match self {
-            AirPodsModel::Unknown | AirPodsModel::AirPods1 | AirPodsModel::AirPods2 => "AirPods",
+            AirPodsModel::Unknown | AirPodsModel::GenericHeadset | AirPodsModel::GenericEarbuds => {
+                "耳机"
+            }
+            AirPodsModel::AirPods1 | AirPodsModel::AirPods2 => "AirPods",
             AirPodsModel::AirPods3 => "AirPods 3",
             AirPodsModel::AirPods4 | AirPodsModel::AirPods4Anc => "AirPods 4",
             AirPodsModel::AirPodsPro1 => "AirPods Pro",
@@ -510,8 +516,19 @@ impl AirPodsModel {
     pub const fn is_over_ear(self) -> bool {
         matches!(
             self,
-            AirPodsModel::AirPodsMax | AirPodsModel::AirPodsMaxUsbC
+            AirPodsModel::AirPodsMax | AirPodsModel::AirPodsMaxUsbC | AirPodsModel::GenericHeadset
         )
+    }
+
+    pub const fn is_generic(self) -> bool {
+        matches!(
+            self,
+            AirPodsModel::GenericHeadset | AirPodsModel::GenericEarbuds
+        )
+    }
+
+    pub const fn is_apple_audio(self) -> bool {
+        !self.is_generic() && !matches!(self, AirPodsModel::Unknown)
     }
 
     pub const fn has_case(self) -> bool {
@@ -541,7 +558,16 @@ pub struct AirPodsPodState {
     pub charging: bool,
 }
 
-/// Live snapshot of the paired or nearby AirPods device.
+/// Battery slot categories displayed consistently across taskbar widget, flyout, and Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatterySlotKind {
+    Left,
+    Right,
+    Case,
+    Overall,
+}
+
+/// Live snapshot of the paired or nearby Bluetooth headset.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AirPodsSnapshot {
     pub model: AirPodsModel,
@@ -555,7 +581,7 @@ pub struct AirPodsSnapshot {
     pub paired: bool,
     /// Recently observed in BLE Continuity `0x004C` proximity broadcasts.
     pub ble_visible: bool,
-    /// Whether the charging case lid is currently open.
+    /// Whether a lid-open / connect popup session is currently active.
     pub lid_open: bool,
     /// Monotonic counter incremented when a fresh lid-open/connect popup triggers.
     pub popup_seq: u64,
@@ -565,7 +591,14 @@ pub struct AirPodsSnapshot {
     pub left: AirPodsPodState,
     pub right: AirPodsPodState,
     pub case: AirPodsPodState,
-    /// True when this AirPods headset is currently the default Windows playback device.
+    /// Single overall battery percentage reported by Windows PnP / HFP or single BLE GATT `0x180F`.
+    #[serde(default)]
+    pub overall_battery: AirPodsPodState,
+    /// True when the user must manually confirm/connect (e.g., Apple lid-open prompt),
+    /// expanding the full card; false shows only a compact right-side Dynamic Island pill.
+    #[serde(default)]
+    pub needs_manual_connect: bool,
+    /// True when this headset is currently the default Windows playback device.
     pub is_default_audio: bool,
     /// Matching WASAPI render endpoint ID when present on the system.
     pub audio_endpoint_id: Option<String>,
@@ -573,7 +606,7 @@ pub struct AirPodsSnapshot {
 }
 
 impl AirPodsSnapshot {
-    /// True when AirPods should be surfaced in widget bar or Dynamic Island.
+    /// True when the headset should be surfaced in widget bar or Dynamic Island.
     pub fn is_active(&self) -> bool {
         self.connected || self.ble_visible
     }
@@ -586,29 +619,69 @@ impl AirPodsSnapshot {
         }
     }
 
-    /// Primary percentage used by compact pills (lowest active earpiece or headset).
+    /// Zero-allocation slot layout shared by taskbar widget, flyout, and Dynamic Island:
+    /// - Inactive -> `&[]`
+    /// - Left or right present + case present -> `&[Left, Right, Case]` (3 slots)
+    /// - Left or right present without case -> `&[Left, Right]` (2 slots)
+    /// - Otherwise -> `&[Overall]` (1 slot)
+    pub fn battery_slots(&self) -> &'static [BatterySlotKind] {
+        if !self.is_active() {
+            return &[];
+        }
+        let has_lr = self.left.battery.is_some() || self.right.battery.is_some();
+        if has_lr && self.case.battery.is_some() {
+            &[
+                BatterySlotKind::Left,
+                BatterySlotKind::Right,
+                BatterySlotKind::Case,
+            ]
+        } else if has_lr {
+            &[BatterySlotKind::Left, BatterySlotKind::Right]
+        } else {
+            &[BatterySlotKind::Overall]
+        }
+    }
+
+    pub fn slot_state(&self, kind: BatterySlotKind) -> AirPodsPodState {
+        match kind {
+            BatterySlotKind::Left => self.left,
+            BatterySlotKind::Right => self.right,
+            BatterySlotKind::Case => self.case,
+            BatterySlotKind::Overall => self.overall_battery,
+        }
+    }
+
+    /// Primary percentage used by compact pills (lowest active earpiece or overall headset battery).
     pub fn primary_battery(&self) -> Option<u8> {
         if self.model.is_over_ear() {
-            return self.left.battery.or(self.right.battery);
+            return self
+                .overall_battery
+                .battery
+                .or(self.left.battery)
+                .or(self.right.battery);
         }
         match (self.left.battery, self.right.battery) {
             (Some(l), Some(r)) => Some(l.min(r)),
             (Some(l), None) => Some(l),
             (None, Some(r)) => Some(r),
-            (None, None) => self.case.battery,
+            (None, None) => self.overall_battery.battery,
         }
     }
 
     pub fn any_charging(&self) -> bool {
-        self.left.charging || self.right.charging || self.case.charging
+        self.left.charging
+            || self.right.charging
+            || self.case.charging
+            || self.overall_battery.charging
     }
 
-    /// Compact battery string for taskbar widget badge.
+    /// Compact battery or connection status string for badges and Dynamic Island pills.
     pub fn compact_label(&self) -> String {
         if self.model.is_over_ear() {
             return match self.primary_battery() {
                 Some(pct) => format!("{pct}%"),
-                None => "已连接".to_string(),
+                None if self.is_active() => "已连接".to_string(),
+                None => "未连接".to_string(),
             };
         }
         match (self.left.battery, self.right.battery) {
@@ -616,10 +689,108 @@ impl AirPodsSnapshot {
             (Some(l), Some(r)) => format!("L{l} R{r}"),
             (Some(l), None) => format!("L {l}%"),
             (None, Some(r)) => format!("R {r}%"),
-            (None, None) => match self.case.battery {
-                Some(c) => format!("盒 {c}%"),
-                None => "已连接".to_string(),
+            (None, None) => match self.overall_battery.battery {
+                Some(pct) => format!("{pct}%"),
+                None if self.is_active() => "已连接".to_string(),
+                None => "未连接".to_string(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod airpods_model_tests {
+    use super::*;
+
+    fn pod(battery: u8) -> AirPodsPodState {
+        AirPodsPodState {
+            battery: Some(battery),
+            charging: false,
+        }
+    }
+
+    #[test]
+    fn battery_slots_returns_3_2_1_or_empty_by_available_data() {
+        let mut snap = AirPodsSnapshot::default();
+        assert_eq!(snap.battery_slots(), &[]);
+        assert_eq!(snap.compact_label(), "未连接");
+
+        snap.connected = true;
+        snap.model = AirPodsModel::GenericHeadset;
+        snap.overall_battery = pod(75);
+        assert_eq!(snap.battery_slots(), &[BatterySlotKind::Overall]);
+        assert_eq!(snap.primary_battery(), Some(75));
+        assert_eq!(snap.compact_label(), "75%");
+
+        snap.model = AirPodsModel::AirPodsPro2;
+        snap.overall_battery = AirPodsPodState::default();
+        snap.left = pod(80);
+        snap.right = pod(90);
+        snap.case = AirPodsPodState::default();
+        assert_eq!(
+            snap.battery_slots(),
+            &[BatterySlotKind::Left, BatterySlotKind::Right]
+        );
+
+        snap.case = pod(60);
+        assert_eq!(
+            snap.battery_slots(),
+            &[
+                BatterySlotKind::Left,
+                BatterySlotKind::Right,
+                BatterySlotKind::Case
+            ]
+        );
+    }
+
+    #[test]
+    fn case_only_without_lr_never_masquerades_as_overall_headset_battery() {
+        let snap = AirPodsSnapshot {
+            connected: true,
+            model: AirPodsModel::GenericEarbuds,
+            case: pod(80),
+            ..Default::default()
+        };
+        assert_eq!(snap.battery_slots(), &[BatterySlotKind::Overall]);
+        assert_eq!(snap.primary_battery(), None);
+        assert_eq!(snap.compact_label(), "已连接");
+        assert_eq!(snap.slot_state(BatterySlotKind::Overall).battery, None);
+    }
+
+    #[test]
+    fn generic_and_apple_model_classification_and_serde_defaults() {
+        assert!(AirPodsModel::GenericHeadset.is_generic());
+        assert!(AirPodsModel::GenericHeadset.is_over_ear());
+        assert!(AirPodsModel::GenericEarbuds.is_generic());
+        assert!(!AirPodsModel::GenericEarbuds.is_over_ear());
+        assert!(AirPodsModel::AirPodsPro2.is_apple_audio());
+        assert!(!AirPodsModel::Unknown.is_apple_audio());
+
+        let old_toml = r#"
+model = "air-pods-pro2"
+device_name = "AP"
+connected = true
+connecting = false
+paired = true
+ble_visible = false
+lid_open = false
+popup_seq = 0
+popup_until_ms = 0
+rssi = 0
+is_default_audio = false
+updated_at_ms = 0
+
+[left]
+charging = false
+
+[right]
+charging = false
+
+[case]
+charging = false
+"#;
+        let parsed: AirPodsSnapshot = toml::from_str(old_toml).expect("backward compat");
+        assert_eq!(parsed.overall_battery, AirPodsPodState::default());
+        assert!(!parsed.needs_manual_connect);
     }
 }

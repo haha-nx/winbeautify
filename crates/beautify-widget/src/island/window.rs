@@ -34,13 +34,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::island::layout::{self, IslandHit};
-use crate::island::paint::{IslandDrawParams, IslandEntrance, IslandPainter};
+use crate::island::paint::{IslandDrawParams, IslandDrawSlot, IslandEntrance, IslandPainter};
 use crate::layout::{screen_top_gap, Metrics, Transport};
-use crate::state::{IslandNotice, IslandPresentation, WidgetState};
+use crate::state::{
+    reconcile_island_order, IslandNotice, IslandPresentation, IslandSlotKind, WidgetState,
+};
 use crate::surface::LayeredSurface;
 use crate::window::{easing_for, snap_bar_width, SpectrumMotion, WM_APP_DIRTY, WM_APP_SHUTDOWN};
 use crate::{Shared, TransportAction, WidgetAction};
-use beautify_core::model::{AgentSnapshot, AgentWorkState};
+use beautify_core::model::{AgentSnapshot, AgentWorkState, AirPodsSnapshot};
 
 const WINDOW_CLASS: PCWSTR = w!("WinBeautify.Island");
 pub(crate) const WM_APP_FOREGROUND: u32 = WM_APP + 51;
@@ -79,6 +81,10 @@ fn should_auto_collapse_on_pointer_leave(
     pointer_inside: bool,
 ) -> bool {
     visible && expanded && !dragging_seek && !pointer_inside
+}
+
+fn should_auto_expand_headset_popup(needs_manual_connect: bool) -> bool {
+    needs_manual_connect
 }
 
 fn should_auto_collapse_on_airpods_end(
@@ -153,11 +159,13 @@ fn compute_geometry(
 ) -> Option<IslandGeometry> {
     let target = resolve_display(state, pinned_monitor_id)?;
     let metrics = layout::island_metrics(&state.config, target.dpi);
-    let (width, height) = if expanded_surface {
+    let (raw_w, height) = if expanded_surface {
         layout::window_size(&state.config, &metrics)
     } else {
         layout::collapsed_window_size(&state.config, &metrics)
     };
+    let max_win_w = (target.work.width() - 16).max(200) as u32;
+    let width = raw_w.min(max_win_w);
     let x =
         target.work.left + (target.work.width() - width as i32) / 2 + state.config.widget.offset_x;
     let y = target.work.top + screen_top_gap(target.dpi) + state.config.widget.offset_y;
@@ -172,26 +180,17 @@ fn compute_geometry(
 }
 
 #[derive(Clone)]
-enum RetainedSplit {
-    Agents(Arc<AgentSnapshot>),
-    AirPods,
-    Notice(IslandNotice),
-}
-
-impl RetainedSplit {
-    fn as_agents(&self) -> Option<&AgentSnapshot> {
-        match self {
-            RetainedSplit::Agents(snap) => Some(snap.as_ref()),
-            RetainedSplit::AirPods | RetainedSplit::Notice(_) => None,
-        }
-    }
-
-    fn as_notice(&self) -> Option<&IslandNotice> {
-        match self {
-            RetainedSplit::Notice(notice) => Some(notice),
-            RetainedSplit::Agents(_) | RetainedSplit::AirPods => None,
-        }
-    }
+struct IslandSlotState {
+    kind: IslandSlotKind,
+    width: f32,
+    target_width: f32,
+    /// `0.0` = absorbed into left neighbor, `1.0` = fully separated capsule.
+    presence: f32,
+    presence_vel: f32,
+    exiting: bool,
+    retained_agents: Option<Arc<AgentSnapshot>>,
+    retained_notice: Option<IslandNotice>,
+    retained_headset: Option<Arc<AirPodsSnapshot>>,
 }
 
 struct IslandPump {
@@ -206,13 +205,8 @@ struct IslandPump {
     expanded: bool,
     card_t: f32,
     card_vel: f32,
-    split_sep: f32,
-    split_vel: f32,
-    retained_split: Option<(RetainedSplit, f32)>,
-    pill_width: f32,
-    target_pill_width: f32,
-    split_width: f32,
-    target_split_width: f32,
+    /// Ordered 1..=4 capsule queue; newly active islands ALWAYS append to the far right.
+    slots: Vec<IslandSlotState>,
     easing: f32,
     animating: bool,
     tick_interval_ms: u32,
@@ -294,10 +288,11 @@ impl IslandPump {
         let metrics = layout::island_metrics(&state.config, dpi);
         let seed_w = layout::seed_pill_width(&metrics);
         self.enter_started_at = Some(Instant::now());
-        self.pill_width = seed_w;
-        self.split_width = 0.0;
-        self.split_sep = 0.0;
-        self.split_vel = 0.0;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            slot.width = seed_w;
+            slot.presence = if idx == 0 { 1.0 } else { 0.0 };
+            slot.presence_vel = 0.0;
+        }
         self.card_t = 0.0;
         self.card_vel = 0.0;
     }
@@ -333,17 +328,16 @@ impl IslandPump {
                 let state = self.shared.snapshot();
                 let metrics = layout::island_metrics(&state.config, g.dpi);
                 let ef = layout::entrance_frame(started.elapsed().as_secs_f32(), &metrics);
-                self.pill_width = layout::lerp(
-                    layout::seed_pill_width(&metrics),
-                    self.target_pill_width,
-                    ef.stretch,
-                );
-                self.split_width = self.target_split_width;
-                self.split_sep = if self.retained_split.is_some() {
-                    ef.split_reveal
-                } else {
-                    0.0
-                };
+                let seed_w = layout::seed_pill_width(&metrics);
+                for (idx, slot) in self.slots.iter_mut().enumerate() {
+                    if idx == 0 {
+                        slot.width = layout::lerp(seed_w, slot.target_width, ef.stretch);
+                        slot.presence = 1.0;
+                    } else {
+                        slot.width = slot.target_width;
+                        slot.presence = ef.split_reveal;
+                    }
+                }
             }
         }
         self.expanded = true;
@@ -531,9 +525,7 @@ impl IslandPump {
                 self.notice_detail_lines = 0;
                 self.card_t = 0.0;
                 self.card_vel = 0.0;
-                self.split_sep = 0.0;
-                self.split_vel = 0.0;
-                self.retained_split = None;
+                self.slots.clear();
                 self.enter_started_at = None;
                 self.dragging_seek = false;
                 self.hover = None;
@@ -572,84 +564,155 @@ impl IslandPump {
         true
     }
 
-    fn measure_pill_and_split(&mut self, state: &WidgetState, metrics: &Metrics) -> (f32, f32) {
-        let now_ms = beautify_core::now_millis().max(0) as u64;
-        let presentation = state.island_presentation_at(now_ms);
-        if presentation == IslandPresentation::NoticeBanner {
-            if let Some(notice) = state.active_notice_at(now_ms) {
-                let tw = self.painter.measure_chip_line(&notice.title, metrics.scale);
-                return (layout::split_notice_pill_width(tw, metrics), 0.0);
+    fn measure_slot_width(
+        &mut self,
+        kind: IslandSlotKind,
+        state: &WidgetState,
+        metrics: &Metrics,
+        now_ms: u64,
+    ) -> f32 {
+        match kind {
+            IslandSlotKind::Media => {
+                let show_spectrum = state.config.media.enabled && state.config.media.show_spectrum;
+                let line = state.island_pill_line().unwrap_or_default();
+                let text_w = if line.is_empty() {
+                    0.0
+                } else {
+                    match self.pill_cache.as_ref() {
+                        Some((cached, s, w))
+                            if *cached == line && (s - metrics.scale).abs() <= f32::EPSILON =>
+                        {
+                            *w
+                        }
+                        _ => {
+                            let w = self.painter.measure_pill_line(&line, metrics.scale);
+                            self.pill_cache = Some((line, metrics.scale, w));
+                            w
+                        }
+                    }
+                };
+                layout::collapsed_width_for(
+                    &state.config,
+                    metrics,
+                    text_w,
+                    state.lyric_width_preview,
+                    show_spectrum,
+                )
             }
-        }
-        if presentation == IslandPresentation::AgentBanner {
-            let chips = state.island_agent_chips();
-            if !chips.is_empty() {
+            IslandSlotKind::Agents => {
+                let chips = state.island_agent_chips();
                 let specs = self.painter.measure_chip_specs(&chips, metrics);
-                let pill_w = layout::collapsed_agent_chips_width(&specs, metrics);
-                let split_w = state
-                    .has_notice_split_at(now_ms)
-                    .then(|| state.active_notice_at(now_ms))
-                    .flatten()
-                    .map(|n| {
-                        let tw = self.painter.measure_chip_line(&n.title, metrics.scale);
-                        layout::split_notice_pill_width(tw, metrics)
-                    })
-                    .unwrap_or(0.0);
-                return (pill_w, split_w);
+                layout::collapsed_agent_chips_width(&specs, metrics)
             }
-        }
-        let split_w = if state.has_notice_split_at(now_ms) {
-            state
+            IslandSlotKind::Headset => {
+                let label = state.island_headset_pill_text().unwrap_or_default();
+                let tw = self.painter.measure_chip_line(&label, metrics.scale);
+                layout::split_airpods_pill_width(tw, metrics)
+            }
+            IslandSlotKind::Notice => state
                 .active_notice_at(now_ms)
                 .map(|n| {
                     let tw = self.painter.measure_chip_line(&n.title, metrics.scale);
                     layout::split_notice_pill_width(tw, metrics)
                 })
-                .unwrap_or(0.0)
-        } else {
-            match presentation {
-                IslandPresentation::MediaWithAgentSplit => {
-                    let chips = state.island_agent_chips();
-                    let specs = self.painter.measure_chip_specs(&chips, metrics);
-                    layout::collapsed_agent_chips_width(&specs, metrics)
+                .unwrap_or(0.0),
+        }
+    }
+
+    fn sync_slots(
+        &mut self,
+        state: &WidgetState,
+        metrics: &Metrics,
+        now_ms: u64,
+        first_show: bool,
+    ) {
+        let active = state.active_island_kinds_at(now_ms);
+        let current_live: Vec<IslandSlotKind> = self
+            .slots
+            .iter()
+            .filter(|s| !s.exiting)
+            .map(|s| s.kind)
+            .collect();
+        let next_order = reconcile_island_order(&current_live, &active);
+        let seed_w = layout::seed_pill_width(metrics);
+
+        // Pre-measure active slot target widths before mutating self.slots.
+        let widths: Vec<(IslandSlotKind, f32)> = next_order
+            .iter()
+            .map(|&k| (k, self.measure_slot_width(k, state, metrics, now_ms)))
+            .collect();
+
+        // Mark existing slots exiting or refresh them in place (preserving relative order).
+        for slot in &mut self.slots {
+            if let Some(&(_, tw)) = widths.iter().find(|(k, _)| *k == slot.kind) {
+                slot.exiting = false;
+                slot.target_width = tw;
+                slot.width = if first_show {
+                    seed_w
+                } else {
+                    snap_bar_width(slot.width, tw)
+                };
+                match slot.kind {
+                    IslandSlotKind::Agents => {
+                        slot.retained_agents = Some(Arc::clone(&state.agents))
+                    }
+                    IslandSlotKind::Notice => {
+                        slot.retained_notice = state.active_notice_at(now_ms).cloned()
+                    }
+                    IslandSlotKind::Headset => {
+                        slot.retained_headset = Some(Arc::clone(&state.airpods))
+                    }
+                    IslandSlotKind::Media => {}
                 }
-                IslandPresentation::MediaWithAirPodsSplit => {
-                    let label = state.airpods.compact_label();
-                    let tw = self.painter.measure_chip_line(&label, metrics.scale);
-                    layout::split_airpods_pill_width(tw, metrics)
-                }
-                _ => 0.0,
+            } else {
+                slot.exiting = true;
             }
-        };
-        let show_spectrum = !matches!(
-            presentation,
-            IslandPresentation::AgentBanner | IslandPresentation::AirPodsBanner
-        ) && state.config.media.enabled
-            && state.config.media.show_spectrum;
-        let line = state.island_collapsed_text().unwrap_or_default();
-        let text_w = if line.is_empty() {
-            0.0
-        } else {
-            match self.pill_cache.as_ref() {
-                Some((cached, s, w))
-                    if *cached == line && (s - metrics.scale).abs() <= f32::EPSILON =>
-                {
-                    *w
-                }
-                _ => {
-                    let w = self.painter.measure_pill_line(&line, metrics.scale);
-                    self.pill_cache = Some((line, metrics.scale, w));
-                    w
-                }
+        }
+
+        // Append newly active kinds strictly to the far right (back of `self.slots`).
+        for (kind, tw) in widths {
+            if self.slots.iter().any(|s| s.kind == kind) {
+                continue;
             }
-        };
-        let preview = !matches!(
-            presentation,
-            IslandPresentation::AgentBanner | IslandPresentation::AirPodsBanner
-        ) && state.lyric_width_preview;
-        let pill_w =
-            layout::collapsed_width_for(&state.config, metrics, text_w, preview, show_spectrum);
-        (pill_w, split_w)
+            let is_first_slot = self.slots.is_empty();
+            self.slots.push(IslandSlotState {
+                kind,
+                width: if first_show || !is_first_slot {
+                    seed_w
+                } else {
+                    tw
+                },
+                target_width: tw,
+                presence: if first_show {
+                    if is_first_slot {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else if is_first_slot {
+                    1.0
+                } else {
+                    0.0
+                },
+                presence_vel: 0.0,
+                exiting: false,
+                retained_agents: (kind == IslandSlotKind::Agents)
+                    .then(|| Arc::clone(&state.agents)),
+                retained_notice: (kind == IslandSlotKind::Notice)
+                    .then(|| state.active_notice_at(now_ms).cloned())
+                    .flatten(),
+                retained_headset: (kind == IslandSlotKind::Headset)
+                    .then(|| Arc::clone(&state.airpods)),
+            });
+        }
+
+        // Ensure the very first surviving slot never remains detached at 0 when others exit.
+        if let Some(first) = self.slots.iter_mut().find(|s| !s.exiting) {
+            if first.presence < 0.004 && !first_show {
+                first.presence = 1.0;
+                first.presence_vel = 0.0;
+            }
+        }
     }
 
     fn sync_state(&mut self) -> bool {
@@ -661,7 +724,8 @@ impl IslandPump {
         let pin = self.effective_monitor_pin(&state);
         let now_ms_check = beautify_core::now_millis().max(0) as u64;
         let will_auto_expand_airpods = state.airpods.popup_seq != self.last_airpods_popup_seq
-            && state.has_airpods_island(now_ms_check);
+            && state.has_airpods_island(now_ms_check)
+            && should_auto_expand_headset_popup(state.airpods.needs_manual_connect);
         if self.expanded || self.card_t > 0.004 || will_auto_expand_airpods {
             self.expanded_surface = true;
             unsafe { KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok() };
@@ -706,52 +770,20 @@ impl IslandPump {
             .active_notice_at(now_ms)
             .map(|n| self.painter.wrap_notice_detail(n, &metrics).len())
             .unwrap_or(0);
-        let (target_pill_w, target_split_w) = self.measure_pill_and_split(&state, &metrics);
-        self.target_pill_width = target_pill_w;
-        self.target_split_width = target_split_w;
-        let pres = state.island_presentation_at(now_ms);
-        let notice_split = state.has_notice_split_at(now_ms);
-        let want_split_now = (notice_split
-            || matches!(
-                pres,
-                IslandPresentation::MediaWithAgentSplit | IslandPresentation::MediaWithAirPodsSplit
-            ))
-            && target_split_w > 0.0;
-        let next_split = || {
-            if notice_split {
-                if let Some(n) = state.active_notice_at(now_ms) {
-                    return RetainedSplit::Notice(n.clone());
-                }
-            }
-            match pres {
-                IslandPresentation::MediaWithAirPodsSplit => RetainedSplit::AirPods,
-                _ => RetainedSplit::Agents(Arc::clone(&state.agents)),
-            }
-        };
+        self.sync_slots(&state, &metrics, now_ms, !was_visible);
         if !was_visible {
             self.replay_entrance(&state, geometry.dpi);
-            self.retained_split = if want_split_now {
-                Some((next_split(), target_split_w))
-            } else {
-                None
-            };
-        } else {
-            self.pill_width = snap_bar_width(self.pill_width, self.target_pill_width);
-            if want_split_now {
-                self.retained_split = Some((next_split(), target_split_w));
-                self.split_width = snap_bar_width(self.split_width, target_split_w);
-            } else if self.split_sep <= 0.004 && self.enter_started_at.is_none() {
-                self.retained_split = None;
-                self.split_width = 0.0;
-            }
         }
-        let now_ms = beautify_core::now_millis().max(0) as u64;
         if state.airpods.popup_seq != self.last_airpods_popup_seq {
             self.last_airpods_popup_seq = state.airpods.popup_seq;
-            if state.has_airpods_island(now_ms) {
+            if state.has_airpods_island(now_ms)
+                && should_auto_expand_headset_popup(state.airpods.needs_manual_connect)
+            {
                 let was_expanded = self.expanded;
                 self.enter_started_at = None;
-                self.pill_width = self.target_pill_width;
+                for slot in &mut self.slots {
+                    slot.width = slot.target_width;
+                }
                 self.expanded = true;
                 self.airpods_auto_expanded = !was_expanded;
                 self.cancel_auto_collapse();
@@ -925,29 +957,21 @@ impl IslandPump {
     }
 
     fn kick_animation(&mut self) -> bool {
-        let state = self.shared.snapshot();
-        let now_ms = beautify_core::now_millis().max(0) as u64;
-        let want_split = !self.expanded
-            && (state.has_notice_split_at(now_ms)
-                || matches!(
-                    state.island_presentation_at(now_ms),
-                    IslandPresentation::MediaWithAgentSplit
-                        | IslandPresentation::MediaWithAirPodsSplit
-                ))
-            && self.target_split_width > 0.0;
         let target_card = if self.expanded { 1.0 } else { 0.0 };
-        let target_sep = if want_split { 1.0 } else { 0.0 };
-
         let needs_enter = self.enter_started_at.is_some();
         let needs_morph = (target_card - self.card_t).abs() > 0.004 || self.card_vel.abs() > 0.02;
-        let needs_split_anim = (target_sep - self.split_sep).abs() > 0.004
-            || self.split_vel.abs() > 0.02
-            || (!want_split && self.retained_split.is_some());
-        let needs_width = (self.target_pill_width - self.pill_width).abs()
-            > crate::layout::WIDTH_EPSILON
-            || (self.target_split_width - self.split_width).abs() > crate::layout::WIDTH_EPSILON;
+        let needs_slots = self.slots.iter().enumerate().any(|(idx, s)| {
+            let target_p = if s.exiting || (self.expanded && idx > 0) {
+                0.0
+            } else {
+                1.0
+            };
+            let dw = (s.target_width - s.width).abs() > crate::layout::WIDTH_EPSILON;
+            let dp = (target_p - s.presence).abs() > 0.004 || s.presence_vel.abs() > 0.02;
+            s.exiting || dw || dp
+        });
         let needs_spec = self.spectrum_motion.needs_step(&self.target_spectrum);
-        if !needs_enter && !needs_morph && !needs_split_anim && !needs_width && !needs_spec {
+        if !needs_enter && !needs_morph && !needs_slots && !needs_spec {
             return false;
         }
         if !self.animating {
@@ -982,7 +1006,6 @@ impl IslandPump {
         geom: IslandGeometry,
     ) -> (Metrics, crate::layout::Rect, Option<crate::layout::Rect>) {
         let metrics = layout::island_metrics(&state.config, geom.dpi);
-        let pres = state.island_presentation();
         let has_media = state.island_has_media();
         let has_airpods = state.has_airpods_card();
         let airpods_anc = state.airpods.model.supports_anc();
@@ -991,16 +1014,11 @@ impl IslandPump {
         } else {
             0
         };
-        let split_w = if state.has_notice_split()
-            || (pres == IslandPresentation::MediaWithAgentSplit && agent_count > 0)
-            || pres == IslandPresentation::MediaWithAirPodsSplit
-        {
-            self.split_width.max(self.target_split_width)
-        } else if let Some((_, rw)) = self.retained_split.as_ref() {
-            *rw
-        } else {
-            0.0
-        };
+        let primary_w = self
+            .slots
+            .first()
+            .map(|s| s.width.max(s.target_width))
+            .unwrap_or(layout::seed_pill_width(&metrics));
         let notice_lines = state.active_notice().map(|_| self.notice_detail_lines);
         let card_h = layout::expanded_card_height_with_notice(
             has_media,
@@ -1012,10 +1030,10 @@ impl IslandPump {
         );
         let (shell, _, badge) = layout::morphed_shell_liquid(
             geom.window_rect(),
-            self.pill_width,
-            split_w,
+            primary_w,
+            0.0,
             self.card_t,
-            self.split_sep,
+            0.0,
             card_h,
             &metrics,
         );
@@ -1024,28 +1042,34 @@ impl IslandPump {
 
     fn hit_test(&self, x: f32, y: f32, state: &WidgetState) -> Option<IslandHit> {
         let geom = self.geometry?;
-        let (metrics, shell, badge) = self.current_shell_and_badge(state, geom);
+        let (metrics, shell, _) = self.current_shell_and_badge(state, geom);
+        if self.card_t < 0.5 && !self.slots.is_empty() {
+            let max_total_w = (geom.width as f32 - 2.0 * layout::inset(&metrics))
+                .max(layout::PILL_HEIGHT * metrics.scale);
+            let slot_geoms: Vec<layout::IslandSlotGeom> = self
+                .slots
+                .iter()
+                .map(|s| layout::IslandSlotGeom {
+                    kind: s.kind,
+                    width: s.width.max(layout::seed_pill_width(&metrics)),
+                    presence: s.presence,
+                })
+                .collect();
+            let rects =
+                layout::layout_island_slots(geom.window_rect(), &slot_geoms, &metrics, max_total_w);
+            return layout::hit_test_collapsed_slots(&rects, x, y);
+        }
         let agent_count = if state.island_has_agents() {
             state.agents.tasks.len()
         } else {
             0
         };
-        let badge_is_notice = matches!(
-            self.retained_split.as_ref().map(|(s, _)| s),
-            Some(RetainedSplit::Notice(_))
-        ) || state.has_notice_split();
-        let badge_is_airpods = !badge_is_notice
-            && (state.island_presentation() == IslandPresentation::MediaWithAirPodsSplit
-                || matches!(
-                    self.retained_split.as_ref().map(|(s, _)| s),
-                    Some(RetainedSplit::AirPods)
-                ));
         let airpods_model = state.has_airpods_card().then_some(state.airpods.model);
         layout::hit_test_with_notice(
             shell,
-            badge.filter(|_| self.split_sep > 0.35),
-            badge_is_airpods,
-            badge_is_notice,
+            None,
+            false,
+            false,
             airpods_model,
             state.has_notice(),
             self.card_t,
@@ -1090,65 +1114,62 @@ impl IslandPump {
             let _ = self.spectrum_motion.step(&self.target_spectrum);
         }
         let pos_ms = self.current_position_ms(&state);
-        let base_pill_w = if self.pill_width > 0.0 {
-            self.pill_width
-        } else {
-            self.target_pill_width
-        };
-        let base_split_w = if self.split_width > 0.0 {
-            self.split_width
-        } else {
-            self.target_split_width
-        };
         let metrics = layout::island_metrics(&state.config, geometry.dpi);
-        let retained_w = self.retained_split.as_ref().map(|(_, w)| *w).unwrap_or(0.0);
-        let (pill_w, split_w, split_sep, entrance) = if let Some(started) = self.enter_started_at {
+        let seed_w = layout::seed_pill_width(&metrics);
+        let entrance = if let Some(started) = self.enter_started_at {
             let ef = layout::entrance_frame(started.elapsed().as_secs_f32(), &metrics);
-            let seed_w = layout::seed_pill_width(&metrics);
-            let target_w = if self.target_pill_width > 0.0 {
-                self.target_pill_width
-            } else {
-                base_pill_w
-            };
-            let max_w = (geometry.width as f32 - 2.0 * layout::inset(&metrics)).max(seed_w);
-            let anim_pill = (seed_w + (target_w - seed_w) * ef.stretch).clamp(seed_w, max_w);
-            let full_split = self.target_split_width.max(retained_w);
-            (
-                anim_pill,
-                full_split,
-                if full_split > 0.0 {
-                    ef.split_reveal
-                } else {
-                    0.0
-                },
-                IslandEntrance {
-                    scale: ef.scale,
-                    offset_y: ef.offset_y,
-                    shell_alpha: ef.shell_alpha,
-                    content_reveal: ef.content_reveal,
-                },
-            )
+            IslandEntrance {
+                scale: ef.scale,
+                offset_y: ef.offset_y,
+                shell_alpha: ef.shell_alpha,
+                content_reveal: ef.content_reveal,
+            }
         } else {
-            (
-                base_pill_w,
-                base_split_w.max(retained_w),
-                self.split_sep,
-                IslandEntrance::SETTLED,
-            )
+            IslandEntrance::SETTLED
         };
+        let draw_slots: Vec<IslandDrawSlot<'_>> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let (w, pres) = if let Some(started) = self.enter_started_at {
+                    let ef = layout::entrance_frame(started.elapsed().as_secs_f32(), &metrics);
+                    let max_w = (geometry.width as f32 - 2.0 * layout::inset(&metrics)).max(seed_w);
+                    if idx == 0 {
+                        (
+                            (seed_w + (slot.target_width - seed_w) * ef.stretch)
+                                .clamp(seed_w, max_w),
+                            1.0,
+                        )
+                    } else {
+                        (slot.target_width.min(max_w), ef.split_reveal)
+                    }
+                } else {
+                    (
+                        if slot.width > 0.0 {
+                            slot.width
+                        } else {
+                            slot.target_width
+                        },
+                        slot.presence,
+                    )
+                };
+                IslandDrawSlot {
+                    kind: slot.kind,
+                    width: w,
+                    presence: pres,
+                    agents: slot.retained_agents.as_deref(),
+                    notice: slot.retained_notice.as_ref(),
+                    headset: slot.retained_headset.as_deref(),
+                }
+            })
+            .collect();
+        let primary_w = draw_slots.first().map(|s| s.width).unwrap_or(seed_w);
         let expand_t = self.card_t;
         let pulse = (self.started_at.elapsed().as_secs_f32() * 3.0).sin() * 0.5 + 0.5;
         let hover = self.hover;
         let dragging_seek = self.dragging_seek;
         let spectrum_bars = self.spectrum_motion.bars().to_vec();
-        let split_agents = self
-            .retained_split
-            .as_ref()
-            .and_then(|(s, _)| s.as_agents());
-        let split_notice = self
-            .retained_split
-            .as_ref()
-            .and_then(|(s, _)| s.as_notice());
         let surface = self.surface.as_mut().expect("just checked");
 
         let res = self.painter.render(
@@ -1157,11 +1178,12 @@ impl IslandPump {
                 spectrum_bars: &spectrum_bars,
                 size: (geometry.width, geometry.height),
                 dpi: geometry.dpi,
-                pill_width: pill_w,
-                split_width: split_w,
-                split_sep,
-                split_agents,
-                split_notice,
+                pill_width: primary_w,
+                split_width: 0.0,
+                split_sep: 0.0,
+                split_agents: None,
+                split_notice: None,
+                slots: &draw_slots,
                 expand_t,
                 position_ms: pos_ms,
                 pulse,
@@ -1246,13 +1268,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         expanded: false,
         card_t: 0.0,
         card_vel: 0.0,
-        split_sep: 0.0,
-        split_vel: 0.0,
-        retained_split: None,
-        pill_width: 0.0,
-        target_pill_width: 0.0,
-        split_width: 0.0,
-        target_split_width: 0.0,
+        slots: Vec::new(),
         easing: 0.28,
         animating: false,
         tick_interval_ms: 0,
@@ -1783,68 +1799,91 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 TIMER_ANIMATE => {
                     let keep = with_pump(|pump| {
                         let mut active = false;
-                        let state = pump.shared.snapshot();
-                        let want_split = !pump.expanded
-                            && (state.has_notice_split()
-                                || matches!(
-                                    state.island_presentation(),
-                                    IslandPresentation::MediaWithAgentSplit
-                                        | IslandPresentation::MediaWithAirPodsSplit
-                                ))
-                            && pump.target_split_width > 0.0;
-
                         if let Some(started) = pump.enter_started_at {
                             if started.elapsed().as_secs_f32() >= layout::ENTER_DURATION_SECS {
                                 pump.enter_started_at = None;
-                                pump.pill_width = pump.target_pill_width;
-                                if want_split {
-                                    pump.split_sep = 1.0;
-                                    pump.split_vel = 0.0;
-                                    pump.split_width = pump.target_split_width;
-                                } else {
-                                    pump.split_sep = 0.0;
-                                    pump.split_vel = 0.0;
-                                    pump.split_width = 0.0;
-                                    pump.retained_split = None;
+                                for (idx, slot) in pump.slots.iter_mut().enumerate() {
+                                    slot.width = slot.target_width;
+                                    slot.presence = if slot.exiting || (pump.expanded && idx > 0) {
+                                        0.0
+                                    } else {
+                                        1.0
+                                    };
+                                    slot.presence_vel = 0.0;
                                 }
                             } else {
                                 active = true;
                             }
                         } else {
-                            let dw = pump.target_pill_width - pump.pill_width;
-                            if dw.abs() <= crate::layout::WIDTH_EPSILON {
-                                pump.pill_width = pump.target_pill_width;
-                            } else {
-                                pump.pill_width += dw * pump.easing;
-                                if (pump.target_pill_width - pump.pill_width).abs()
-                                    <= crate::layout::WIDTH_EPSILON
-                                {
-                                    pump.pill_width = pump.target_pill_width;
+                            let mut any_secondary_open = false;
+                            for (idx, slot) in pump.slots.iter_mut().enumerate() {
+                                let dw = slot.target_width - slot.width;
+                                if dw.abs() <= crate::layout::WIDTH_EPSILON {
+                                    slot.width = slot.target_width;
                                 } else {
-                                    active = true;
+                                    slot.width += dw * pump.easing;
+                                    if (slot.target_width - slot.width).abs()
+                                        <= crate::layout::WIDTH_EPSILON
+                                    {
+                                        slot.width = slot.target_width;
+                                    } else {
+                                        active = true;
+                                    }
                                 }
-                            }
-
-                            if pump.expanded {
-                                // Stage 1 of Expand: fuse dual sub-islands into one unified drop first.
-                                if pump.split_sep > 0.008 {
+                                if pump.expanded && idx > 0 && slot.presence > 0.008 {
                                     step_spring(
-                                        &mut pump.split_sep,
-                                        &mut pump.split_vel,
+                                        &mut slot.presence,
+                                        &mut slot.presence_vel,
                                         0.0,
                                         380.0,
                                         36.0,
                                         DT_SECS,
                                     );
-                                    pump.split_sep = pump.split_sep.max(0.0);
-                                    if pump.split_sep <= 0.008 {
-                                        pump.split_sep = 0.0;
-                                        pump.split_vel = 0.0;
+                                    slot.presence = slot.presence.max(0.0);
+                                    if slot.presence <= 0.008 {
+                                        slot.presence = 0.0;
+                                        slot.presence_vel = 0.0;
+                                    } else {
+                                        any_secondary_open = true;
                                     }
                                     active = true;
-                                } else {
-                                    pump.split_sep = 0.0;
-                                    pump.split_vel = 0.0;
+                                } else if !pump.expanded && pump.card_t <= 0.008 {
+                                    let target_p = if slot.exiting { 0.0 } else { 1.0 };
+                                    if target_p > 0.5 {
+                                        if step_spring(
+                                            &mut slot.presence,
+                                            &mut slot.presence_vel,
+                                            1.0,
+                                            260.0,
+                                            18.0,
+                                            DT_SECS,
+                                        ) {
+                                            active = true;
+                                        }
+                                        slot.presence = slot.presence.clamp(0.0, 1.12);
+                                    } else {
+                                        let moving = step_spring(
+                                            &mut slot.presence,
+                                            &mut slot.presence_vel,
+                                            0.0,
+                                            340.0,
+                                            33.0,
+                                            DT_SECS,
+                                        );
+                                        slot.presence = slot.presence.max(0.0);
+                                        if !moving || slot.presence <= 0.004 {
+                                            slot.presence = 0.0;
+                                            slot.presence_vel = 0.0;
+                                        } else {
+                                            active = true;
+                                        }
+                                    }
+                                }
+                            }
+                            pump.slots.retain(|s| !s.exiting || s.presence > 0.004);
+
+                            if pump.expanded {
+                                if !any_secondary_open {
                                     if step_spring(
                                         &mut pump.card_t,
                                         &mut pump.card_vel,
@@ -1857,68 +1896,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                     }
                                     pump.card_t = pump.card_t.clamp(0.0, 1.0);
                                 }
-                            } else {
-                                // Stage 1 of Collapse: shrink expanded card to one unified pill first.
-                                if pump.card_t > 0.008 {
-                                    step_spring(
-                                        &mut pump.card_t,
-                                        &mut pump.card_vel,
-                                        0.0,
-                                        340.0,
-                                        32.0,
-                                        DT_SECS,
-                                    );
-                                    pump.card_t = pump.card_t.clamp(0.0, 1.0);
-                                    if pump.card_t <= 0.008 {
-                                        pump.card_t = 0.0;
-                                        pump.card_vel = 0.0;
-                                    }
-                                    active = true;
-                                } else {
+                            } else if pump.card_t > 0.008 {
+                                step_spring(
+                                    &mut pump.card_t,
+                                    &mut pump.card_vel,
+                                    0.0,
+                                    340.0,
+                                    32.0,
+                                    DT_SECS,
+                                );
+                                pump.card_t = pump.card_t.clamp(0.0, 1.0);
+                                if pump.card_t <= 0.008 {
                                     pump.card_t = 0.0;
                                     pump.card_vel = 0.0;
-                                    // Stage 2: liquid bud/separate OR live 2->1 liquid absorption.
-                                    if want_split {
-                                        if step_spring(
-                                            &mut pump.split_sep,
-                                            &mut pump.split_vel,
-                                            1.0,
-                                            260.0,
-                                            18.0,
-                                            DT_SECS,
-                                        ) {
-                                            active = true;
-                                        }
-                                        pump.split_sep = pump.split_sep.clamp(0.0, 1.12);
-                                        let dsw = pump.target_split_width - pump.split_width;
-                                        if dsw.abs() <= crate::layout::WIDTH_EPSILON {
-                                            pump.split_width = pump.target_split_width;
-                                        } else {
-                                            pump.split_width += dsw * pump.easing;
-                                            active = true;
-                                        }
-                                    } else if pump.split_sep > 0.004
-                                        || pump.retained_split.is_some()
-                                    {
-                                        let moving = step_spring(
-                                            &mut pump.split_sep,
-                                            &mut pump.split_vel,
-                                            0.0,
-                                            340.0,
-                                            33.0,
-                                            DT_SECS,
-                                        );
-                                        pump.split_sep = pump.split_sep.max(0.0);
-                                        if !moving || pump.split_sep <= 0.004 {
-                                            pump.split_sep = 0.0;
-                                            pump.split_vel = 0.0;
-                                            pump.retained_split = None;
-                                            pump.split_width = 0.0;
-                                        } else {
-                                            active = true;
-                                        }
-                                    }
                                 }
+                                active = true;
+                            } else {
+                                pump.card_t = 0.0;
+                                pump.card_vel = 0.0;
                             }
                         }
 
@@ -2160,5 +2155,11 @@ mod tests {
         assert!(!should_auto_collapse_on_pointer_leave(
             false, true, false, false
         ));
+    }
+
+    #[test]
+    fn should_auto_expand_headset_popup_only_when_manual_connect_needed() {
+        assert!(should_auto_expand_headset_popup(true));
+        assert!(!should_auto_expand_headset_popup(false));
     }
 }

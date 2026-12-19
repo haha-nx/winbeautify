@@ -882,55 +882,60 @@ fn layout_airpods_page(
         btn_top + btn_h,
     );
 
-    // 2. Left / Right / Charging Case battery cards.
+    // 2. Adaptive 3 / 2 / 1 battery cards driven by shared `battery_slots()`.
     let meters_top = status_card.bottom + gap;
     let meters_h = metrics.px(64.0);
-    let model = view.map(|v| v.snapshot.model).unwrap_or_default();
-    let meters = if model.is_over_ear() {
-        [
+    let slot_count = view
+        .map(|v| v.snapshot.battery_slots().len())
+        .unwrap_or(0)
+        .max(1);
+    let meters = match slot_count {
+        3.. => {
+            let cell_w = ((right - left - gap * 2.0) / 3.0).max(metrics.px(32.0));
+            [
+                Some(Rect::new(
+                    left,
+                    meters_top,
+                    left + cell_w,
+                    meters_top + meters_h,
+                )),
+                Some(Rect::new(
+                    left + cell_w + gap,
+                    meters_top,
+                    left + cell_w * 2.0 + gap,
+                    meters_top + meters_h,
+                )),
+                Some(Rect::new(
+                    left + (cell_w + gap) * 2.0,
+                    meters_top,
+                    right,
+                    meters_top + meters_h,
+                )),
+            ]
+        }
+        2 => {
+            let cell_w = ((right - left - gap) * 0.5).max(metrics.px(32.0));
+            [
+                Some(Rect::new(
+                    left,
+                    meters_top,
+                    left + cell_w,
+                    meters_top + meters_h,
+                )),
+                Some(Rect::new(
+                    left + cell_w + gap,
+                    meters_top,
+                    right,
+                    meters_top + meters_h,
+                )),
+                None,
+            ]
+        }
+        _ => [
             Some(Rect::new(left, meters_top, right, meters_top + meters_h)),
             None,
             None,
-        ]
-    } else if model.has_case() {
-        let cell_w = ((right - left - gap * 2.0) / 3.0).max(metrics.px(32.0));
-        [
-            Some(Rect::new(
-                left,
-                meters_top,
-                left + cell_w,
-                meters_top + meters_h,
-            )),
-            Some(Rect::new(
-                left + cell_w + gap,
-                meters_top,
-                left + cell_w * 2.0 + gap,
-                meters_top + meters_h,
-            )),
-            Some(Rect::new(
-                left + (cell_w + gap) * 2.0,
-                meters_top,
-                right,
-                meters_top + meters_h,
-            )),
-        ]
-    } else {
-        let cell_w = ((right - left - gap) * 0.5).max(metrics.px(32.0));
-        [
-            Some(Rect::new(
-                left,
-                meters_top,
-                left + cell_w,
-                meters_top + meters_h,
-            )),
-            Some(Rect::new(
-                left + cell_w + gap,
-                meters_top,
-                right,
-                meters_top + meters_h,
-            )),
-            None,
-        ]
+        ],
     };
 
     // 3. Quick Automation Toggles card.
@@ -954,7 +959,7 @@ fn layout_airpods_page(
         (toggle, label, row_rect, sw_rect)
     };
     let toggle_rows = [
-        make_row(0, AirPodsToggle::LidOpenPopup, "开盖自动弹出灵动岛"),
+        make_row(0, AirPodsToggle::LidOpenPopup, "开盖/连接时自动弹出灵动岛"),
         make_row(1, AirPodsToggle::AutoSwitchAudio, "连接后自动切换音频输出"),
     ];
 
@@ -1816,5 +1821,71 @@ mod tests {
         assert!(s.scroll > 0.0 && s.scroll <= s.scroll_max);
         assert!(s.list.bottom <= s.footer.top);
         assert!(ap.status_card.top < s.list.top);
+    }
+
+    #[test]
+    fn airpods_meters_adapt_to_3_2_and_1_slots() {
+        use beautify_core::model::{AirPodsModel, AirPodsPodState, AirPodsSnapshot};
+        let pod = |b| AirPodsPodState {
+            battery: Some(b),
+            charging: false,
+        };
+        let m = metrics();
+        let build = |snap: AirPodsSnapshot| {
+            let view = AirPodsView {
+                snapshot: snap,
+                ..Default::default()
+            };
+            layout(
+                window(),
+                &m,
+                &Rows::new(
+                    Tab::AirPods,
+                    &[],
+                    &[],
+                    ClipFilter::All,
+                    TodoPage::Open,
+                    (0, 0),
+                    &flat,
+                )
+                .with_airpods(&view),
+                0.0,
+            )
+            .airpods
+            .unwrap()
+        };
+
+        let m3 = build(AirPodsSnapshot {
+            connected: true,
+            model: AirPodsModel::AirPodsPro2,
+            left: pod(80),
+            right: pod(80),
+            case: pod(60),
+            ..Default::default()
+        });
+        assert!(m3.meters.iter().all(Option::is_some));
+        assert!((m3.meters[0].unwrap().width() - m3.meters[1].unwrap().width()).abs() < 0.5);
+
+        let m2 = build(AirPodsSnapshot {
+            connected: true,
+            model: AirPodsModel::AirPodsPro2,
+            left: pod(80),
+            right: pod(70),
+            ..Default::default()
+        });
+        assert!(m2.meters[0].is_some() && m2.meters[1].is_some() && m2.meters[2].is_none());
+        assert!((m2.meters[0].unwrap().width() - m2.meters[1].unwrap().width()).abs() < 0.5);
+
+        let m1 = build(AirPodsSnapshot {
+            connected: true,
+            model: AirPodsModel::GenericHeadset,
+            overall_battery: pod(90),
+            ..Default::default()
+        });
+        assert!(m1.meters[0].is_some() && m1.meters[1].is_none() && m1.meters[2].is_none());
+        assert!((m1.meters[0].unwrap().width() - m1.status_card.width()).abs() < 0.5);
+
+        let inactive = build(AirPodsSnapshot::default());
+        assert!(inactive.meters[0].is_some() && inactive.meters[1].is_none());
     }
 }

@@ -25,14 +25,15 @@ use crate::island::layout::{self, IslandHit};
 use crate::layout::{Metrics, Rect, Transport, BUTTON, BUTTON_HEIGHT, BUTTON_PRIMARY};
 use crate::paint::{draw_airpods_icon, draw_quaver, draw_spectrum_gradient, Glyphs};
 use crate::state::{
-    agent_state_tag, AgentChip, IslandNotice, IslandPresentation, NoticeIconKind, WidgetState,
+    agent_state_tag, AgentChip, IslandNotice, IslandPresentation, IslandSlotKind, NoticeIconKind,
+    WidgetState,
 };
 use beautify_core::model::{
-    AgentSnapshot, AgentSource, AgentTask, AgentWorkState, AirPodsSnapshot,
+    AgentSnapshot, AgentSource, AgentTask, AgentWorkState, AirPodsSnapshot, BatterySlotKind,
 };
 
 const MAX_ISLAND_PIXELS: i64 = 2048 * 512;
-const AGENT_CHIP_PX: f32 = 13.5;
+const AGENT_CHIP_PX: f32 = layout::PILL_LYRIC_PX;
 /// Pure black opaque island fill + subtle perimeter hairline for dark wallpapers.
 const ISLAND_BG: Rgba = Rgba::new(0.0, 0.0, 0.0, 1.0);
 const ISLAND_RIM: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.09);
@@ -85,6 +86,15 @@ impl Default for IslandEntrance {
     }
 }
 
+pub struct IslandDrawSlot<'a> {
+    pub kind: IslandSlotKind,
+    pub width: f32,
+    pub presence: f32,
+    pub agents: Option<&'a AgentSnapshot>,
+    pub notice: Option<&'a IslandNotice>,
+    pub headset: Option<&'a AirPodsSnapshot>,
+}
+
 pub struct IslandDrawParams<'a> {
     pub state: &'a WidgetState,
     pub spectrum_bars: &'a [f32],
@@ -95,6 +105,9 @@ pub struct IslandDrawParams<'a> {
     pub split_sep: f32,
     pub split_agents: Option<&'a AgentSnapshot>,
     pub split_notice: Option<&'a IslandNotice>,
+    /// Ordered 1..=4 capsule slots rendered strictly left-to-right (new slots append right).
+    /// When empty, legacy `pill_width` + `split_*` fields are used.
+    pub slots: &'a [IslandDrawSlot<'a>],
     pub expand_t: f32,
     pub position_ms: i64,
     pub pulse: f32,
@@ -423,6 +436,32 @@ impl IslandPainter {
         } else {
             Vec::new()
         };
+        let ordered_agent_slot = params
+            .slots
+            .iter()
+            .find(|s| s.kind == IslandSlotKind::Agents);
+        let ordered_agent_src = ordered_agent_slot
+            .and_then(|s| s.agents)
+            .unwrap_or(&state.agents);
+        let ordered_chips = if ordered_agent_slot.is_some() {
+            state.island_agent_chips_for(ordered_agent_src)
+        } else {
+            Vec::new()
+        };
+        let ordered_chip_specs = self.measure_chip_specs(&ordered_chips, &metrics);
+        let ordered_chip_bitmaps: Vec<Option<ID2D1Bitmap>> = if !ordered_chips.is_empty() {
+            let frame = self.frame.as_ref().expect("just ensured");
+            ordered_chips
+                .iter()
+                .map(|c| unsafe {
+                    self.agent_icons
+                        .get(&frame.target, &self.wic, self.generation, c.task)
+                        .cloned()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let split_source = params.split_agents.unwrap_or(&state.agents);
         let split_chips = if split_badge.is_some() && split_notice.is_none() {
             state.island_agent_chips_for(split_source)
@@ -513,80 +552,385 @@ impl IslandPainter {
 
         let draw_res: Result<()> = (|| {
             let t = params.expand_t.clamp(0.0, 1.0);
+            let use_ordered_slots = !params.slots.is_empty() && t < 0.38;
             let primary_geom: ID2D1Geometry = unsafe {
                 self.d2d
                     .CreateRoundedRectangleGeometry(&canvas::rounded(shell, shell_r))?
             }
             .cast()?;
 
-            let (unified_geom, split_geom) = if let Some(badge) = split_badge {
-                let badge_r = badge.height() * 0.5;
-                let badge_geom: ID2D1Geometry = unsafe {
-                    self.d2d
-                        .CreateRoundedRectangleGeometry(&canvas::rounded(badge, badge_r))?
-                }
-                .cast()?;
-                let mut parts = vec![primary_geom.clone(), badge_geom.clone()];
-                if let Some(bridge) =
-                    build_liquid_bridge(&self.d2d, shell, shell_r, badge, badge_r, scale)?
-                {
-                    parts.push(bridge);
-                }
-                (combine_union(&self.d2d, &parts)?, Some(badge_geom))
-            } else {
-                (primary_geom.clone(), None)
-            };
+            if use_ordered_slots {
+                let geoms: Vec<layout::IslandSlotGeom> = params
+                    .slots
+                    .iter()
+                    .map(|sl| layout::IslandSlotGeom {
+                        kind: sl.kind,
+                        width: sl.width,
+                        presence: sl.presence,
+                    })
+                    .collect();
+                let max_total_w = (window.width() - 2.0 * layout::inset(&metrics))
+                    .max(layout::PILL_HEIGHT * scale);
+                let placed = layout::layout_island_slots(window, &geoms, &metrics, max_total_w);
+                let pill_alpha = (1.0 - t / 0.38).clamp(0.0, 1.0);
+                let rim_w = (1.0 * scale).max(1.0);
 
-            canvas::set_brush(&brush, shell_bg);
-            unsafe { frame.target.FillGeometry(&unified_geom, &brush, None) };
-
-            if let (Some(badge), Some(badge_geom)) = (split_badge, split_geom.as_ref()) {
-                let (badge_bg, badge_rim, split_text_override) = if split_notice.is_some() {
-                    (ISLAND_BG, ISLAND_RIM, None)
-                } else if let Some(primary) = split_source.primary() {
-                    agent_shell_colors(primary.state, follow_bg)
-                } else {
-                    (ISLAND_BG, ISLAND_RIM, None)
-                };
-                let sep_t = params.split_sep.clamp(0.0, 1.0);
-                let fill_alpha = sep_t * (1.0 - t * 2.5).clamp(0.0, 1.0);
-                if follow_bg && fill_alpha > 0.01 && split_notice.is_none() {
-                    let layer_params =
-                        OwnedLayerParams::new(window, Some(unified_geom.clone()), 1.0);
-                    unsafe {
-                        frame
-                            .target
-                            .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
-                    }
-                    canvas::set_brush(&brush, badge_bg.with_alpha(fill_alpha));
-                    unsafe { frame.target.FillGeometry(badge_geom, &brush, None) };
-                    unsafe { frame.target.PopLayer() };
+                // First pass: draw fills and liquid meniscus bridges between adjacent touching slots.
+                struct DrawnSlot {
+                    kind: IslandSlotKind,
+                    rect: Rect,
+                    geom: ID2D1Geometry,
+                    sep_t: f32,
+                    txt_ovr: Option<Rgba>,
                 }
-                if matches!(
-                    params.hover,
-                    Some(IslandHit::AgentBadge | IslandHit::AirPodsBadge | IslandHit::NoticeBadge)
-                ) && sep_t > 0.35
-                {
-                    let badge_r = badge.height() * 0.5;
-                    canvas.fill_rounded(
-                        badge,
-                        badge_r,
-                        Rgba::new(1.0, 1.0, 1.0, 0.12 * fill_alpha),
-                    );
-                }
-
-                // Draw unified perimeter rim cleanly across merged metaball or separated droplets.
-                let gap = badge.left - shell.right;
-                if gap >= layout::BRIDGE_MAX_GAP * scale && follow_bg {
-                    let rim_w = (1.0 * scale).max(1.0);
-                    canvas::set_brush(&brush, shell_rim);
-                    unsafe {
-                        frame
-                            .target
-                            .DrawGeometry(&primary_geom, &brush, rim_w, None)
+                let mut prev_rect: Option<(Rect, f32)> = None;
+                let mut slot_geoms: Vec<DrawnSlot> = Vec::with_capacity(placed.len());
+                for (kind, rect) in placed {
+                    let Some(slot_data) = params.slots.iter().find(|s| s.kind == kind) else {
+                        continue;
                     };
-                    canvas::set_brush(&brush, badge_rim.with_alpha(badge_rim.a * fill_alpha));
-                    unsafe { frame.target.DrawGeometry(badge_geom, &brush, rim_w, None) };
+                    let r = rect.height() * 0.5;
+                    let geom: ID2D1Geometry = unsafe {
+                        self.d2d
+                            .CreateRoundedRectangleGeometry(&canvas::rounded(rect, r))?
+                    }
+                    .cast()?;
+                    let is_first = prev_rect.is_none();
+                    let sep_t = if is_first {
+                        1.0
+                    } else {
+                        slot_data.presence.clamp(0.0, 1.0)
+                    };
+                    let (bg, rim, txt_ovr) = match kind {
+                        IslandSlotKind::Agents => {
+                            let src = slot_data.agents.unwrap_or(&state.agents);
+                            if let Some(primary) = src.primary() {
+                                agent_shell_colors(primary.state, follow_bg)
+                            } else {
+                                (ISLAND_BG, ISLAND_RIM, None)
+                            }
+                        }
+                        _ => (ISLAND_BG, ISLAND_RIM, None),
+                    };
+                    if let Some((pr, pr_r)) = prev_rect {
+                        if let Some(bridge) =
+                            build_liquid_bridge(&self.d2d, pr, pr_r, rect, r, scale)?
+                        {
+                            canvas::set_brush(&brush, ISLAND_BG.with_alpha(pill_alpha));
+                            unsafe { frame.target.FillGeometry(&bridge, &brush, None) };
+                        }
+                    }
+                    canvas::set_brush(&brush, bg.with_alpha(bg.a * pill_alpha));
+                    unsafe { frame.target.FillGeometry(&geom, &brush, None) };
+                    let hovered = matches!(
+                        (kind, params.hover),
+                        (IslandSlotKind::Media, Some(IslandHit::Expand))
+                            | (IslandSlotKind::Agents, Some(IslandHit::AgentBadge))
+                            | (IslandSlotKind::Headset, Some(IslandHit::AirPodsBadge))
+                            | (IslandSlotKind::Notice, Some(IslandHit::NoticeBadge))
+                    );
+                    if hovered && sep_t > 0.35 {
+                        canvas.fill_rounded(
+                            rect,
+                            r,
+                            Rgba::new(1.0, 1.0, 1.0, 0.12 * sep_t * pill_alpha),
+                        );
+                    }
+                    canvas::set_brush(&brush, rim.with_alpha(rim.a * pill_alpha));
+                    unsafe { frame.target.DrawGeometry(&geom, &brush, rim_w, None) };
+                    prev_rect = Some((rect, r));
+                    slot_geoms.push(DrawnSlot {
+                        kind,
+                        rect,
+                        geom,
+                        sep_t,
+                        txt_ovr,
+                    });
+                }
+
+                // Second pass: clip and draw interior content for each ordered slot.
+                for DrawnSlot {
+                    kind,
+                    rect,
+                    geom,
+                    sep_t,
+                    txt_ovr,
+                } in slot_geoms
+                {
+                    let Some(slot_data) = params.slots.iter().find(|s| s.kind == kind) else {
+                        continue;
+                    };
+                    let content_alpha = layout::smoothstep(0.28, 0.90, sep_t) * pill_alpha;
+                    if content_alpha <= 0.01 {
+                        continue;
+                    }
+                    let clip_params = OwnedLayerParams::new(rect, Some(geom), content_alpha);
+                    unsafe {
+                        frame
+                            .target
+                            .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
+                    }
+                    let slot_res: Result<()> = (|| match kind {
+                        IslandSlotKind::Media => {
+                            let media_spec =
+                                state.config.media.enabled && state.config.media.show_spectrum;
+                            let mc = layout::collapsed_layout(rect, media_spec, &metrics);
+                            draw_cover_art(
+                                &canvas,
+                                &brush,
+                                artwork.as_ref(),
+                                mc.cover,
+                                mc.cover_radius,
+                                grad.0,
+                            )?;
+                            let reveal = ent.content_reveal.clamp(0.0, 1.0);
+                            let line = state.island_pill_line().unwrap_or_default();
+                            if state.lyric_width_preview {
+                                let preview_r = (mc.slot.height() * 0.35).min(6.0 * scale);
+                                canvas.fill_rounded(
+                                    mc.slot,
+                                    preview_r,
+                                    grad.0.with_alpha(0.32 * reveal),
+                                );
+                            } else if !line.is_empty() && mc.slot.width() > 2.0 {
+                                let fitted = self.text.fit(&line, &pill_fmt, mc.slot.width());
+                                let off = self.text.vertical_correction(&pill_fmt);
+                                let text_box = Rect::new(
+                                    mc.slot.left,
+                                    mc.slot.top - 4.0 * scale,
+                                    mc.slot.right,
+                                    mc.slot.bottom + 4.0 * scale,
+                                );
+                                canvas.text_gradient(
+                                    fitted.as_ref(),
+                                    &pill_fmt,
+                                    text_box,
+                                    grad.0.with_alpha(grad.0.a * reveal),
+                                    grad.1.with_alpha(grad.1.a * reveal),
+                                    off,
+                                );
+                            }
+                            if media_spec && mc.spectrum.width() >= 2.0 {
+                                draw_spectrum_gradient(
+                                    &frame.target,
+                                    &brush,
+                                    mc.spectrum,
+                                    params.spectrum_bars,
+                                    grad.0,
+                                    grad.1,
+                                    &metrics,
+                                    state.config.media.spectrum_style,
+                                );
+                            }
+                            Ok(())
+                        }
+                        IslandSlotKind::Agents => {
+                            if !ordered_chips.is_empty() {
+                                draw_agent_chip_strip(
+                                    &canvas,
+                                    &self.text,
+                                    &agent_chip_fmt,
+                                    &chip_count_fmt,
+                                    rect,
+                                    &ordered_chips,
+                                    &ordered_chip_specs,
+                                    &ordered_chip_bitmaps,
+                                    &metrics,
+                                    1.0,
+                                    ent.content_reveal,
+                                    txt_ovr,
+                                )?;
+                            }
+                            Ok(())
+                        }
+                        IslandSlotKind::Headset => {
+                            let hs = slot_data.headset.unwrap_or(&state.airpods);
+                            draw_airpods_split_pill(
+                                &frame.target,
+                                &brush,
+                                &self.text,
+                                &agent_chip_fmt,
+                                rect,
+                                hs,
+                                1.0,
+                                &metrics,
+                            );
+                            Ok(())
+                        }
+                        IslandSlotKind::Notice => {
+                            if let Some(notice) = slot_data.notice.or(active_notice) {
+                                draw_notice_pill(
+                                    &frame.target,
+                                    &self.d2d,
+                                    &canvas,
+                                    &brush,
+                                    &self.text,
+                                    &agent_chip_fmt,
+                                    rect,
+                                    notice,
+                                    1.0,
+                                    ent.content_reveal,
+                                    &metrics,
+                                );
+                            }
+                            Ok(())
+                        }
+                    })();
+                    unsafe { frame.target.PopLayer() };
+                    slot_res?;
+                }
+            } else {
+                let (unified_geom, split_geom) = if let Some(badge) = split_badge {
+                    let badge_r = badge.height() * 0.5;
+                    let badge_geom: ID2D1Geometry = unsafe {
+                        self.d2d
+                            .CreateRoundedRectangleGeometry(&canvas::rounded(badge, badge_r))?
+                    }
+                    .cast()?;
+                    let mut parts = vec![primary_geom.clone(), badge_geom.clone()];
+                    if let Some(bridge) =
+                        build_liquid_bridge(&self.d2d, shell, shell_r, badge, badge_r, scale)?
+                    {
+                        parts.push(bridge);
+                    }
+                    (combine_union(&self.d2d, &parts)?, Some(badge_geom))
+                } else {
+                    (primary_geom.clone(), None)
+                };
+
+                canvas::set_brush(&brush, shell_bg);
+                unsafe { frame.target.FillGeometry(&unified_geom, &brush, None) };
+
+                if let (Some(badge), Some(badge_geom)) = (split_badge, split_geom.as_ref()) {
+                    let (badge_bg, badge_rim, split_text_override) = if split_notice.is_some() {
+                        (ISLAND_BG, ISLAND_RIM, None)
+                    } else if let Some(primary) = split_source.primary() {
+                        agent_shell_colors(primary.state, follow_bg)
+                    } else {
+                        (ISLAND_BG, ISLAND_RIM, None)
+                    };
+                    let sep_t = params.split_sep.clamp(0.0, 1.0);
+                    let fill_alpha = sep_t * (1.0 - t * 2.5).clamp(0.0, 1.0);
+                    if follow_bg && fill_alpha > 0.01 && split_notice.is_none() {
+                        let layer_params =
+                            OwnedLayerParams::new(window, Some(unified_geom.clone()), 1.0);
+                        unsafe {
+                            frame
+                                .target
+                                .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
+                        }
+                        canvas::set_brush(&brush, badge_bg.with_alpha(fill_alpha));
+                        unsafe { frame.target.FillGeometry(badge_geom, &brush, None) };
+                        unsafe { frame.target.PopLayer() };
+                    }
+                    if matches!(
+                        params.hover,
+                        Some(
+                            IslandHit::AgentBadge
+                                | IslandHit::AirPodsBadge
+                                | IslandHit::NoticeBadge
+                        )
+                    ) && sep_t > 0.35
+                    {
+                        let badge_r = badge.height() * 0.5;
+                        canvas.fill_rounded(
+                            badge,
+                            badge_r,
+                            Rgba::new(1.0, 1.0, 1.0, 0.12 * fill_alpha),
+                        );
+                    }
+
+                    // Draw unified perimeter rim cleanly across merged metaball or separated droplets.
+                    let gap = badge.left - shell.right;
+                    if gap >= layout::BRIDGE_MAX_GAP * scale && follow_bg {
+                        let rim_w = (1.0 * scale).max(1.0);
+                        canvas::set_brush(&brush, shell_rim);
+                        unsafe {
+                            frame
+                                .target
+                                .DrawGeometry(&primary_geom, &brush, rim_w, None)
+                        };
+                        canvas::set_brush(&brush, badge_rim.with_alpha(badge_rim.a * fill_alpha));
+                        unsafe { frame.target.DrawGeometry(badge_geom, &brush, rim_w, None) };
+                    } else {
+                        canvas::set_brush(&brush, shell_rim);
+                        unsafe {
+                            frame.target.DrawGeometry(
+                                &unified_geom,
+                                &brush,
+                                (1.0 * scale).max(1.0),
+                                None,
+                            );
+                        }
+                    }
+
+                    let chip_alpha =
+                        layout::smoothstep(0.32, 0.92, sep_t) * (1.0 - t * 2.5).clamp(0.0, 1.0);
+                    let show_airpods_split = chip_alpha > 0.01
+                        && split_notice.is_none()
+                        && split_chips.is_empty()
+                        && (presentation == IslandPresentation::MediaWithAirPodsSplit
+                            || state.airpods.is_active());
+                    if chip_alpha > 0.01 {
+                        if let Some(notice) = split_notice {
+                            let clip_params =
+                                OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
+                            unsafe {
+                                frame
+                                    .target
+                                    .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
+                            }
+                            draw_notice_pill(
+                                &frame.target,
+                                &self.d2d,
+                                &canvas,
+                                &brush,
+                                &self.text,
+                                &agent_chip_fmt,
+                                badge,
+                                notice,
+                                chip_alpha,
+                                ent.content_reveal,
+                                &metrics,
+                            );
+                            unsafe { frame.target.PopLayer() };
+                        } else if !split_chips.is_empty() {
+                            let clip_params =
+                                OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
+                            unsafe {
+                                frame
+                                    .target
+                                    .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
+                            }
+                            let chip_res = draw_agent_chip_strip(
+                                &canvas,
+                                &self.text,
+                                &agent_chip_fmt,
+                                &chip_count_fmt,
+                                badge,
+                                &split_chips,
+                                &split_chip_specs,
+                                &split_chip_bitmaps,
+                                &metrics,
+                                chip_alpha,
+                                ent.content_reveal,
+                                split_text_override,
+                            );
+                            unsafe { frame.target.PopLayer() };
+                            chip_res?;
+                        } else if show_airpods_split {
+                            draw_airpods_split_pill(
+                                &frame.target,
+                                &brush,
+                                &self.text,
+                                &agent_chip_fmt,
+                                badge,
+                                &state.airpods,
+                                chip_alpha,
+                                &metrics,
+                            );
+                        }
+                    }
                 } else {
                     canvas::set_brush(&brush, shell_rim);
                     unsafe {
@@ -599,227 +943,163 @@ impl IslandPainter {
                     }
                 }
 
-                let chip_alpha =
-                    layout::smoothstep(0.32, 0.92, sep_t) * (1.0 - t * 2.5).clamp(0.0, 1.0);
-                let show_airpods_split = chip_alpha > 0.01
-                    && split_notice.is_none()
-                    && split_chips.is_empty()
-                    && (presentation == IslandPresentation::MediaWithAirPodsSplit
-                        || state.airpods.is_active());
-                if chip_alpha > 0.01 {
-                    if let Some(notice) = split_notice {
-                        let clip_params =
-                            OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
-                        unsafe {
-                            frame
-                                .target
-                                .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
-                        }
-                        draw_notice_pill(
-                            &frame.target,
-                            &self.d2d,
-                            &canvas,
-                            &brush,
-                            &self.text,
-                            &agent_chip_fmt,
-                            badge,
-                            notice,
-                            chip_alpha,
-                            ent.content_reveal,
-                            &metrics,
-                        );
-                        unsafe { frame.target.PopLayer() };
-                    } else if !split_chips.is_empty() {
-                        let clip_params =
-                            OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
-                        unsafe {
-                            frame
-                                .target
-                                .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
-                        }
-                        let chip_res = draw_agent_chip_strip(
-                            &canvas,
-                            &self.text,
-                            &agent_chip_fmt,
-                            &chip_count_fmt,
-                            badge,
-                            &split_chips,
-                            &split_chip_specs,
-                            &split_chip_bitmaps,
-                            &metrics,
-                            chip_alpha,
-                            ent.content_reveal,
-                            split_text_override,
-                        );
-                        unsafe { frame.target.PopLayer() };
-                        chip_res?;
-                    } else if show_airpods_split {
-                        draw_airpods_split_pill(
-                            &frame.target,
-                            &brush,
-                            &self.text,
-                            &agent_chip_fmt,
-                            badge,
-                            &state.airpods,
-                            chip_alpha,
-                            &metrics,
-                        );
-                    }
-                }
-            } else {
-                canvas::set_brush(&brush, shell_rim);
-                unsafe {
-                    frame
-                        .target
-                        .DrawGeometry(&unified_geom, &brush, (1.0 * scale).max(1.0), None);
-                }
-            }
+                // Clip all interior layers to the primary shell while morphing.
+                let mask_d2d = &primary_geom;
 
-            // Clip all interior layers to the primary shell while morphing.
-            let mask_d2d = primary_geom;
-
-            if t < 0.38 {
-                let pill_alpha = (1.0 - t / 0.38).clamp(0.0, 1.0);
-                let layer_params = OwnedLayerParams::new(shell, Some(mask_d2d.clone()), pill_alpha);
-                unsafe {
-                    frame
-                        .target
-                        .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
-                }
-
-                let mut cover_res = Ok(());
-                if presentation == IslandPresentation::AgentBanner {
-                    if !chips.is_empty() {
-                        cover_res = draw_agent_chip_strip(
-                            &canvas,
-                            &self.text,
-                            &agent_chip_fmt,
-                            &chip_count_fmt,
-                            shell,
-                            &chips,
-                            &chip_specs,
-                            &chip_bitmaps,
-                            &metrics,
-                            1.0,
-                            ent.content_reveal,
-                            banner_text_override,
-                        );
+                if t < 0.38 {
+                    let pill_alpha = (1.0 - t / 0.38).clamp(0.0, 1.0);
+                    let layer_params =
+                        OwnedLayerParams::new(shell, Some(mask_d2d.clone()), pill_alpha);
+                    unsafe {
+                        frame
+                            .target
+                            .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
                     }
-                } else if presentation == IslandPresentation::NoticeBanner {
-                    if let Some(notice) = active_notice {
-                        draw_notice_pill(
-                            &frame.target,
-                            &self.d2d,
-                            &canvas,
-                            &brush,
-                            &self.text,
-                            &agent_chip_fmt,
-                            shell,
-                            notice,
-                            1.0,
-                            ent.content_reveal,
-                            &metrics,
-                        );
-                    }
-                } else if presentation == IslandPresentation::AirPodsBanner {
-                    let reveal = ent.content_reveal.clamp(0.0, 1.0);
-                    let tint = airpods_accent_color(&state.airpods);
-                    draw_airpods_icon(
-                        &frame.target,
-                        &brush,
-                        collapsed.cover,
-                        tint,
-                        state.airpods.model,
-                        state.airpods.any_charging(),
-                    );
-                    let text_alpha = layout::smoothstep(0.0, 0.72, reveal);
-                    if !pill_text.is_empty() && collapsed.slot.width() > 2.0 && text_alpha > 0.01 {
-                        let off = self.text.vertical_correction(&pill_fmt);
-                        let text_box = Rect::new(
-                            collapsed.slot.left,
-                            collapsed.slot.top - 4.0 * scale,
-                            collapsed.slot.right,
-                            collapsed.slot.bottom + 4.0 * scale,
-                        );
-                        canvas.text(
-                            &pill_text,
-                            &pill_fmt,
-                            text_box,
-                            Rgba::new(1.0, 1.0, 1.0, 0.94 * text_alpha),
-                            off,
-                        );
-                    }
-                } else {
-                    cover_res = draw_cover_art(
-                        &canvas,
-                        &brush,
-                        artwork.as_ref(),
-                        collapsed.cover,
-                        collapsed.cover_radius,
-                        grad.0,
-                    );
 
-                    let reveal = ent.content_reveal.clamp(0.0, 1.0);
-                    let text_alpha = layout::smoothstep(0.0, 0.72, reveal);
-                    let slide_x = -(1.0 - layout::ease_out_cubic(reveal)) * 7.0 * scale;
-                    let text_slot = Rect::new(
-                        collapsed.slot.left + slide_x,
-                        collapsed.slot.top,
-                        collapsed.slot.right + slide_x,
-                        collapsed.slot.bottom,
-                    );
-                    if state.lyric_width_preview {
-                        if text_alpha > 0.01 {
-                            let preview_r = (text_slot.height() * 0.35).min(6.0 * scale);
-                            canvas.fill_rounded(
-                                text_slot,
-                                preview_r,
-                                grad.0.with_alpha(0.32 * text_alpha),
+                    let mut cover_res = Ok(());
+                    if presentation == IslandPresentation::AgentBanner {
+                        if !chips.is_empty() {
+                            cover_res = draw_agent_chip_strip(
+                                &canvas,
+                                &self.text,
+                                &agent_chip_fmt,
+                                &chip_count_fmt,
+                                shell,
+                                &chips,
+                                &chip_specs,
+                                &chip_bitmaps,
+                                &metrics,
+                                1.0,
+                                ent.content_reveal,
+                                banner_text_override,
                             );
                         }
-                    } else if !pill_text.is_empty() && text_slot.width() > 2.0 && text_alpha > 0.01
-                    {
-                        let off = self.text.vertical_correction(&pill_fmt);
-                        let text_box = Rect::new(
-                            text_slot.left,
-                            text_slot.top - 4.0 * scale,
-                            text_slot.right,
-                            text_slot.bottom + 4.0 * scale,
-                        );
-                        canvas.text_gradient(
-                            &pill_text,
-                            &pill_fmt,
-                            text_box,
-                            grad.0.with_alpha(grad.0.a * text_alpha),
-                            grad.1.with_alpha(grad.1.a * text_alpha),
-                            off,
-                        );
-                    }
-
-                    let spec_alpha = layout::smoothstep(0.18, 0.92, reveal);
-                    if show_pill_spectrum && collapsed.spectrum.width() >= 2.0 && spec_alpha > 0.01
-                    {
-                        let spec_scale = 0.25 + 0.75 * layout::ease_out_cubic(spec_alpha);
-                        let anim_bars: Vec<f32> = params
-                            .spectrum_bars
-                            .iter()
-                            .map(|&v| v * spec_scale)
-                            .collect();
-                        draw_spectrum_gradient(
+                    } else if presentation == IslandPresentation::NoticeBanner {
+                        if let Some(notice) = active_notice {
+                            draw_notice_pill(
+                                &frame.target,
+                                &self.d2d,
+                                &canvas,
+                                &brush,
+                                &self.text,
+                                &agent_chip_fmt,
+                                shell,
+                                notice,
+                                1.0,
+                                ent.content_reveal,
+                                &metrics,
+                            );
+                        }
+                    } else if presentation == IslandPresentation::AirPodsBanner {
+                        let reveal = ent.content_reveal.clamp(0.0, 1.0);
+                        let tint = airpods_accent_color(&state.airpods);
+                        draw_airpods_icon(
                             &frame.target,
                             &brush,
-                            collapsed.spectrum,
-                            &anim_bars,
-                            grad.0.with_alpha(grad.0.a * spec_alpha),
-                            grad.1.with_alpha(grad.1.a * spec_alpha),
-                            &metrics,
-                            state.config.media.spectrum_style,
+                            collapsed.cover,
+                            tint,
+                            state.airpods.model,
+                            state.airpods.any_charging(),
                         );
+                        let text_alpha = layout::smoothstep(0.0, 0.72, reveal);
+                        if !pill_text.is_empty()
+                            && collapsed.slot.width() > 2.0
+                            && text_alpha > 0.01
+                        {
+                            let off = self.text.vertical_correction(&pill_fmt);
+                            let text_box = Rect::new(
+                                collapsed.slot.left,
+                                collapsed.slot.top - 4.0 * scale,
+                                collapsed.slot.right,
+                                collapsed.slot.bottom + 4.0 * scale,
+                            );
+                            canvas.text(
+                                &pill_text,
+                                &pill_fmt,
+                                text_box,
+                                Rgba::new(1.0, 1.0, 1.0, 0.94 * text_alpha),
+                                off,
+                            );
+                        }
+                    } else {
+                        cover_res = draw_cover_art(
+                            &canvas,
+                            &brush,
+                            artwork.as_ref(),
+                            collapsed.cover,
+                            collapsed.cover_radius,
+                            grad.0,
+                        );
+
+                        let reveal = ent.content_reveal.clamp(0.0, 1.0);
+                        let text_alpha = layout::smoothstep(0.0, 0.72, reveal);
+                        let slide_x = -(1.0 - layout::ease_out_cubic(reveal)) * 7.0 * scale;
+                        let text_slot = Rect::new(
+                            collapsed.slot.left + slide_x,
+                            collapsed.slot.top,
+                            collapsed.slot.right + slide_x,
+                            collapsed.slot.bottom,
+                        );
+                        if state.lyric_width_preview {
+                            if text_alpha > 0.01 {
+                                let preview_r = (text_slot.height() * 0.35).min(6.0 * scale);
+                                canvas.fill_rounded(
+                                    text_slot,
+                                    preview_r,
+                                    grad.0.with_alpha(0.32 * text_alpha),
+                                );
+                            }
+                        } else if !pill_text.is_empty()
+                            && text_slot.width() > 2.0
+                            && text_alpha > 0.01
+                        {
+                            let off = self.text.vertical_correction(&pill_fmt);
+                            let text_box = Rect::new(
+                                text_slot.left,
+                                text_slot.top - 4.0 * scale,
+                                text_slot.right,
+                                text_slot.bottom + 4.0 * scale,
+                            );
+                            canvas.text_gradient(
+                                &pill_text,
+                                &pill_fmt,
+                                text_box,
+                                grad.0.with_alpha(grad.0.a * text_alpha),
+                                grad.1.with_alpha(grad.1.a * text_alpha),
+                                off,
+                            );
+                        }
+
+                        let spec_alpha = layout::smoothstep(0.18, 0.92, reveal);
+                        if show_pill_spectrum
+                            && collapsed.spectrum.width() >= 2.0
+                            && spec_alpha > 0.01
+                        {
+                            let spec_scale = 0.25 + 0.75 * layout::ease_out_cubic(spec_alpha);
+                            let anim_bars: Vec<f32> = params
+                                .spectrum_bars
+                                .iter()
+                                .map(|&v| v * spec_scale)
+                                .collect();
+                            draw_spectrum_gradient(
+                                &frame.target,
+                                &brush,
+                                collapsed.spectrum,
+                                &anim_bars,
+                                grad.0.with_alpha(grad.0.a * spec_alpha),
+                                grad.1.with_alpha(grad.1.a * spec_alpha),
+                                &metrics,
+                                state.config.media.spectrum_style,
+                            );
+                        }
                     }
+                    unsafe { frame.target.PopLayer() };
+                    cover_res?;
                 }
-                unsafe { frame.target.PopLayer() };
-                cover_res?;
             }
+
+            // Clip all interior layers to the primary shell while expanding.
+            let mask_d2d = primary_geom;
 
             if t > 0.22 {
                 let card_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
@@ -980,8 +1260,12 @@ impl IslandPainter {
                     );
 
                     if has_airpods {
-                        let ap_layout =
-                            layout::airpods_card_layout(shell, true, state.airpods.model, &metrics);
+                        let ap_layout = layout::airpods_card_layout_slots(
+                            shell,
+                            true,
+                            state.airpods.battery_slots().len(),
+                            &metrics,
+                        );
                         draw_airpods_card(
                             &frame.target,
                             &canvas,
@@ -1012,8 +1296,12 @@ impl IslandPainter {
                         );
                     }
                 } else if has_airpods {
-                    let ap_layout =
-                        layout::airpods_card_layout(shell, false, state.airpods.model, &metrics);
+                    let ap_layout = layout::airpods_card_layout_slots(
+                        shell,
+                        false,
+                        state.airpods.battery_slots().len(),
+                        &metrics,
+                    );
                     draw_airpods_card(
                         &frame.target,
                         &canvas,
@@ -1262,7 +1550,19 @@ fn draw_airpods_split_pill(
         airpods.any_charging(),
     );
 
-    let label = airpods.compact_label();
+    let status = if airpods.connecting {
+        "连接中".to_string()
+    } else if airpods.connected {
+        airpods
+            .primary_battery()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "已连接".to_string())
+    } else if airpods.paired {
+        "待连接".to_string()
+    } else {
+        airpods.compact_label()
+    };
+    let label = format!("{} · {status}", airpods.display_name());
     let label_rect = Rect::new(
         icon_rect.right + 5.0 * s,
         badge.top,
@@ -1270,6 +1570,7 @@ fn draw_airpods_split_pill(
         badge.bottom,
     );
     if label_rect.width() > 2.0 {
+        let fitted = text.fit(&label, chip_fmt, label_rect.width());
         let off = text.vertical_correction(chip_fmt);
         let shifted = Rect::new(
             label_rect.left,
@@ -1278,7 +1579,7 @@ fn draw_airpods_split_pill(
             label_rect.bottom + off,
         );
         canvas::set_brush(brush, Rgba::new(1.0, 1.0, 1.0, 0.92 * alpha));
-        let utf16: Vec<u16> = label.encode_utf16().collect();
+        let utf16: Vec<u16> = fitted.encode_utf16().collect();
         unsafe {
             target.DrawText(
                 &utf16,
@@ -1406,18 +1707,34 @@ fn draw_airpods_card(
             tag_off,
         );
 
-        let pod_labels = if airpods.model.is_over_ear() {
-            [airpods.model.short_name(), "", ""]
+        let slots = airpods.battery_slots();
+        let display_slots: &[BatterySlotKind] = if slots.is_empty() {
+            &[BatterySlotKind::Overall]
         } else {
-            ["左耳", "右耳", "充电盒"]
+            slots
         };
-        let pod_states = [airpods.left, airpods.right, airpods.case];
-        for i in 0..3 {
+        for (i, &slot_kind) in display_slots.iter().take(3).enumerate() {
             let Some(cell) = layout_rect.meters[i] else {
                 continue;
             };
             canvas.fill_rounded(cell, 11.0 * scale, Rgba::new(1.0, 1.0, 1.0, 0.07));
-            let pod = pod_states[i];
+            let pod = if airpods.is_active() {
+                airpods.slot_state(slot_kind)
+            } else {
+                Default::default()
+            };
+            let lbl_text = match slot_kind {
+                BatterySlotKind::Left => "左耳",
+                BatterySlotKind::Right => "右耳",
+                BatterySlotKind::Case => "充电盒",
+                BatterySlotKind::Overall => {
+                    if airpods.model.is_over_ear() {
+                        airpods.model.short_name()
+                    } else {
+                        "整机电量"
+                    }
+                }
+            };
             let label_r = Rect::new(
                 cell.left + 8.0 * scale,
                 cell.top + 5.0 * scale,
@@ -1426,7 +1743,7 @@ fn draw_airpods_card(
             );
             let lbl_off = text.vertical_correction(hint_fmt);
             canvas::set_brush(brush, Rgba::new(1.0, 1.0, 1.0, 0.62));
-            let lbl_utf16: Vec<u16> = pod_labels[i].encode_utf16().collect();
+            let lbl_utf16: Vec<u16> = lbl_text.encode_utf16().collect();
             unsafe {
                 target.DrawText(
                     &lbl_utf16,
@@ -2507,6 +2824,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     hover: None,
@@ -2632,6 +2950,7 @@ mod tests {
                         split_sep: 1.0,
                         split_agents: None,
                         split_notice: None,
+                        slots: &[],
                         expand_t,
                         position_ms: 42_000,
                         hover: None,
@@ -2705,6 +3024,7 @@ mod tests {
                         split_sep: 1.0,
                         split_agents: None,
                         split_notice: None,
+                        slots: &[],
                         expand_t,
                         position_ms: 0,
                         pulse: 0.7,
@@ -2761,6 +3081,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.8,
@@ -2824,6 +3145,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2878,6 +3200,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2959,6 +3282,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3005,6 +3329,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3114,6 +3439,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.6,
@@ -3190,6 +3516,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3280,6 +3607,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 1.0,
@@ -3358,6 +3686,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3412,6 +3741,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3531,6 +3861,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3613,6 +3944,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3697,6 +4029,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3746,6 +4079,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3834,6 +4168,7 @@ mod tests {
                     split_sep: sep_mid,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3871,6 +4206,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -3956,6 +4292,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -4031,6 +4368,7 @@ mod tests {
                     split_sep: 0.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 90_000,
                     pulse: 0.5,
@@ -4066,6 +4404,7 @@ mod tests {
                     split_sep: 0.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 90_000,
                     pulse: 0.5,
@@ -4101,6 +4440,7 @@ mod tests {
                     split_sep: 0.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 90_000,
                     pulse: 0.5,
@@ -4184,6 +4524,7 @@ mod tests {
                     split_sep: 0.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -4276,6 +4617,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -4350,6 +4692,7 @@ mod tests {
                     split_sep: 0.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.0,
@@ -4385,6 +4728,7 @@ mod tests {
                     split_sep: sep_mid,
                     split_agents: None,
                     split_notice: Some(&notice),
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.0,
@@ -4421,6 +4765,7 @@ mod tests {
                     split_sep: 1.0,
                     split_agents: None,
                     split_notice: Some(&notice),
+                    slots: &[],
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.0,
@@ -4458,6 +4803,7 @@ mod tests {
                     split_sep: 0.0,
                     split_agents: None,
                     split_notice: None,
+                    slots: &[],
                     expand_t: 1.0,
                     position_ms: 0,
                     pulse: 0.0,

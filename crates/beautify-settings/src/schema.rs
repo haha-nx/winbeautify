@@ -1020,7 +1020,7 @@ const CLIPBOARD: &[Card] = &[
 const AIRPODS: &[Card] = &[
     Card {
         title: None,
-        fields: &[switch("airpods.enabled", "启用 AirPods 适配")],
+        fields: &[switch("airpods.enabled", "启用耳机适配")],
     },
     Card {
         title: Some("显示与弹窗"),
@@ -1030,17 +1030,17 @@ const AIRPODS: &[Card] = &[
                 airpods_on,
             ),
             when(
-                switch("airpods.show_in_island", "灵动岛显示开盖连接卡片"),
+                switch("airpods.show_in_island", "灵动岛显示耳机连接卡片"),
                 airpods_on,
             ),
             when(
-                switch("airpods.lid_open_popup", "开盖时自动展开灵动岛"),
+                switch("airpods.lid_open_popup", "开盖/连接时自动弹出灵动岛"),
                 airpods_island_on,
             ),
             when(
                 slider(
                     "airpods.popup_seconds",
-                    "开盖弹窗停留",
+                    "自动弹窗停留",
                     2.0,
                     30.0,
                     1.0,
@@ -1079,7 +1079,7 @@ const AIRPODS: &[Card] = &[
                     label: "快捷操作",
                     hint: None,
                     kind: Kind::Action(&[Button {
-                        label: "切到 AirPods 输出",
+                        label: "切到耳机输出",
                         action: ActionId::AirPodsSwitchAudio,
                         danger: false,
                     }]),
@@ -1339,7 +1339,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "airpods",
-        title: "AirPods",
+        title: "耳机",
         description: "",
         cards: AIRPODS,
         is_about: false,

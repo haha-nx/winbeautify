@@ -26,11 +26,13 @@ use windows::Win32::System::Com::{
 use crate::ble::BleContinuityPacket;
 use crate::bluetooth::{
     connect_classic_airpods, disconnect_classic_airpods, find_airpods_audio_endpoint,
-    open_bluetooth_settings, query_classic_airpods, BleWatcher, ClassicAirPodsDevice,
+    open_bluetooth_settings, probe_gatt_batteries_once, query_classic_airpods,
+    query_pnp_battery_level, BleWatcher, ClassicAirPodsDevice, GattBatteryReading,
 };
 
 const BLE_STALE_MS: u64 = 12_000;
 const DISCONNECT_BLE_SUPPRESS_MS: u64 = 15_000;
+const BLE_RSSI_HYSTERESIS_DB: i32 = 12;
 
 /// Immediate synchronous response when requesting a headset connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,10 +71,12 @@ impl AirPodsTracker {
         self.snapshot.ble_visible = false;
         self.snapshot.lid_open = false;
         self.snapshot.popup_until_ms = 0;
+        self.snapshot.needs_manual_connect = false;
         self.snapshot.rssi = 0;
         self.snapshot.left = AirPodsPodState::default();
         self.snapshot.right = AirPodsPodState::default();
         self.snapshot.case = AirPodsPodState::default();
+        self.snapshot.overall_battery = AirPodsPodState::default();
     }
 
     fn mark_disconnected(&mut self, now_ms: u64) {
@@ -106,11 +110,29 @@ impl AirPodsTracker {
         cfg: &Config,
         now_ms: u64,
     ) -> bool {
-        if (pkt.rssi as i32) < rssi_threshold {
+        // Never allow nearby Apple 0x004C broadcasts to overwrite an actively connected generic headset.
+        if self.snapshot.connected && self.snapshot.model.is_generic() {
             return false;
         }
-        let has_paired_device = classic.iter().any(|d| d.paired || d.connected);
-        if cfg.airpods.paired_only && !has_paired_device && !self.snapshot.paired {
+        let has_paired_apple = classic
+            .iter()
+            .any(|d| (d.paired || d.connected) && d.model.is_apple_audio());
+        if has_paired_apple
+            && !classic
+                .iter()
+                .any(|d| (d.paired || d.connected) && d.model == pkt.model)
+        {
+            return false;
+        }
+        if cfg.airpods.paired_only && !has_paired_apple && !self.snapshot.model.is_apple_audio() {
+            return false;
+        }
+        let min_rssi = if self.snapshot.ble_visible && self.snapshot.model == pkt.model {
+            rssi_threshold - BLE_RSSI_HYSTERESIS_DB
+        } else {
+            rssi_threshold
+        };
+        if (pkt.rssi as i32) < min_rssi {
             return false;
         }
 
@@ -192,6 +214,7 @@ impl AirPodsTracker {
                 || (lid_count_changed && has_case_activity));
         if just_flipped_lid {
             self.snapshot.lid_open = true;
+            self.snapshot.needs_manual_connect = !self.snapshot.connected;
             self.trigger_popup(cfg, now_ms);
         }
 
@@ -214,11 +237,14 @@ impl AirPodsTracker {
         &mut self,
         devices: &[ClassicAirPodsDevice],
         endpoint: (Option<String>, bool),
+        pnp_battery: Option<u8>,
+        gatt: Option<GattBatteryReading>,
         cfg: &Config,
         now_ms: u64,
     ) -> TrackerEffects {
         let prev = self.snapshot.clone();
         let was_connected = prev.connected;
+        let prev_addr = self.classic_address;
         let active_dev = devices
             .iter()
             .find(|d| d.connected)
@@ -229,10 +255,18 @@ impl AirPodsTracker {
         let paired = active_dev.is_some_and(|d| d.paired);
 
         if let Some(dev) = active_dev {
+            let switched_device = prev_addr != Some(dev.address);
             self.snapshot.device_name = dev.name.clone();
             self.classic_address = Some(dev.address);
-            if self.snapshot.model == Default::default() {
+            if switched_device
+                || self.snapshot.model == Default::default()
+                || dev.model.is_generic()
+                || !self.snapshot.ble_visible
+            {
                 self.snapshot.model = dev.model;
+            }
+            if switched_device && dev.model.is_generic() {
+                self.clear_telemetry();
             }
         } else {
             self.classic_address = None;
@@ -242,6 +276,26 @@ impl AirPodsTracker {
             self.snapshot.connecting = false;
             self.suppress_ble_while_disconnected = false;
             self.suppress_ble_until_ms = 0;
+            if let Some(pct) = pnp_battery.filter(|&p| p <= 100) {
+                self.snapshot.overall_battery = AirPodsPodState {
+                    battery: Some(pct),
+                    charging: self.snapshot.overall_battery.charging,
+                };
+            }
+            if let Some(g) = gatt {
+                if let Some(pct) = g.left {
+                    self.snapshot.left.battery = Some(pct);
+                }
+                if let Some(pct) = g.right {
+                    self.snapshot.right.battery = Some(pct);
+                }
+                if let Some(pct) = g.case {
+                    self.snapshot.case.battery = Some(pct);
+                }
+                if g.overall.is_some() && self.snapshot.overall_battery.battery.is_none() {
+                    self.snapshot.overall_battery.battery = g.overall;
+                }
+            }
         }
         self.snapshot.paired = paired;
         self.snapshot.audio_endpoint_id = endpoint_id.clone();
@@ -250,6 +304,12 @@ impl AirPodsTracker {
         let mut effects = TrackerEffects::default();
         if !was_connected && connected {
             self.snapshot.updated_at_ms = now_ms;
+            // Already connected headsets only surface a compact right-side Dynamic Island pill.
+            self.snapshot.needs_manual_connect = false;
+            if cfg.airpods.show_in_island && cfg.airpods.lid_open_popup {
+                self.snapshot.lid_open = true;
+                self.trigger_popup(cfg, now_ms);
+            }
             if cfg.airpods.auto_switch_audio && !is_default {
                 effects.auto_switch_endpoint = endpoint_id;
             }
@@ -271,6 +331,7 @@ impl AirPodsTracker {
         }
         if self.snapshot.popup_until_ms != 0 && now_ms >= self.snapshot.popup_until_ms {
             self.snapshot.lid_open = false;
+            self.snapshot.needs_manual_connect = false;
         }
 
         effects.snapshot_changed = self.snapshot != prev;
@@ -348,17 +409,31 @@ impl Shared {
         }
         let devices = query_classic_airpods();
         *self.classic_cache.write() = devices.clone();
-        let active_name = devices
+        let active_dev = devices
             .iter()
             .find(|d| d.connected)
-            .or_else(|| devices.first())
-            .map(|d| d.name.as_str());
+            .or_else(|| devices.first());
+        let active_name = active_dev.map(|d| d.name.as_str());
         let endpoint = find_airpods_audio_endpoint(active_name);
+        let pnp_battery = active_dev
+            .filter(|d| d.connected)
+            .and_then(|d| query_pnp_battery_level(d.address));
+        let should_probe_gatt = active_dev.is_some_and(|d| {
+            d.connected && d.model.is_generic() && pnp_battery.is_none() && {
+                let tr = self.tracker.lock();
+                !tr.snapshot.connected || tr.classic_address != Some(d.address)
+            }
+        });
+        let gatt = if should_probe_gatt {
+            active_dev.map(|d| probe_gatt_batteries_once(d.address))
+        } else {
+            None
+        };
         let now_ms = beautify_core::now_millis().max(0) as u64;
 
         let effects = {
             let mut tr = self.tracker.lock();
-            tr.apply_classic_and_audio(&devices, endpoint, &cfg, now_ms)
+            tr.apply_classic_and_audio(&devices, endpoint, pnp_battery, gatt, &cfg, now_ms)
         };
         if let Some(id) = effects.auto_switch_endpoint {
             if let Err(err) = set_default_device(Flow::Render, &id) {
@@ -413,7 +488,7 @@ impl AirPodsModule {
             .audio_endpoint_id
             .clone()
             .or_else(|| find_airpods_audio_endpoint(Some(snap.display_name())).0)
-            .ok_or_else(|| "未找到已连接的 AirPods 音频播放设备".to_string())?;
+            .ok_or_else(|| "未找到已连接的蓝牙耳机音频播放设备".to_string())?;
         let outcome = set_default_device(Flow::Render, &endpoint_id)?;
         {
             let mut tr = self.shared.tracker.lock();
@@ -658,7 +733,10 @@ impl Module for AirPodsModule {
                 let ble_cb: Arc<dyn Fn(u64, BleContinuityPacket) + Send + Sync> =
                     Arc::new(move |_addr: u64, pkt: BleContinuityPacket| {
                         let cfg = ble_shared.config.read().clone();
-                        if !cfg.airpods.enabled || (pkt.rssi as i32) < cfg.airpods.rssi_threshold {
+                        if !cfg.airpods.enabled
+                            || (pkt.rssi as i32)
+                                < cfg.airpods.rssi_threshold - BLE_RSSI_HYSTERESIS_DB
+                        {
                             return;
                         }
                         let classic = ble_shared.classic_cache.read().clone();
@@ -849,7 +927,14 @@ mod tests {
             connected: true,
             paired: true,
         }];
-        let fx = tr.apply_classic_and_audio(&classic, (Some("ep-1".into()), false), &cfg, 5_000);
+        let fx = tr.apply_classic_and_audio(
+            &classic,
+            (Some("ep-1".into()), false),
+            None,
+            None,
+            &cfg,
+            5_000,
+        );
         assert_eq!(fx.auto_switch_endpoint.as_deref(), Some("ep-1"));
     }
 
@@ -872,14 +957,21 @@ mod tests {
             paired: true,
         }];
 
-        tr.apply_classic_and_audio(&connected, (Some("ep-1".into()), true), &cfg, 1_000);
+        tr.apply_classic_and_audio(
+            &connected,
+            (Some("ep-1".into()), true),
+            None,
+            None,
+            &cfg,
+            1_000,
+        );
         assert!(tr.apply_ble(sample_ble(80, 90, 70, 3), -68, &connected, &cfg, 1_500));
         assert_eq!(tr.snapshot.left.battery, Some(80));
         assert_eq!(tr.snapshot.right.battery, Some(90));
         assert_eq!(tr.snapshot.case.battery, Some(70));
 
         // Transition to disconnected clears all live telemetry immediately.
-        let fx = tr.apply_classic_and_audio(&disconnected, (None, false), &cfg, 2_000);
+        let fx = tr.apply_classic_and_audio(&disconnected, (None, false), None, None, &cfg, 2_000);
         assert!(fx.snapshot_changed);
         assert!(!tr.snapshot.connected);
         assert!(!tr.snapshot.ble_visible);
@@ -929,10 +1021,131 @@ mod tests {
             connected: false,
             paired: true,
         }];
-        let fx = tr.apply_classic_and_audio(&disconnected, (None, false), &cfg, 10_000);
+        let fx = tr.apply_classic_and_audio(&disconnected, (None, false), None, None, &cfg, 10_000);
         assert!(fx.snapshot_changed);
         assert_eq!(tr.snapshot.left.battery, None);
         assert_eq!(tr.snapshot.right.battery, None);
         assert_eq!(tr.snapshot.case.battery, None);
+    }
+
+    #[test]
+    fn tracker_sets_small_popup_mode_on_generic_connect_and_ignores_stranger_apple_ble() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        let sony = vec![ClassicAirPodsDevice {
+            address: 0xAABBCC,
+            name: "WH-1000XM5".into(),
+            model: AirPodsModel::GenericHeadset,
+            connected: true,
+            paired: true,
+        }];
+        let fx = tr.apply_classic_and_audio(
+            &sony,
+            (Some("sony-ep".into()), true),
+            Some(75),
+            None,
+            &cfg,
+            5_000,
+        );
+        assert!(fx.snapshot_changed);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+        assert!(tr.snapshot.lid_open);
+        assert!(!tr.snapshot.needs_manual_connect);
+        assert_eq!(tr.snapshot.overall_battery.battery, Some(75));
+
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 2), -55, &sony, &cfg, 6_000));
+        assert_eq!(tr.snapshot.model, AirPodsModel::GenericHeadset);
+        assert_eq!(tr.snapshot.left.battery, None);
+        assert_eq!(tr.snapshot.right.battery, None);
+        assert_eq!(tr.snapshot.case.battery, None);
+    }
+
+    #[test]
+    fn tracker_sets_manual_connect_mode_on_apple_lid_open_and_switches_false_on_connect() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        let ap_connected = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods Pro".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: true,
+            paired: true,
+        }];
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 1), -55, &[], &cfg, 1_000));
+        assert!(tr.snapshot.needs_manual_connect);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        tr.apply_classic_and_audio(
+            &ap_connected,
+            (Some("ep-ap".into()), true),
+            None,
+            None,
+            &cfg,
+            2_000,
+        );
+        assert!(tr.snapshot.connected);
+        assert!(!tr.snapshot.needs_manual_connect);
+    }
+
+    #[test]
+    fn tracker_ignores_neighbor_airpods2_when_airpods_pro3_is_paired_and_uses_rssi_hysteresis() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        let paired_pro3 = vec![ClassicAirPodsDevice {
+            address: 0x300E43791D62,
+            name: "AirPods Pro - Find My".into(),
+            model: AirPodsModel::AirPodsPro3,
+            connected: false,
+            paired: true,
+        }];
+        let stranger_ap2 = BleContinuityPacket {
+            model: AirPodsModel::AirPods2,
+            left: AirPodsPodState {
+                battery: Some(50),
+                charging: false,
+            },
+            right: AirPodsPodState::default(),
+            case: AirPodsPodState::default(),
+            lid_open_count: 1,
+            lid_raw_status: 0x22,
+            color_code: 0x00,
+            rssi: -65,
+        };
+        let mut my_pro3 = BleContinuityPacket {
+            model: AirPodsModel::AirPodsPro3,
+            left: AirPodsPodState {
+                battery: Some(60),
+                charging: false,
+            },
+            right: AirPodsPodState {
+                battery: Some(70),
+                charging: false,
+            },
+            case: AirPodsPodState::default(),
+            lid_open_count: 17,
+            lid_raw_status: 0x2B,
+            color_code: 0x00,
+            rssi: -67,
+        };
+
+        assert!(!tr.apply_ble(stranger_ap2.clone(), -68, &paired_pro3, &cfg, 1_000));
+        assert!(!tr.snapshot.ble_visible);
+
+        assert!(tr.apply_ble(my_pro3.clone(), -68, &paired_pro3, &cfg, 1_200));
+        assert_eq!(tr.snapshot.model, AirPodsModel::AirPodsPro3);
+        assert_eq!(tr.snapshot.left.battery, Some(60));
+        assert_eq!(tr.snapshot.right.battery, Some(70));
+        assert_eq!(tr.snapshot.case.battery, None);
+
+        // Stranger's AirPods 2 interleaving at stronger RSSI must never overwrite.
+        assert!(!tr.apply_ble(stranger_ap2, -68, &paired_pro3, &cfg, 1_900));
+        assert_eq!(tr.snapshot.model, AirPodsModel::AirPodsPro3);
+        assert_eq!(tr.snapshot.left.battery, Some(60));
+        assert_eq!(tr.snapshot.right.battery, Some(70));
+
+        // Dipping to -75 dBm (within -68 - 12 = -80 dBm hysteresis) refreshes last_ble_ms.
+        my_pro3.rssi = -75;
+        assert!(!tr.apply_ble(my_pro3, -68, &paired_pro3, &cfg, 10_000));
+        assert_eq!(tr.last_ble_ms, 10_000);
     }
 }
