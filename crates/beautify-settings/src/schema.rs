@@ -108,6 +108,7 @@ pub enum ActionId {
     CloseAllPins,
     InstallAgentHooks,
     RemoveAgentHooks,
+    ResetIslandPosition,
     AirPodsSwitchAudio,
     CheckUpdate,
     InstallUpdate,
@@ -768,6 +769,48 @@ const ISLAND: &[Card] = &[
                     0.05,
                     Format::Percent,
                 ),
+                island_on,
+            ),
+        ],
+    },
+    Card {
+        title: Some("位置"),
+        fields: &[
+            when(
+                slider(
+                    "island.offset_x",
+                    "水平偏移",
+                    -800.0,
+                    800.0,
+                    2.0,
+                    Format::Pixels,
+                ),
+                island_on,
+            ),
+            when(
+                slider(
+                    "island.offset_y",
+                    "垂直偏移",
+                    -30.0,
+                    200.0,
+                    1.0,
+                    Format::Pixels,
+                ),
+                island_on,
+            ),
+            when(
+                Field {
+                    path: "",
+                    label: "默认位置",
+                    hint: None,
+                    kind: Kind::Action(&[Button {
+                        label: "重置位置",
+                        action: ActionId::ResetIslandPosition,
+                        danger: false,
+                    }]),
+                    when: None,
+                    badge: None,
+                },
                 island_on,
             ),
         ],
@@ -1621,6 +1664,8 @@ mod tests {
             .map(|(_, f)| f.path)
             .collect();
         assert!(expanded.contains(&"island.scale"));
+        assert!(expanded.contains(&"island.offset_x"));
+        assert!(expanded.contains(&"island.offset_y"));
         assert!(expanded.contains(&"island.show_media"));
         assert!(expanded.contains(&"island.follow_cursor_monitor"));
         assert!(expanded.contains(&"island.monitor_switch_delay_secs"));

@@ -92,6 +92,10 @@ pub struct IslandConfig {
     pub enabled: bool,
     /// Independent size multiplier (`0.6 ..= 1.8`, default `1.0`).
     pub scale: f32,
+    /// Horizontal offset from the top-center of the active monitor, in physical pixels (`-800..=800`).
+    pub offset_x: i32,
+    /// Vertical offset from the default top gap of the active monitor, in physical pixels (`-30..=200`).
+    pub offset_y: i32,
     /// Show media cover/lyrics/spectrum & expanded card on the Dynamic Island when media plays
     /// (removing inline media from the taskbar widget bar).
     pub show_media: bool,
@@ -121,6 +125,8 @@ impl Default for IslandConfig {
         Self {
             enabled: false,
             scale: 1.0,
+            offset_x: 0,
+            offset_y: 0,
             show_media: true,
             follow_cursor_monitor: true,
             monitor_switch_delay_secs: 3,
@@ -963,6 +969,8 @@ impl Config {
         )
         .clamp(0.0, 0.95);
         self.island.scale = finite_or(self.island.scale, defaults.island.scale).clamp(0.6, 1.8);
+        self.island.offset_x = self.island.offset_x.clamp(-800, 800);
+        self.island.offset_y = self.island.offset_y.clamp(-30, 200);
         self.island.agent_done_seconds = self.island.agent_done_seconds.clamp(2, 12);
         self.airpods.popup_seconds = self.airpods.popup_seconds.clamp(2, 30);
         self.airpods.rssi_threshold = self.airpods.rssi_threshold.clamp(-90, -40);
@@ -1419,5 +1427,21 @@ mod tests {
         }
         assert_eq!(Config::default().widget.offset_x, 0);
         assert!(!Config::default().island.enabled);
+        assert_eq!(Config::default().island.offset_x, 0);
+        assert_eq!(Config::default().island.offset_y, 0);
+
+        let mut offset_low = Config::default();
+        offset_low.island.offset_x = -2000;
+        offset_low.island.offset_y = -200;
+        offset_low.clamp();
+        assert_eq!(offset_low.island.offset_x, -800);
+        assert_eq!(offset_low.island.offset_y, -30);
+
+        let mut offset_high = Config::default();
+        offset_high.island.offset_x = 2000;
+        offset_high.island.offset_y = 999;
+        offset_high.clamp();
+        assert_eq!(offset_high.island.offset_x, 800);
+        assert_eq!(offset_high.island.offset_y, 200);
     }
 }

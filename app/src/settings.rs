@@ -272,6 +272,21 @@ impl Host for SettingsHost {
                 Ok(report) => self.note(report.summary(false)),
                 Err(err) => self.note(format!("清理钩子失败：{err}")),
             },
+            ActionId::ResetIslandPosition => {
+                let applied = match state.config.update(|current| {
+                    current.island.offset_x = 0;
+                    current.island.offset_y = 0;
+                }) {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        tracing::error!("resetting island position: {e}");
+                        self.note(format!("重置位置失败：{e}"));
+                        return;
+                    }
+                };
+                state.apply_config(&applied);
+                self.note("已重置灵动岛位置");
+            }
             ActionId::AirPodsSwitchAudio => match state.airpods.switch_audio_to_airpods() {
                 Ok(name) => self.note(format!("已切换输出至：{name}")),
                 Err(err) => self.note(err),

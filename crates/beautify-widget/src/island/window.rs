@@ -155,6 +155,33 @@ fn resolve_display(
     shell::display_target(state.config.island.follow_cursor_monitor)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_island_origin(
+    work_left: i32,
+    work_top: i32,
+    work_width: i32,
+    work_height: i32,
+    width: u32,
+    dpi: u32,
+    inset_px: i32,
+    pill_height_px: i32,
+    offset_x: i32,
+    offset_y: i32,
+) -> (i32, i32) {
+    let half_w = (width as i32) / 2;
+    let margin_x = 80.min((work_width / 2).max(0));
+    let min_x = work_left + margin_x - half_w;
+    let max_x = (work_left + work_width - margin_x - half_w).max(min_x);
+    let base_x = work_left + (work_width - width as i32) / 2;
+    let x = (base_x + offset_x).clamp(min_x, max_x);
+
+    let min_y = work_top - inset_px;
+    let max_y = (work_top + work_height - inset_px - pill_height_px.max(1)).max(min_y);
+    let base_y = work_top + screen_top_gap(dpi);
+    let y = (base_y + offset_y).clamp(min_y, max_y);
+    (x, y)
+}
+
 fn compute_geometry(
     state: &WidgetState,
     pinned_monitor_id: Option<isize>,
@@ -169,9 +196,20 @@ fn compute_geometry(
     };
     let max_win_w = (target.work.width() - 16).max(200) as u32;
     let width = raw_w.min(max_win_w);
-    let x =
-        target.work.left + (target.work.width() - width as i32) / 2 + state.config.widget.offset_x;
-    let y = target.work.top + screen_top_gap(target.dpi) + state.config.widget.offset_y;
+    let inset_px = layout::inset(&metrics).round() as i32;
+    let pill_height_px = (layout::PILL_HEIGHT * metrics.scale).round() as i32;
+    let (x, y) = resolve_island_origin(
+        target.work.left,
+        target.work.top,
+        target.work.width(),
+        target.work.height(),
+        width,
+        target.dpi,
+        inset_px,
+        pill_height_px,
+        state.config.island.offset_x,
+        state.config.island.offset_y,
+    );
     Some(IslandGeometry {
         monitor_id: target.monitor_id,
         x,
@@ -2167,5 +2205,31 @@ mod tests {
     fn should_auto_expand_headset_popup_only_when_manual_connect_needed() {
         assert!(should_auto_expand_headset_popup(true));
         assert!(!should_auto_expand_headset_popup(false));
+    }
+
+    #[test]
+    fn resolve_island_origin_applies_offsets_and_clamps_visible_bounds() {
+        // 1920x1080 work area, 900px backing window, 96 DPI (top gap = 8px, inset = 6px, pill = 30px).
+        let (cx, cy) = resolve_island_origin(0, 0, 1920, 1080, 900, 96, 6, 30, 0, 0);
+        assert_eq!(cx, 510);
+        assert_eq!(cy, 8);
+
+        let (nx, ny) = resolve_island_origin(0, 0, 1920, 1080, 900, 96, 6, 30, 120, 40);
+        assert_eq!(nx, 630);
+        assert_eq!(ny, 48);
+
+        // Negative offset_y stops flush with work_top (y + inset == 0).
+        let (_, top_clamped) = resolve_island_origin(0, 0, 1920, 1080, 900, 96, 6, 30, 0, -30);
+        assert_eq!(top_clamped, -6);
+
+        // Large horizontal offsets keep capsule center >= 80px from monitor edges.
+        let (left_clamped, _) = resolve_island_origin(0, 0, 1000, 800, 900, 96, 6, 30, -800, 0);
+        assert_eq!(left_clamped + 450, 80);
+        let (right_clamped, _) = resolve_island_origin(0, 0, 1000, 800, 900, 96, 6, 30, 800, 0);
+        assert_eq!(right_clamped + 450, 920);
+
+        // Large positive offset_y keeps pill above monitor bottom edge.
+        let (_, bottom_clamped) = resolve_island_origin(0, 0, 1920, 100, 900, 96, 6, 30, 0, 200);
+        assert_eq!(bottom_clamped + 6 + 30, 100);
     }
 }
