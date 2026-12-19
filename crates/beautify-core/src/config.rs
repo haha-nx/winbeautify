@@ -264,14 +264,17 @@ impl Default for TaskbarConfig {
 /// Where lyrics may be fetched from.
 ///
 /// Every online option sends the track name and artist to a third party, which
-/// is why [`LyricProvider::Off`] exists and why the choice is explicit rather
-/// than hidden behind an "auto" mode.
+/// is why [`LyricProvider::Off`] exists as an explicit offline mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LyricProvider {
+    /// Automatically prioritize the provider matching the active media player
+    /// (e.g., QQ Music -> QQ, NetEase -> NetEase, Kugou -> Kugou) and fall back
+    /// across the remaining sources when no confident match is found.
+    #[default]
+    Auto,
     /// Lyrics cache directory only; never touches the network.
     Off,
-    #[default]
     Netease,
     Qq,
     Kugou,
@@ -281,7 +284,8 @@ pub enum LyricProvider {
 }
 
 impl LyricProvider {
-    pub const ALL: [LyricProvider; 6] = [
+    pub const ALL: [LyricProvider; 7] = [
+        LyricProvider::Auto,
         LyricProvider::Off,
         LyricProvider::Netease,
         LyricProvider::Qq,
@@ -292,6 +296,7 @@ impl LyricProvider {
 
     pub const fn id(self) -> &'static str {
         match self {
+            LyricProvider::Auto => "auto",
             LyricProvider::Off => "off",
             LyricProvider::Netease => "netease",
             LyricProvider::Qq => "qq",

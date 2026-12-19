@@ -122,12 +122,13 @@ impl LyricsResolver {
         artist: &str,
         title: &str,
         album: &str,
+        source_app: &str,
         duration_ms: i64,
     ) -> Option<Lyrics> {
         if !self.provider.is_online() || title.trim().is_empty() {
             return None;
         }
-        self.fetch_online(artist, title, album, duration_ms)
+        self.fetch_online(artist, title, album, source_app, duration_ms)
             .filter(|l| !l.is_empty())
     }
 
@@ -138,7 +139,14 @@ impl LyricsResolver {
     }
 
     /// Resolve for a track. Results are memoised per track.
-    pub fn resolve(&self, artist: &str, title: &str, album: &str, duration_ms: i64) -> Lyrics {
+    pub fn resolve(
+        &self,
+        artist: &str,
+        title: &str,
+        album: &str,
+        source_app: &str,
+        duration_ms: i64,
+    ) -> Lyrics {
         if title.trim().is_empty() {
             return Lyrics::default();
         }
@@ -153,7 +161,7 @@ impl LyricsResolver {
             }
         }
 
-        let resolved = self.lookup(&key, artist, title, album, duration_ms);
+        let resolved = self.lookup(&key, artist, title, album, source_app, duration_ms);
         *self.current.lock() = Some((key, resolved.clone()));
         resolved
     }
@@ -164,6 +172,7 @@ impl LyricsResolver {
         artist: &str,
         title: &str,
         album: &str,
+        source_app: &str,
         duration_ms: i64,
     ) -> Lyrics {
         // A file the user dropped in the lyrics directory always wins: it is
@@ -173,7 +182,7 @@ impl LyricsResolver {
         }
 
         if self.provider.is_online() {
-            if let Some(lyrics) = self.fetch_online(artist, title, album, duration_ms) {
+            if let Some(lyrics) = self.fetch_online(artist, title, album, source_app, duration_ms) {
                 if !lyrics.is_empty() {
                     return lyrics;
                 }
@@ -188,25 +197,27 @@ impl LyricsResolver {
         artist: &str,
         title: &str,
         album: &str,
+        source_app: &str,
         duration_ms: i64,
     ) -> Option<Lyrics> {
         if self.provider == LyricProvider::Custom {
             return self.fetch_custom(artist, title, album);
         }
-        let provider = match self.provider {
-            LyricProvider::Netease => Provider::Netease,
-            LyricProvider::Qq => Provider::Qq,
-            LyricProvider::Kugou => Provider::Kugou,
-            LyricProvider::Lrclib => Provider::Lrclib,
-            LyricProvider::Off | LyricProvider::Custom => return None,
-        };
         let track = Track {
             title,
             artist,
             album,
+            source_app,
             duration_ms,
         };
-        providers::fetch(provider, &track)
+        match self.provider {
+            LyricProvider::Auto => providers::fetch_auto(&track),
+            LyricProvider::Netease => providers::fetch(Provider::Netease, &track),
+            LyricProvider::Qq => providers::fetch(Provider::Qq, &track),
+            LyricProvider::Kugou => providers::fetch(Provider::Kugou, &track),
+            LyricProvider::Lrclib => providers::fetch(Provider::Lrclib, &track),
+            LyricProvider::Off | LyricProvider::Custom => None,
+        }
     }
 
     /// The user-supplied URL template: the response is expected to be LRC, or
@@ -235,11 +246,25 @@ impl LyricsResolver {
     }
 
     /// Resolve without consulting the memoised result.
-    pub fn lookup_now(&self, artist: &str, title: &str, album: &str, duration_ms: i64) -> Lyrics {
+    pub fn lookup_now(
+        &self,
+        artist: &str,
+        title: &str,
+        album: &str,
+        source_app: &str,
+        duration_ms: i64,
+    ) -> Lyrics {
         if title.trim().is_empty() {
             return Lyrics::default();
         }
-        self.lookup(&cache_key(artist, title), artist, title, album, duration_ms)
+        self.lookup(
+            &cache_key(artist, title),
+            artist,
+            title,
+            album,
+            source_app,
+            duration_ms,
+        )
     }
 }
 
@@ -308,7 +333,7 @@ mod tests {
         )
         .unwrap();
 
-        let lyrics = resolver.resolve("Artist", "Song", "", 0);
+        let lyrics = resolver.resolve("Artist", "Song", "", "", 0);
         assert_eq!(lyrics.lines.len(), 2);
         assert_eq!(lyrics.source, "local");
     }
@@ -320,10 +345,10 @@ mod tests {
         let path = dir.join(format!("{key}.lrc"));
         std::fs::write(&path, "[00:01.00]cached\n").unwrap();
 
-        assert_eq!(resolver.resolve("Artist", "Song", "", 0).lines.len(), 1);
+        assert_eq!(resolver.resolve("Artist", "Song", "", "", 0).lines.len(), 1);
         // Change the file underneath; the memo must still win.
         std::fs::write(&path, "[00:01.00]a\n[00:02.00]b\n").unwrap();
-        assert_eq!(resolver.resolve("Artist", "Song", "", 0).lines.len(), 1);
+        assert_eq!(resolver.resolve("Artist", "Song", "", "", 0).lines.len(), 1);
 
         // A different track re-resolves.
         std::fs::write(
@@ -331,13 +356,13 @@ mod tests {
             "[00:01.00]x\n",
         )
         .unwrap();
-        assert_eq!(resolver.resolve("A", "T2", "", 0).lines.len(), 1);
+        assert_eq!(resolver.resolve("A", "T2", "", "", 0).lines.len(), 1);
     }
 
     #[test]
     fn the_off_provider_never_touches_the_network() {
         let (resolver, _dir) = temp_resolver(LyricProvider::Off, "");
-        assert!(resolver.resolve("Artist", "Song", "", 0).is_empty());
+        assert!(resolver.resolve("Artist", "Song", "", "", 0).is_empty());
     }
 
     /// The whole resolver path against the real services. Excluded from the
@@ -350,7 +375,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let resolver = LyricsResolver::new(dir.clone(), LyricProvider::Netease, String::new());
-        let first = resolver.resolve("Beyond", "海阔天空", "", 0);
+        let first = resolver.resolve("Beyond", "海阔天空", "", "", 0);
         assert!(!first.is_empty(), "no lyrics fetched");
         println!("fetched {} lines from {}", first.lines.len(), first.source);
 
@@ -368,7 +393,7 @@ mod tests {
         // The same track is still answered from the in-process memo, so the
         // position tick that fires several times a second costs no network.
         assert_eq!(
-            resolver.resolve("Beyond", "海阔天空", "", 0).lines,
+            resolver.resolve("Beyond", "海阔天空", "", "", 0).lines,
             first.lines
         );
 
@@ -386,7 +411,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let resolver = LyricsResolver::new(dir, LyricProvider::Netease, String::new());
-        let lyrics = resolver.resolve("Beyond", "海阔天空 (Official MV - Live)", "", 268_000);
+        let lyrics = resolver.resolve("Beyond", "海阔天空 (Official MV - Live)", "", "", 268_000);
         assert!(!lyrics.is_empty(), "a decorated title must still resolve");
         println!(
             "decorated title: {} lines from {}",
@@ -422,6 +447,7 @@ mod tests {
             title: "海阔天空",
             artist: "Beyond",
             album: "",
+            source_app: "",
             duration_ms: 0,
         };
         for provider in Provider::ALL {
@@ -440,7 +466,7 @@ mod tests {
     #[test]
     fn empty_title_is_not_queried() {
         let (resolver, _dir) = temp_resolver(LyricProvider::Off, "");
-        assert!(resolver.resolve("Artist", "", "", 0).is_empty());
+        assert!(resolver.resolve("Artist", "", "", "", 0).is_empty());
     }
 
     #[test]

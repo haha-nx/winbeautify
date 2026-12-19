@@ -366,6 +366,7 @@ pub fn test_lyric_provider_impl(state: &Arc<AppState>) -> Result<String, String>
         &snapshot.artist,
         &snapshot.title,
         &snapshot.album,
+        &snapshot.source_app,
         snapshot.duration_ms,
     );
     if lyrics.is_empty() {

@@ -2,19 +2,22 @@
 //!
 //! Handles the shapes real `.lrc` files use in the wild: `[mm:ss]`,
 //! `[mm:ss.xx]`, `[mm:ss.xxx]`, several timestamps sharing one line (repeat
-//! choruses), `[offset:±ms]` metadata, and `[ti:]`/`[ar:]`/`[al:]` tags that
-//! must not be mistaken for lyrics.
+//! choruses), `[offset:±ms]` metadata, `[ti:]`/`[ar:]`/`[al:]` tags, QQ Music
+//! HTML entities (`&apos;`, `&#39;`, `&#10;`), enhanced inline word timestamps
+//! (`<mm:ss.xx>`), same-timestamp bilingual lines, and interlude blank markers.
 
 use beautify_core::model::{LyricLine, Lyrics};
+use std::borrow::Cow;
 
 /// Parse an LRC document. Never fails: unparseable lines are dropped.
 pub fn parse(text: &str) -> Lyrics {
+    let decoded = unescape_html(text);
     let mut lines: Vec<LyricLine> = Vec::new();
     // `[offset:+500]` shifts every timestamp; LRC defines positive as "earlier",
     // so it is subtracted.
     let mut offset_ms: i64 = 0;
 
-    for raw in text.lines() {
+    for raw in decoded.lines() {
         let line = raw.trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
             continue;
@@ -53,10 +56,15 @@ pub fn parse(text: &str) -> Lyrics {
             }
         }
 
-        let text = rest.trim();
-        if stamps.is_empty() || text.is_empty() {
+        if stamps.is_empty() {
             continue;
         }
+
+        let cleaned = strip_inline_timestamps(rest);
+        let text = cleaned.trim();
+        // QQ Music uses `//` as a placeholder for untranslated lines.
+        let text = if text == "//" { "" } else { text };
+
         for ms in stamps {
             lines.push(LyricLine {
                 time_ms: ms,
@@ -72,16 +80,123 @@ pub fn parse(text: &str) -> Lyrics {
     }
 
     // A file with out-of-order timestamps is common enough that sorting is
-    // cheaper than trusting the source.
+    // cheaper than trusting the source. Stable sort keeps file order for lines
+    // that share a timestamp (e.g. original followed by translation).
     lines.sort_by_key(|l| l.time_ms);
-    // Collapse exact duplicates, which appear when a line carries the same
-    // timestamp twice.
-    lines.dedup_by(|a, b| a.time_ms == b.time_ms && a.text == b.text);
+
+    // Collapse lines sharing an exact timestamp: prefer the first non-empty
+    // line (original lyrics over translation or empty placeholders) so binary
+    // search in `Lyrics::index_at` never jumps past the original text.
+    let mut merged: Vec<LyricLine> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Some(prev) = merged.last_mut() {
+            if prev.time_ms == line.time_ms {
+                if prev.text.is_empty() && !line.text.is_empty() {
+                    prev.text = line.text;
+                }
+                continue;
+            }
+        }
+        merged.push(line);
+    }
+
+    // Leading empty timestamps carry no lyric (and a file with only empty
+    // timestamps must parse as empty so callers treat it as missing lyrics).
+    let first_non_empty = merged.iter().position(|l| !l.text.is_empty());
+    let Some(start) = first_non_empty else {
+        return Lyrics::default();
+    };
+    let mut final_lines: Vec<LyricLine> = Vec::with_capacity(merged.len() - start);
+    for line in merged.into_iter().skip(start) {
+        // Collapse consecutive blank interlude markers.
+        if line.text.is_empty()
+            && final_lines
+                .last()
+                .map(|prev| prev.text.is_empty())
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        final_lines.push(line);
+    }
 
     Lyrics {
-        lines,
+        lines: final_lines,
         source: String::new(),
     }
+}
+
+/// Decode common HTML entities returned by QQ Music and web lyric APIs.
+/// Zero-copy fast path when the input contains no `&`.
+fn unescape_html(input: &str) -> Cow<'_, str> {
+    if !input.contains('&') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = bytes[i + 1..].iter().take(12).position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                let decoded = match entity {
+                    "apos" => Some('\''),
+                    "quot" => Some('"'),
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with('#') => parse_numeric_entity(&entity[1..]),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    if ch != '\r' {
+                        out.push(ch);
+                    }
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
+fn parse_numeric_entity(body: &str) -> Option<char> {
+    let code = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        body.parse::<u32>().ok()?
+    };
+    char::from_u32(code)
+}
+
+/// Strip Enhanced-LRC inline word timestamps like `<00:12.40>` while keeping
+/// normal angle-bracketed text untouched.
+fn strip_inline_timestamps(input: &str) -> Cow<'_, str> {
+    if !input.contains('<') {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let inside = &after_open[..close];
+            if parse_timestamp(inside).is_some() {
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// `mm:ss`, `mm:ss.xx`, `mm:ss.xxx`, `h:mm:ss.xx`.
@@ -215,5 +330,58 @@ mod tests {
     fn empty_input_yields_empty_lyrics() {
         assert!(parse("").is_empty());
         assert!(parse("\n\n\n").is_empty());
+        assert!(parse("[00:01.00]\n[00:02.00]//\n").is_empty());
+    }
+
+    #[test]
+    fn decodes_html_entities_from_qq_music() {
+        let raw =
+            "[00:01.00]I&apos;m &quot;fine&quot; &amp; free&#10;[00:05.00]Don&#39;t cry &lt;3";
+        let out = parse(raw);
+        assert_eq!(out.lines.len(), 2);
+        assert_eq!(out.lines[0].text, "I'm \"fine\" & free");
+        assert_eq!(out.lines[1].text, "Don't cry <3");
+    }
+
+    #[test]
+    fn same_timestamp_prefers_first_non_empty_original_line() {
+        let raw = "\
+[00:10.00]Hello world\n\
+[00:10.00]你好世界\n\
+[00:20.00]Second line\n\
+[00:20.00]//\n";
+        let out = parse(raw);
+        assert_eq!(out.lines.len(), 2);
+        assert_eq!(
+            out.current(10_500).map(|l| l.text.as_str()),
+            Some("Hello world")
+        );
+        assert_eq!(
+            out.current(20_500).map(|l| l.text.as_str()),
+            Some("Second line")
+        );
+    }
+
+    #[test]
+    fn preserves_interlude_blank_markers_between_verses() {
+        let raw = "\
+[00:10.00]Verse 1\n\
+[00:20.00]\n\
+[00:25.00]\n\
+[00:40.00]Verse 2\n";
+        let out = parse(raw);
+        assert_eq!(out.lines.len(), 3);
+        assert_eq!(out.lines[0].text, "Verse 1");
+        assert_eq!(out.lines[1].time_ms, 20_000);
+        assert_eq!(out.lines[1].text, "");
+        assert_eq!(out.lines[2].text, "Verse 2");
+    }
+
+    #[test]
+    fn strips_enhanced_lrc_inline_timestamps_but_keeps_angle_text() {
+        let raw = "[00:12.00]<00:12.00>Hel<00:12.40>lo <00:12.80><world>";
+        let out = parse(raw);
+        assert_eq!(out.lines.len(), 1);
+        assert_eq!(out.lines[0].text, "Hello <world>");
     }
 }

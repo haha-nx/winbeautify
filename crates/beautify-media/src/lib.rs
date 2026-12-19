@@ -36,8 +36,13 @@ use spectrum::{AudioTarget, SpectrumAnalyzer, SpectrumOptions, SpectrumTargetCon
 const MAX_WAIT_MS: i32 = 2000;
 /// Fastest lyric-tracking cadence, in milliseconds.
 const MIN_WAIT_MS: i32 = 60;
-/// Refuse to re-read GSMTC more often than this.
+/// Refuse to re-read GSMTC more often than this on non-signalled polls.
 const MIN_REFRESH_MS: u128 = 350;
+/// Throttle lightweight timeline-only updates (QQ Music fires ~200ms ticks).
+const MIN_TIMELINE_REFRESH_MS: u128 = 450;
+/// Maximum wait after a track switch for SMTC to deliver the new track's
+/// `EndTime` before firing the online lyric lookup.
+const TRACK_DURATION_WAIT_MS: u64 = 320;
 
 /// Settings the media thread consults.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,7 +88,37 @@ struct PendingFetch {
     artist: String,
     title: String,
     album: String,
+    source_app: String,
     duration_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct TrackFetchState {
+    last_duration_ms: i64,
+    deferred: Option<DeferredTrack>,
+}
+
+#[derive(Debug, Clone)]
+struct DeferredTrack {
+    key: String,
+    started_at: std::time::Instant,
+    stale_duration_ms: i64,
+}
+
+fn should_defer_track_duration(current_duration_ms: i64, previous_duration_ms: i64) -> bool {
+    current_duration_ms <= 0
+        || (previous_duration_ms > 0 && current_duration_ms == previous_duration_ms)
+}
+
+fn deferred_remaining_ms(deferred: &DeferredTrack, now: std::time::Instant) -> Option<i32> {
+    let elapsed = now
+        .saturating_duration_since(deferred.started_at)
+        .as_millis() as u64;
+    if elapsed >= TRACK_DURATION_WAIT_MS {
+        None
+    } else {
+        Some((TRACK_DURATION_WAIT_MS - elapsed).max(1) as i32)
+    }
 }
 
 fn track_cache_key(artist: &str, title: &str) -> String {
@@ -390,11 +425,13 @@ impl Module for MediaModule {
 
     fn apply(&self, config: &Config) -> ModuleResult {
         let next = Options::from_config(config);
-        let changed = {
+        let (changed, provider_changed) = {
             let mut guard = self.shared.options.write();
             let changed = *guard != next;
+            let provider_changed =
+                guard.provider != next.provider || guard.online_api != next.online_api;
             *guard = next.clone();
-            changed
+            (changed, provider_changed)
         };
 
         // The spectrum analyser owns a separate capture stream, so it is only
@@ -426,7 +463,7 @@ impl Module for MediaModule {
         }
 
         if changed {
-            if self.shared.options.read().provider != next.provider {
+            if provider_changed {
                 self.shared.forget_track();
             }
             self.wake();
@@ -493,6 +530,8 @@ fn run_media_thread(
         tracing::warn!("media session manager unavailable; retrying when config changes");
     }
     let mut last_refresh = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let mut last_timeline_refresh = last_refresh;
+    let mut fetch_state = TrackFetchState::default();
     let demo_clock = std::time::Instant::now();
     let mut demo_seek_offset_ms: i64 = 0;
 
@@ -523,19 +562,24 @@ fn run_media_thread(
                     update_spectrum_target(&shared, Some(s), options.demo_mode);
                 }
             }
-            last_refresh = std::time::Instant::now();
+            let now = std::time::Instant::now();
+            last_refresh = now;
+            last_timeline_refresh = now;
         }
 
         if !options.enabled {
+            fetch_state = TrackFetchState::default();
             shared.spectrum_target.set_target(None);
             shared.set_snapshot(MediaSnapshot::default());
             shared.set_lyrics(Lyrics::default(), None);
             wake.wait(MAX_WAIT_MS);
+            let _ = wake.take_flags();
             continue;
         }
 
         // --- demo mode short-circuits the real session ---------------------
         if options.demo_mode {
+            fetch_state = TrackFetchState::default();
             shared.spectrum_target.set_target(None);
             let elapsed = (demo_clock.elapsed().as_millis() as i64 + demo_seek_offset_ms).max(0);
             let snapshot = demo_snapshot(elapsed);
@@ -545,34 +589,60 @@ fn run_media_thread(
             shared.set_lyrics(lyrics, index);
             publish_demo_spectrum(&shared, &options, demo_clock.elapsed().as_millis());
             wake.wait(100);
+            let _ = wake.take_flags();
             continue;
         }
 
         // --- refresh the session when Windows says something changed -------
         //
-        // Note what this branch does *not* do: it never touches the lyric
-        // cursor. Refreshing only re-reads WinRT, whose timeline is a few
-        // seconds stale, and treating that as the playhead is what made the
-        // lyric sit on one line and then jump.
-        let signalled = wake.wait(next_wait_ms(&shared, &options));
+        // High-frequency `TimelinePropertiesChanged` events (e.g. QQ Music's
+        // ~200ms ticks) take the fast timeline-only path instead of re-reading
+        // every GSMTC session and media property.
+        let wait_ms = next_wait_ms(&shared, &options, fetch_state.deferred.as_ref());
+        let signalled = wake.wait(wait_ms);
+        let flags = wake.take_flags();
         let due = last_refresh.elapsed().as_millis() >= options.poll_interval_ms as u128;
-        if signalled || due {
+        let want_full = (flags & WakeEvent::FLAG_FULL) != 0 || due;
+        let want_timeline = (flags & WakeEvent::FLAG_TIMELINE) != 0;
+
+        if want_full || want_timeline || signalled {
             if session.is_none() {
                 session = GsmtcSession::new().ok();
             }
             if let Some(s) = session.as_mut() {
-                if last_refresh.elapsed().as_millis() >= MIN_REFRESH_MS || signalled {
-                    s.subscribe(wake.clone());
-                    let snapshot = s.refresh(ARTWORK_BUDGET);
-                    shared.set_snapshot(snapshot);
-                    update_spectrum_target(&shared, Some(s), options.demo_mode);
-                    last_refresh = std::time::Instant::now();
+                if want_full {
+                    if last_refresh.elapsed().as_millis() >= MIN_REFRESH_MS
+                        || (flags & WakeEvent::FLAG_FULL) != 0
+                    {
+                        s.subscribe(wake.clone());
+                        let snapshot = s.refresh(ARTWORK_BUDGET);
+                        shared.set_snapshot(snapshot);
+                        update_spectrum_target(&shared, Some(s), options.demo_mode);
+                        let now = std::time::Instant::now();
+                        last_refresh = now;
+                        last_timeline_refresh = now;
+                    }
+                } else if want_timeline
+                    && (last_timeline_refresh.elapsed().as_millis() >= MIN_TIMELINE_REFRESH_MS
+                        || s.has_pending_seek()
+                        || fetch_state.deferred.is_some())
+                {
+                    if let Some(snapshot) = s.refresh_timeline_only() {
+                        shared.set_snapshot(snapshot);
+                        last_timeline_refresh = std::time::Instant::now();
+                    }
                 }
             }
         }
 
         // --- advance the cursor on every pass, refresh or not ---------------
-        advance_cursor(&shared, &mut resolver, session.as_mut(), &options);
+        advance_cursor(
+            &shared,
+            &mut resolver,
+            session.as_mut(),
+            &options,
+            &mut fetch_state,
+        );
     }
 
     drop(session);
@@ -599,8 +669,13 @@ fn run_lyrics_fetch_thread(shared: Arc<Shared>) {
             continue;
         }
         let resolver = LyricsResolver::new(req.lyrics_dir, req.provider, req.online_api);
-        let fetched =
-            resolver.fetch_online_uncached(&req.artist, &req.title, &req.album, req.duration_ms);
+        let fetched = resolver.fetch_online_uncached(
+            &req.artist,
+            &req.title,
+            &req.album,
+            &req.source_app,
+            req.duration_ms,
+        );
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
@@ -619,8 +694,14 @@ fn run_lyrics_fetch_thread(shared: Arc<Shared>) {
         if let Some(lyrics) = fetched {
             *shared.online_memo.write() = Some((req.track_key.clone(), lyrics.clone()));
             let offset_ms = shared.options.read().lyric_offset_ms as i64;
-            let pos = shared.snapshot.read().position_ms + offset_ms;
-            let idx = lyrics.index_at(pos);
+            let anchor = *shared.position_anchor.read();
+            let live_pos = session::interpolate(
+                anchor.base_ms,
+                anchor.at.elapsed().as_millis() as i64,
+                anchor.playing,
+                anchor.duration_ms,
+            );
+            let idx = lyrics.index_at(live_pos + offset_ms);
             tracing::debug!(
                 track = %req.track_key,
                 lines = lyrics.lines.len(),
@@ -649,27 +730,57 @@ fn update_spectrum_target(shared: &Shared, session: Option<&GsmtcSession>, demo_
 /// How much album art we are willing to base64 into a snapshot.
 const ARTWORK_BUDGET: usize = 512 * 1024;
 
-/// Sleep until the next lyric boundary, clamped to a sane range.
-fn next_wait_ms(shared: &Shared, options: &Options) -> i32 {
-    let snapshot = shared.snapshot.read().clone();
-    if !snapshot.has_session || snapshot.status != PlaybackStatus::Playing {
-        return (options.poll_interval_ms as i32).clamp(MIN_WAIT_MS, MAX_WAIT_MS);
-    }
-    if !options.show_lyrics {
-        return MAX_WAIT_MS;
-    }
-    let lyrics = shared.lyrics.read().clone();
-    if lyrics.is_empty() {
-        return MAX_WAIT_MS;
-    }
-    let position = snapshot.position_ms + options.lyric_offset_ms as i64;
-    match lyrics.next(position) {
-        // Wake a hair after the boundary so the line is definitely due.
-        Some(line) => {
-            (line.time_ms - position).clamp(MIN_WAIT_MS as i64, MAX_WAIT_MS as i64) as i32
+/// Sleep until the next lyric boundary (or deferred duration wait), clamped to
+/// a sane range.
+fn next_wait_ms(shared: &Shared, options: &Options, deferred: Option<&DeferredTrack>) -> i32 {
+    let mut wait = {
+        let snapshot = shared.snapshot.read().clone();
+        if !snapshot.has_session || snapshot.status != PlaybackStatus::Playing {
+            (options.poll_interval_ms as i32).clamp(MIN_WAIT_MS, MAX_WAIT_MS)
+        } else if !options.show_lyrics {
+            MAX_WAIT_MS
+        } else {
+            let lyrics = shared.lyrics.read().clone();
+            if lyrics.is_empty() {
+                MAX_WAIT_MS
+            } else {
+                let position = snapshot.position_ms + options.lyric_offset_ms as i64;
+                match lyrics.next(position) {
+                    Some(line) => (line.time_ms - position)
+                        .clamp(MIN_WAIT_MS as i64, MAX_WAIT_MS as i64)
+                        as i32,
+                    None => MAX_WAIT_MS,
+                }
+            }
         }
-        None => MAX_WAIT_MS,
+    };
+    if let Some(d) = deferred {
+        let rem = deferred_remaining_ms(d, std::time::Instant::now()).unwrap_or(MIN_WAIT_MS);
+        wait = wait.min(rem.clamp(MIN_WAIT_MS, MAX_WAIT_MS));
     }
+    wait
+}
+
+fn enqueue_online_fetch(
+    shared: &Arc<Shared>,
+    key: String,
+    snapshot: &MediaSnapshot,
+    options: &Options,
+) {
+    let req_gen = shared.fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    *shared.fetch_queue.lock() = Some(PendingFetch {
+        generation: req_gen,
+        track_key: key,
+        provider: options.provider,
+        online_api: options.online_api.clone(),
+        lyrics_dir: paths::lyrics_dir(),
+        artist: snapshot.artist.clone(),
+        title: snapshot.title.clone(),
+        album: snapshot.album.clone(),
+        source_app: snapshot.source_app.clone(),
+        duration_ms: snapshot.duration_ms,
+    });
+    shared.fetch_wake.notify_one();
 }
 
 /// Resolve lyrics for the current track if needed, then move the highlight to
@@ -683,13 +794,16 @@ fn advance_cursor(
     resolver: &mut LyricsResolver,
     session: Option<&mut GsmtcSession>,
     options: &Options,
+    fetch_state: &mut TrackFetchState,
 ) {
     let Some(session) = session else {
+        *fetch_state = TrackFetchState::default();
         shared.set_lyrics(Lyrics::default(), None);
         shared.forget_track();
         return;
     };
     if !session.has_session() {
+        *fetch_state = TrackFetchState::default();
         shared.set_lyrics(Lyrics::default(), None);
         shared.forget_track();
         return;
@@ -702,6 +816,7 @@ fn advance_cursor(
     let current = shared.resolved_for.read().clone();
 
     if !options.show_lyrics {
+        fetch_state.deferred = None;
         if current.is_some() {
             shared.set_lyrics(Lyrics::default(), None);
             shared.forget_track();
@@ -709,6 +824,7 @@ fn advance_cursor(
     } else if current.as_deref() != Some(key.as_str()) {
         // A new track: resolve, and remember which track these lines belong
         // to so the next pass costs nothing.
+        fetch_state.deferred = None;
         resolver.set_provider(options.provider, options.online_api.clone());
         let local_or_memo = resolver
             .resolve_local_only(&snapshot.artist, &snapshot.title)
@@ -724,6 +840,9 @@ fn advance_cursor(
         *shared.resolved_for.write() = Some(key.clone());
         if let Some(lyrics) = local_or_memo {
             shared.fetch_gen.fetch_add(1, Ordering::AcqRel);
+            if snapshot.duration_ms > 0 {
+                fetch_state.last_duration_ms = snapshot.duration_ms;
+            }
             tracing::debug!(
                 track = %key,
                 lines = lyrics.lines.len(),
@@ -735,21 +854,38 @@ fn advance_cursor(
             // Clear stale lyrics immediately on track switch; enqueue online lookup async.
             shared.set_lyrics(Lyrics::default(), None);
             if options.provider.is_online() && !snapshot.title.trim().is_empty() {
-                let req_gen = shared.fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                *shared.fetch_queue.lock() = Some(PendingFetch {
-                    generation: req_gen,
-                    track_key: key,
-                    provider: options.provider,
-                    online_api: options.online_api.clone(),
-                    lyrics_dir: paths::lyrics_dir(),
-                    artist: snapshot.artist.clone(),
-                    title: snapshot.title.clone(),
-                    album: snapshot.album.clone(),
-                    duration_ms: snapshot.duration_ms,
-                });
-                shared.fetch_wake.notify_one();
+                if should_defer_track_duration(snapshot.duration_ms, fetch_state.last_duration_ms) {
+                    // Wait briefly for `TimelinePropertiesChanged` to deliver the
+                    // new track's true duration before querying online providers.
+                    fetch_state.deferred = Some(DeferredTrack {
+                        key,
+                        started_at: std::time::Instant::now(),
+                        stale_duration_ms: snapshot.duration_ms,
+                    });
+                } else {
+                    fetch_state.last_duration_ms = snapshot.duration_ms;
+                    enqueue_online_fetch(shared, key, &snapshot, options);
+                }
             }
         }
+    } else if let Some(deferred) = fetch_state.deferred.as_ref() {
+        let ready = deferred.key != key
+            || (snapshot.duration_ms > 0 && snapshot.duration_ms != deferred.stale_duration_ms)
+            || deferred_remaining_ms(deferred, std::time::Instant::now()).is_none();
+        if ready {
+            let deferred = fetch_state.deferred.take().unwrap();
+            if deferred.key == key
+                && options.provider.is_online()
+                && !snapshot.title.trim().is_empty()
+            {
+                if snapshot.duration_ms > 0 {
+                    fetch_state.last_duration_ms = snapshot.duration_ms;
+                }
+                enqueue_online_fetch(shared, key, &snapshot, options);
+            }
+        }
+    } else if snapshot.duration_ms > 0 {
+        fetch_state.last_duration_ms = snapshot.duration_ms;
     }
 
     // The interpolated clock, not WinRT's stale reported position.
@@ -922,5 +1058,29 @@ mod tests {
         cfg.island.enabled = false;
         cfg.widget.enabled = true;
         assert!(m.is_enabled(&cfg));
+    }
+
+    #[test]
+    fn switching_lyric_provider_forgets_cached_track() {
+        let m = MediaModule::new();
+        *m.shared.resolved_for.write() = Some("薛之谦\u{1}像风一样".to_string());
+
+        let mut cfg = Config::default();
+        cfg.media.lyric_provider = LyricProvider::Qq;
+        m.apply(&cfg).unwrap();
+
+        assert!(
+            m.shared.resolved_for.read().is_none(),
+            "changing lyric_provider must clear resolved_for so the active track re-fetches"
+        );
+    }
+
+    #[test]
+    fn track_duration_defer_detects_zero_or_stale_previous_duration() {
+        assert!(should_defer_track_duration(0, 0));
+        assert!(should_defer_track_duration(0, 255_000));
+        assert!(should_defer_track_duration(255_000, 255_000));
+        assert!(!should_defer_track_duration(185_000, 255_000));
+        assert!(!should_defer_track_duration(185_000, 0));
     }
 }

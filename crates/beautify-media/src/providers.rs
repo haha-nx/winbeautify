@@ -1,9 +1,9 @@
 //! Online lyric providers.
 //!
-//! Each provider is a two-step lookup: search by name to find a song id, then
-//! fetch the lyric for that id. None of them require an API key, a signature or
-//! a cookie — they are the same public endpoints the various open-source
-//! players use, which is why a plain HTTP client is enough.
+//! Each provider is a two-step lookup: search by name to find candidate tracks,
+//! rank candidates strictly by title, artist, album, version tags and duration,
+//! then fetch lyrics for the top qualifying candidates until a usable timed LRC
+//! is obtained. None of them require an API key, signature or cookie.
 //!
 //! Two things are worth knowing before reading the code:
 //!
@@ -12,13 +12,16 @@
 //!   something unexpected yields `None` and the caller falls through to the
 //!   next source, rather than erroring out.
 //! * **They all send the track name and artist to a third party.** That is why
-//!   the provider is a user choice and `Off` is a first-class option.
+//!   [`beautify_core::config::LyricProvider::Off`] is a first-class option.
 
 use beautify_core::model::Lyrics;
 use serde_json::Value;
 
 use crate::http;
 use crate::lrc;
+
+/// Maximum top-scoring candidates tried per provider before falling back.
+const MAX_CANDIDATE_ATTEMPTS: usize = 3;
 
 /// Where lyrics may come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,9 +65,9 @@ impl Provider {
     const fn fallbacks(self) -> &'static [Provider] {
         match self {
             Provider::Netease => &[Provider::Qq, Provider::Kugou, Provider::Lrclib],
-            Provider::Qq => &[Provider::Netease, Provider::Kugou, Provider::Lrclib],
-            Provider::Kugou => &[Provider::Netease, Provider::Qq, Provider::Lrclib],
-            Provider::Lrclib => &[Provider::Netease, Provider::Qq, Provider::Kugou],
+            Provider::Qq => &[Provider::Kugou, Provider::Netease, Provider::Lrclib],
+            Provider::Kugou => &[Provider::Qq, Provider::Netease, Provider::Lrclib],
+            Provider::Lrclib => &[Provider::Qq, Provider::Netease, Provider::Kugou],
         }
     }
 }
@@ -75,13 +78,90 @@ pub struct Track<'a> {
     pub title: &'a str,
     pub artist: &'a str,
     pub album: &'a str,
+    /// GSMTC `SourceAppUserModelId` (e.g. `QQMusic.exe`, `cloudmusic.exe`).
+    pub source_app: &'a str,
     /// Milliseconds; used to disambiguate covers and live versions.
     pub duration_ms: i64,
 }
 
+/// Choose provider lookup order based on the active media player and track text.
+pub fn auto_order(track: &Track<'_>) -> [Provider; 4] {
+    let app = track.source_app.to_ascii_lowercase();
+    if app.contains("qqmusic") {
+        return [
+            Provider::Qq,
+            Provider::Kugou,
+            Provider::Netease,
+            Provider::Lrclib,
+        ];
+    }
+    if app.contains("cloudmusic")
+        || app.contains("netease")
+        || app.contains("yesplaymusic")
+        || app.contains("orpheus")
+    {
+        return [
+            Provider::Netease,
+            Provider::Qq,
+            Provider::Kugou,
+            Provider::Lrclib,
+        ];
+    }
+    if app.contains("kugou") || app.contains("kuwo") {
+        return [
+            Provider::Kugou,
+            Provider::Qq,
+            Provider::Netease,
+            Provider::Lrclib,
+        ];
+    }
+    if app.contains("qishui")
+        || app.contains("lx-music")
+        || app.contains("listen1")
+        || app.contains("musicfree")
+    {
+        return [
+            Provider::Qq,
+            Provider::Netease,
+            Provider::Kugou,
+            Provider::Lrclib,
+        ];
+    }
+    if contains_cjk(track.title) || contains_cjk(track.artist) {
+        [
+            Provider::Qq,
+            Provider::Netease,
+            Provider::Kugou,
+            Provider::Lrclib,
+        ]
+    } else {
+        [
+            Provider::Lrclib,
+            Provider::Qq,
+            Provider::Netease,
+            Provider::Kugou,
+        ]
+    }
+}
+
+/// Look up `track` in player-aware automatic provider order.
+pub fn fetch_auto(track: &Track<'_>) -> Option<Lyrics> {
+    for provider in auto_order(track) {
+        if let Some(lyrics) = fetch_one(provider, track) {
+            tracing::debug!(
+                provider = provider.id(),
+                source_app = track.source_app,
+                "lyrics found via auto order"
+            );
+            return Some(lyrics);
+        }
+    }
+    None
+}
+
 /// Look up `track`, trying `primary` and then its fallbacks.
 ///
-/// Returns the first non-empty lyric found, tagged with its source.
+/// Returns the first usable lyric found, tagged with its source.
 pub fn fetch(primary: Provider, track: &Track<'_>) -> Option<Lyrics> {
     if let Some(lyrics) = fetch_one(primary, track) {
         return Some(lyrics);
@@ -152,6 +232,15 @@ fn search_term(track: &Track<'_>) -> String {
     }
 }
 
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        )
+    })
+}
+
 /// The title with decoration stripped: every bracketed segment — `(Official
 /// Video)`, `[MV]`, `【字幕】` — and anything after a ` - ` tail like
 /// `- Official Music Video`.
@@ -177,7 +266,7 @@ fn clean_title(title: &str) -> String {
     // part of the title. Only a tail that carries one of the known annotation
     // words is stripped, so a genuine two-part title survives; the raw-title
     // retry catches whatever this misses.
-    const ASCII_ANNOTATIONS: [&str; 13] = [
+    const ASCII_ANNOTATIONS: [&str; 14] = [
         "mv",
         "official",
         "live",
@@ -191,19 +280,16 @@ fn clean_title(title: &str) -> String {
         "hd",
         "4k",
         "cover",
+        "instrumental",
     ];
-    const EXTRA_ASCII_ANNOTATIONS: [&str; 1] = ["instrumental"];
-    const CJK_ANNOTATIONS: [&str; 3] = ["字幕", "伴奏", "翻唱"];
+    const CJK_ANNOTATIONS: [&str; 5] = ["字幕", "伴奏", "翻唱", "现场", "纯音乐"];
     for dash in [" - ", " – ", " — ", " － "] {
         if let Some((head, tail)) = out.split_once(dash) {
             let tail_lower = tail.to_lowercase();
             let has_cjk = CJK_ANNOTATIONS.iter().any(|kw| tail_lower.contains(kw));
             let has_word = tail_lower
                 .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| {
-                    !w.is_empty()
-                        && (ASCII_ANNOTATIONS.contains(&w) || EXTRA_ASCII_ANNOTATIONS.contains(&w))
-                });
+                .any(|w| !w.is_empty() && ASCII_ANNOTATIONS.contains(&w));
             if has_cjk || has_word {
                 out = head.to_string();
             }
@@ -222,94 +308,1044 @@ fn clean_title(title: &str) -> String {
 /// match. GSMTC concatenates multiple artists with every separator in use.
 fn split_artists(artist: &str) -> Vec<String> {
     artist
-        .split(['/', ';', ',', '&', '、', '，', '；', '&'])
+        .split(['/', ';', ',', '&', '、', '，', '；'])
         .flat_map(|part| {
             part.split_once(" feat.")
+                .or_else(|| part.split_once(" Feat."))
+                .or_else(|| part.split_once(" FEAT."))
                 .map(|(head, _)| head)
                 .or(Some(part))
         })
-        .flat_map(|part| part.split_once(" ft.").map(|(head, _)| head).or(Some(part)))
+        .flat_map(|part| {
+            part.split_once(" ft.")
+                .or_else(|| part.split_once(" Ft."))
+                .or_else(|| part.split_once(" FT."))
+                .map(|(head, _)| head)
+                .or(Some(part))
+        })
         .map(|part| part.trim().to_string())
         .filter(|part| !part.is_empty())
         .collect()
 }
 
-/// How well a search candidate matches the track being looked up.
-///
-/// Providers rank by their own relevance, which mixes covers, live versions
-/// and karaoke tracks in with the original. A positive score means at least
-/// one piece of evidence (title, artist or duration) agrees; the caller picks
-/// the best and only falls back to unscored results when nothing matched.
-fn score_candidate(
-    candidate_title: &str,
-    candidate_artists: &[String],
-    duration_ms: i64,
-    track: &Track<'_>,
-) -> i32 {
-    let mut score = 0;
-    if !track.title.trim().is_empty() && names_match(candidate_title, &clean_title(track.title)) {
-        score += 4;
+/// Fold high-frequency Traditional Chinese characters used in song titles,
+/// artists and album names to Simplified Chinese so cross-region catalogues
+/// (e.g. `周杰倫` vs `周杰伦`, `海闊天空` vs `海阔天空`) match cleanly.
+fn fold_trad_to_simp(c: char) -> char {
+    match c {
+        '亞' => '亚',
+        '優' => '优',
+        '傷' => '伤',
+        '傾' => '倾',
+        '僅' => '仅',
+        '傳' => '传',
+        '價' => '价',
+        '億' => '亿',
+        '儀' => '仪',
+        '兒' => '儿',
+        '內' => '内',
+        '兩' => '两',
+        '冊' => '册',
+        '凍' => '冻',
+        '淨' => '净',
+        '準' => '准',
+        '凜' => '凛',
+        '凱' => '凯',
+        '劃' => '划',
+        '劉' => '刘',
+        '剛' => '刚',
+        '創' => '创',
+        '劇' => '剧',
+        '劍' => '剑',
+        '劑' => '剂',
+        '動' => '动',
+        '務' => '务',
+        '勝' => '胜',
+        '勞' => '劳',
+        '勢' => '势',
+        '勵' => '励',
+        '勸' => '劝',
+        '勳' => '勋',
+        '匯' => '汇',
+        '區' => '区',
+        '協' => '协',
+        '單' => '单',
+        '賣' => '卖',
+        '廠' => '厂',
+        '廳' => '厅',
+        '歷' => '历',
+        '壓' => '压',
+        '厭' => '厌',
+        '厲' => '厉',
+        '參' => '参',
+        '雙' => '双',
+        '發' => '发',
+        '變' => '变',
+        '敘' => '叙',
+        '疊' => '叠',
+        '葉' => '叶',
+        '號' => '号',
+        '嘆' => '叹',
+        '嗎' => '吗',
+        '嘗' => '尝',
+        '噓' => '嘘',
+        '囑' => '嘱',
+        '團' => '团',
+        '園' => '园',
+        '國' => '国',
+        '圍' => '围',
+        '圖' => '图',
+        '圓' => '圆',
+        '聖' => '圣',
+        '場' => '场',
+        '塊' => '块',
+        '堅' => '坚',
+        '執' => '执',
+        '報' => '报',
+        '塗' => '涂',
+        '塵' => '尘',
+        '墊' => '垫',
+        '墜' => '坠',
+        '墮' => '堕',
+        '壇' => '坛',
+        '壞' => '坏',
+        '壘' => '垒',
+        '壯' => '壮',
+        '聲' => '声',
+        '壺' => '壶',
+        '壽' => '寿',
+        '夠' => '够',
+        '夢' => '梦',
+        '夾' => '夹',
+        '奪' => '夺',
+        '奮' => '奋',
+        '妝' => '妆',
+        '婦' => '妇',
+        '媽' => '妈',
+        '婁' => '娄',
+        '嬌' => '娇',
+        '娛' => '娱',
+        '嬰' => '婴',
+        '嬸' => '婶',
+        '學' => '学',
+        '孫' => '孙',
+        '寧' => '宁',
+        '實' => '实',
+        '審' => '审',
+        '寫' => '写',
+        '寬' => '宽',
+        '寵' => '宠',
+        '寶' => '宝',
+        '將' => '将',
+        '專' => '专',
+        '尋' => '寻',
+        '對' => '对',
+        '導' => '导',
+        '層' => '层',
+        '屆' => '届',
+        '屬' => '属',
+        '岡' => '冈',
+        '島' => '岛',
+        '峽' => '峡',
+        '嶺' => '岭',
+        '嶽' => '岳',
+        '巔' => '巅',
+        '幣' => '币',
+        '帥' => '帅',
+        '師' => '师',
+        '帳' => '帐',
+        '帶' => '带',
+        '幀' => '帧',
+        '幫' => '帮',
+        '廣' => '广',
+        '莊' => '庄',
+        '慶' => '庆',
+        '庫' => '库',
+        '應' => '应',
+        '廟' => '庙',
+        '廢' => '废',
+        '開' => '开',
+        '異' => '异',
+        '棄' => '弃',
+        '張' => '张',
+        '強' => '强',
+        '彈' => '弹',
+        '當' => '当',
+        '錄' => '录',
+        '徹' => '彻',
+        '徑' => '径',
+        '從' => '从',
+        '復' => '复',
+        '憶' => '忆',
+        '憂' => '忧',
+        '態' => '态',
+        '懷' => '怀',
+        '懸' => '悬',
+        '憐' => '怜',
+        '總' => '总',
+        '懇' => '恳',
+        '惡' => '恶',
+        '惱' => '恼',
+        '愛' => '爱',
+        '慘' => '惨',
+        '懲' => '惩',
+        '懶' => '懒',
+        '戀' => '恋',
+        '戲' => '戏',
+        '戰' => '战',
+        '戶' => '户',
+        '撲' => '扑',
+        '擁' => '拥',
+        '擇' => '择',
+        '擊' => '击',
+        '擋' => '挡',
+        '擔' => '担',
+        '據' => '据',
+        '擠' => '挤',
+        '擬' => '拟',
+        '擴' => '扩',
+        '擺' => '摆',
+        '擾' => '扰',
+        '攝' => '摄',
+        '攤' => '摊',
+        '攪' => '搅',
+        '攬' => '揽',
+        '敵' => '敌',
+        '數' => '数',
+        '斂' => '敛',
+        '斃' => '毙',
+        '斷' => '断',
+        '無' => '无',
+        '時' => '时',
+        '晉' => '晋',
+        '晝' => '昼',
+        '暈' => '晕',
+        '暢' => '畅',
+        '暫' => '暂',
+        '曆' => '历',
+        '曉' => '晓',
+        '曖' => '暧',
+        '曠' => '旷',
+        '曬' => '晒',
+        '書' => '书',
+        '會' => '会',
+        '朧' => '胧',
+        '東' => '东',
+        '條' => '条',
+        '來' => '来',
+        '楊' => '杨',
+        '傑' => '杰',
+        '極' => '极',
+        '構' => '构',
+        '槍' => '枪',
+        '樣' => '样',
+        '標' => '标',
+        '樞' => '枢',
+        '樓' => '楼',
+        '樂' => '乐',
+        '樹' => '树',
+        '橋' => '桥',
+        '機' => '机',
+        '橫' => '横',
+        '檔' => '档',
+        '檢' => '检',
+        '櫻' => '樱',
+        '欄' => '栏',
+        '權' => '权',
+        '歡' => '欢',
+        '歐' => '欧',
+        '歲' => '岁',
+        '殘' => '残',
+        '殼' => '壳',
+        '毀' => '毁',
+        '畢' => '毕',
+        '氣' => '气',
+        '決' => '决',
+        '沒' => '没',
+        '況' => '况',
+        '洩' => '泄',
+        '潔' => '洁',
+        '淺' => '浅',
+        '測' => '测',
+        '濟' => '济',
+        '渾' => '浑',
+        '濃' => '浓',
+        '湧' => '涌',
+        '濤' => '涛',
+        '濫' => '滥',
+        '濱' => '滨',
+        '瀉' => '泻',
+        '灣' => '湾',
+        '淚' => '泪',
+        '溫' => '温',
+        '濁' => '浊',
+        '濕' => '湿',
+        '灑' => '洒',
+        '滿' => '满',
+        '滅' => '灭',
+        '點' => '点',
+        '煉' => '炼',
+        '煙' => '烟',
+        '煩' => '烦',
+        '熱' => '热',
+        '燒' => '烧',
+        '燈' => '灯',
+        '燙' => '烫',
+        '營' => '营',
+        '燦' => '灿',
+        '燭' => '烛',
+        '爛' => '烂',
+        '爭' => '争',
+        '為' => '为',
+        '爺' => '爷',
+        '爾' => '尔',
+        '牆' => '墙',
+        '牽' => '牵',
+        '犧' => '牺',
+        '狀' => '状',
+        '猶' => '犹',
+        '獨' => '独',
+        '獄' => '狱',
+        '獅' => '狮',
+        '獎' => '奖',
+        '獸' => '兽',
+        '獻' => '献',
+        '貓' => '猫',
+        '現' => '现',
+        '環' => '环',
+        '瓊' => '琼',
+        '畫' => '画',
+        '疇' => '畴',
+        '療' => '疗',
+        '瘋' => '疯',
+        '癒' => '愈',
+        '癡' => '痴',
+        '皺' => '皱',
+        '盤' => '盘',
+        '盧' => '卢',
+        '監' => '监',
+        '盡' => '尽',
+        '眾' => '众',
+        '睜' => '睁',
+        '瞞' => '瞒',
+        '矚' => '瞩',
+        '矯' => '矫',
+        '碼' => '码',
+        '確' => '确',
+        '礙' => '碍',
+        '礦' => '矿',
+        '礫' => '砾',
+        '離' => '离',
+        '禮' => '礼',
+        '禱' => '祷',
+        '種' => '种',
+        '稱' => '称',
+        '積' => '积',
+        '穩' => '稳',
+        '窮' => '穷',
+        '竊' => '窃',
+        '競' => '竞',
+        '筆' => '笔',
+        '築' => '筑',
+        '箋' => '笺',
+        '簡' => '简',
+        '簫' => '箫',
+        '簽' => '签',
+        '籃' => '篮',
+        '籌' => '筹',
+        '籠' => '笼',
+        '粵' => '粤',
+        '糧' => '粮',
+        '紅' => '红',
+        '紀' => '纪',
+        '約' => '约',
+        '純' => '纯',
+        '紙' => '纸',
+        '級' => '级',
+        '紛' => '纷',
+        '納' => '纳',
+        '縱' => '纵',
+        '細' => '细',
+        '紳' => '绅',
+        '組' => '组',
+        '終' => '终',
+        '絆' => '绊',
+        '結' => '结',
+        '絕' => '绝',
+        '給' => '给',
+        '絡' => '络',
+        '統' => '统',
+        '絲' => '丝',
+        '綁' => '绑',
+        '經' => '经',
+        '綜' => '综',
+        '綠' => '绿',
+        '維' => '维',
+        '綱' => '纲',
+        '網' => '网',
+        '綴' => '缀',
+        '緊' => '紧',
+        '緒' => '绪',
+        '線' => '线',
+        '締' => '締',
+        '編' => '编',
+        '緩' => '缓',
+        '緬' => '缅',
+        '緯' => '纬',
+        '練' => '练',
+        '緣' => '缘',
+        '縣' => '县',
+        '縮' => '缩',
+        '績' => '绩',
+        '織' => '织',
+        '繞' => '绕',
+        '繪' => '绘',
+        '繽' => '缤',
+        '繳' => '缴',
+        '繼' => '继',
+        '續' => '续',
+        '纏' => '缠',
+        '纖' => '纤',
+        '纜' => '缆',
+        '罰' => '罚',
+        '罵' => '骂',
+        '罷' => '罢',
+        '羅' => '罗',
+        '羈' => '羁',
+        '義' => '义',
+        '習' => '习',
+        '翹' => '翘',
+        '聯' => '联',
+        '聰' => '聪',
+        '職' => '职',
+        '聽' => '听',
+        '聾' => '聋',
+        '肅' => '肃',
+        '脈' => '脉',
+        '脫' => '脱',
+        '脹' => '胀',
+        '腦' => '脑',
+        '腳' => '脚',
+        '腫' => '肿',
+        '腸' => '肠',
+        '膠' => '胶',
+        '膚' => '肤',
+        '膩' => '腻',
+        '膽' => '胆',
+        '臉' => '脸',
+        '臘' => '腊',
+        '臟' => '脏',
+        '臨' => '临',
+        '臺' => '台',
+        '與' => '与',
+        '興' => '兴',
+        '舉' => '举',
+        '舊' => '旧',
+        '艙' => '舱',
+        '艦' => '舰',
+        '艱' => '艰',
+        '艷' => '艳',
+        '藝' => '艺',
+        '節' => '节',
+        '莖' => '茎',
+        '華' => '华',
+        '萬' => '万',
+        '著' => '着',
+        '蓋' => '盖',
+        '蓮' => '莲',
+        '蔣' => '蒋',
+        '蕭' => '萧',
+        '薩' => '萨',
+        '藍' => '蓝',
+        '藥' => '药',
+        '蘇' => '苏',
+        '蘋' => '苹',
+        '蘭' => '兰',
+        '處' => '处',
+        '虛' => '虚',
+        '虧' => '亏',
+        '蟲' => '虫',
+        '蝕' => '蚀',
+        '蝦' => '虾',
+        '蟬' => '蝉',
+        '衛' => '卫',
+        '衝' => '冲',
+        '補' => '补',
+        '裝' => '装',
+        '裏' | '裡' => '里',
+        '製' => '制',
+        '複' => '复',
+        '褲' => '裤',
+        '襪' => '袜',
+        '襯' => '衬',
+        '襲' => '袭',
+        '見' => '见',
+        '規' => '规',
+        '視' => '视',
+        '親' => '亲',
+        '覺' => '觉',
+        '覽' => '览',
+        '觀' => '观',
+        '觸' => '触',
+        '計' => '计',
+        '訂' => '订',
+        '訊' => '讯',
+        '討' => '讨',
+        '記' => '记',
+        '訪' => '访',
+        '設' => '设',
+        '許' => '许',
+        '訴' => '诉',
+        '証' | '證' => '证',
+        '評' => '评',
+        '詞' => '词',
+        '詩' => '诗',
+        '該' => '该',
+        '詳' => '详',
+        '語' => '语',
+        '誤' => '误',
+        '說' => '说',
+        '誰' => '谁',
+        '課' => '课',
+        '調' => '调',
+        '談' => '谈',
+        '請' => '请',
+        '諒' => '谅',
+        '論' => '论',
+        '諦' => '谛',
+        '謎' => '谜',
+        '講' => '讲',
+        '謝' => '谢',
+        '謠' => '谣',
+        '謙' => '谦',
+        '謹' => '谨',
+        '譚' => '谭',
+        '譜' => '谱',
+        '警' => '警',
+        '譯' => '译',
+        '議' => '议',
+        '護' => '护',
+        '譽' => '誉',
+        '讀' => '读',
+        '讓' => '让',
+        '讚' => '赞',
+        '貝' => '贝',
+        '貞' => '贞',
+        '負' => '负',
+        '財' => '财',
+        '貧' => '贫',
+        '貨' => '货',
+        '貫' => '贯',
+        '責' => '责',
+        '貴' => '贵',
+        '買' => '买',
+        '費' => '费',
+        '貼' => '贴',
+        '賀' => '贺',
+        '資' => '资',
+        '賈' => '贾',
+        '賞' => '赏',
+        '賢' => '贤',
+        '質' => '质',
+        '賴' => '赖',
+        '賺' => '赚',
+        '賽' => '赛',
+        '贈' => '赠',
+        '贊' => '赞',
+        '贏' => '赢',
+        '趕' => '赶',
+        '趙' => '赵',
+        '跡' => '迹',
+        '躍' => '跃',
+        '車' => '车',
+        '軌' => '轨',
+        '軒' => '轩',
+        '軟' => '软',
+        '較' => '较',
+        '載' => '载',
+        '輕' => '轻',
+        '輪' => '轮',
+        '輯' => '辑',
+        '輝' => '辉',
+        '輩' => '辈',
+        '轉' => '转',
+        '轍' => '辙',
+        '辭' => '辞',
+        '辦' => '办',
+        '這' => '这',
+        '連' => '连',
+        '進' => '进',
+        '遊' => '游',
+        '運' => '运',
+        '過' => '过',
+        '達' => '达',
+        '違' => '违',
+        '遙' => '遥',
+        '遠' => '远',
+        '適' => '适',
+        '遲' => '迟',
+        '遷' => '迁',
+        '選' => '选',
+        '遺' => '遗',
+        '邁' => '迈',
+        '還' => '还',
+        '邊' => '边',
+        '鄧' => '邓',
+        '鄭' => '郑',
+        '鄰' => '邻',
+        '醜' => '丑',
+        '醫' => '医',
+        '釋' => '释',
+        '針' => '针',
+        '鈴' => '铃',
+        '銀' => '银',
+        '銅' => '铜',
+        '銘' => '铭',
+        '銷' => '销',
+        '鋒' => '锋',
+        '錯' => '错',
+        '鋼' => '钢',
+        '錢' => '钱',
+        '錦' => '锦',
+        '錫' => '锡',
+        '鍋' => '锅',
+        '鍛' => '锻',
+        '鍵' => '键',
+        '鍾' | '鐘' => '钟',
+        '鎖' => '锁',
+        '鎮' => '镇',
+        '鏡' => '镜',
+        '鐵' => '铁',
+        '鑒' => '鉴',
+        '鑽' => '钻',
+        '長' => '长',
+        '門' => '门',
+        '閃' => '闪',
+        '閉' => '闭',
+        '閒' => '闲',
+        '間' => '间',
+        '悶' => '闷',
+        '聞' => '闻',
+        '閣' => '阁',
+        '閱' => '阅',
+        '闊' => '阔',
+        '關' => '关',
+        '闖' => '闯',
+        '闡' => '阐',
+        '問' => '问',
+        '陽' => '阳',
+        '陰' => '阴',
+        '陳' => '陈',
+        '陸' => '陆',
+        '際' => '际',
+        '隱' => '隐',
+        '雜' => '杂',
+        '雞' => '鸡',
+        '難' => '难',
+        '雲' => '云',
+        '電' => '电',
+        '霧' => '雾',
+        '靈' => '灵',
+        '靜' => '静',
+        '韓' => '韩',
+        '韻' => '韵',
+        '響' => '响',
+        '頁' => '页',
+        '頂' => '顶',
+        '項' => '项',
+        '順' => '顺',
+        '須' => '须',
+        '頌' => '颂',
+        '預' => '预',
+        '頑' => '顽',
+        '頓' => '顿',
+        '領' => '领',
+        '頗' => '颇',
+        '頸' => '颈',
+        '頭' => '头',
+        '頰' => '颊',
+        '頻' => '频',
+        '顆' => '颗',
+        '題' => '题',
+        '額' => '额',
+        '顏' => '颜',
+        '願' => '愿',
+        '類' => '类',
+        '顧' => '顾',
+        '顫' => '颤',
+        '顯' => '显',
+        '風' => '风',
+        '飄' => '飘',
+        '飛' => '飞',
+        '飯' => '饭',
+        '飲' => '饮',
+        '飽' => '饱',
+        '飾' => '饰',
+        '餅' => '饼',
+        '養' => '养',
+        '餘' => '余',
+        '館' => '馆',
+        '饒' => '饶',
+        '馬' => '马',
+        '駐' => '驻',
+        '駕' => '驾',
+        '駝' => '驼',
+        '駛' => '驶',
+        '驅' => '驱',
+        '驕' => '骄',
+        '驗' => '验',
+        '驚' => '惊',
+        '驟' => '骤',
+        '體' => '体',
+        '髮' => '发',
+        '鬆' => '松',
+        '鬍' => '胡',
+        '鬧' => '闹',
+        '鬱' => '郁',
+        '魚' => '鱼',
+        '魯' => '鲁',
+        '鮮' => '鲜',
+        '鯨' => '鲸',
+        '鳥' => '鸟',
+        '鳳' => '凤',
+        '鳴' => '鸣',
+        '鴉' => '鸦',
+        '鴨' => '鸭',
+        '鴻' => '鸿',
+        '鴿' => '鸽',
+        '鵝' => '鹅',
+        '鶴' => '鹤',
+        '鷹' => '鹰',
+        '麗' => '丽',
+        '麥' => '麦',
+        '麵' => '面',
+        '黃' => '黄',
+        '黨' => '党',
+        '齊' => '齐',
+        '齒' => '齿',
+        '齡' => '龄',
+        '龍' => '龙',
+        '龜' => '龟',
+        '倫' => '伦',
+        '個' => '个',
+        '們' => '们',
+        '吳' => '吴',
+        '週' => '周',
+        '歸' => '归',
+        '麼' => '么',
+        _ => c,
     }
+}
+
+/// Normalize a name for comparison: fold full-width ASCII, fold common
+/// Traditional Chinese to Simplified, strip punctuation/spaces, and lowercase.
+fn normalize_key(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            other => fold_trad_to_simp(other),
+        })
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Version/arrangement markers that distinguish covers, live cuts,
+/// instrumentals and remixes from studio originals.
+const FLAG_COVER: u8 = 1 << 0;
+const FLAG_LIVE: u8 = 1 << 1;
+const FLAG_INSTRUMENTAL: u8 = 1 << 2;
+const FLAG_REMIX: u8 = 1 << 3;
+
+fn detect_version_flags(title: &str, album: &str) -> u8 {
+    let combined = format!("{title} {album}");
+    let normalized: String = combined
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            other => fold_trad_to_simp(other),
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+
+    let mut flags = 0u8;
+    let has_ascii_word = |words: &[&str]| -> bool {
+        normalized
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| !w.is_empty() && words.contains(&w))
+    };
+
+    if has_ascii_word(&["cover"])
+        || normalized.contains("翻唱")
+        || normalized.contains("原唱")
+        || normalized.contains("致敬")
+    {
+        flags |= FLAG_COVER;
+    }
+    if has_ascii_word(&["live", "unplugged"])
+        || normalized.contains("现场")
+        || normalized.contains("演唱会")
+        || normalized.contains("巡回")
+        || normalized.contains("音乐节")
+        || normalized.contains("不插电")
+    {
+        flags |= FLAG_LIVE;
+    }
+    if has_ascii_word(&["instrumental", "karaoke", "inst"])
+        || normalized.contains("off vocal")
+        || normalized.contains("伴奏")
+        || normalized.contains("纯音乐")
+        || normalized.contains("钢琴版")
+        || normalized.contains("吉他版")
+        || normalized.contains("八音盒")
+        || normalized.contains("消音")
+        || normalized.contains("卡拉ok")
+    {
+        flags |= FLAG_INSTRUMENTAL;
+    }
+    if has_ascii_word(&["dj", "remix", "mashup"])
+        || normalized.contains("sped up")
+        || normalized.contains("slowed")
+        || normalized.contains("电音")
+        || normalized.contains("慢摇")
+        || normalized.contains("加速版")
+        || normalized.contains("降调")
+    {
+        flags |= FLAG_REMIX;
+    }
+    flags
+}
+
+/// Safe fuzzy match between two normalized strings, guarding against single-char
+/// or tiny substrings accidentally matching unrelated longer names.
+fn safe_normalized_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let a_len = a.chars().count();
+    let b_len = b.chars().count();
+    let (short, long, short_len, long_len) = if a_len <= b_len {
+        (a, b, a_len, b_len)
+    } else {
+        (b, a, b_len, a_len)
+    };
+    short_len >= 2 && short_len * 2 >= long_len && long.contains(short)
+}
+
+/// Match an artist name against a candidate artist (allows e.g. `周杰伦` matching
+/// `周杰伦 (Jay Chou)` without letting single letters match anything).
+fn artist_names_match(a: &str, b: &str) -> bool {
+    let a = normalize_key(a);
+    let b = normalize_key(b);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let a_len = a.chars().count();
+    let b_len = b.chars().count();
+    let (short, long, short_len) = if a_len <= b_len {
+        (&a, &b, a_len)
+    } else {
+        (&b, &a, b_len)
+    };
+    short_len >= 2 && long.contains(short.as_str())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CandidateMeta<'a> {
+    title: &'a str,
+    artists: &'a [String],
+    album: &'a str,
+    duration_ms: i64,
+}
+
+fn min_accept_score(track: &Track<'_>) -> i32 {
+    if track.artist.trim().is_empty() {
+        45
+    } else {
+        55
+    }
+}
+
+/// Score a candidate track against `track`.
+///
+/// Returns `None` when the candidate fails the minimum confidence threshold
+/// (e.g. wrong title, wrong artist / cover, severe duration mismatch) so the
+/// caller never settles for an unrelated song and falls through to the next
+/// provider instead.
+fn score_candidate(cand: &CandidateMeta<'_>, track: &Track<'_>) -> Option<i32> {
+    let track_raw = normalize_key(track.title);
+    let track_clean = normalize_key(&clean_title(track.title));
+    if track_raw.is_empty() && track_clean.is_empty() {
+        return None;
+    }
+
+    let cand_raw = normalize_key(cand.title);
+    let cand_clean = normalize_key(&clean_title(cand.title));
+
+    let title_score = if (!track_clean.is_empty() && cand_clean == track_clean)
+        || (!track_raw.is_empty() && cand_raw == track_raw)
+    {
+        45
+    } else if safe_normalized_match(&cand_clean, &track_clean)
+        || safe_normalized_match(&cand_raw, &track_raw)
+        || (track_clean.chars().count() >= 2 && cand_clean.starts_with(&track_clean))
+    {
+        25
+    } else {
+        return None;
+    };
+
+    let mut score = title_score;
+
+    // Version / arrangement agreement (strongly penalize unwanted covers, live
+    // versions, instrumentals and DJ remixes).
+    let track_flags = detect_version_flags(track.title, track.album);
+    let cand_flags = detect_version_flags(cand.title, cand.album);
+    let unwanted = cand_flags & !track_flags;
+    if unwanted != 0 {
+        score -= 35;
+    }
+    if (cand_flags & track_flags) != 0 {
+        score += 10;
+    }
+    if (track_flags & !cand_flags) != 0 {
+        score -= 15;
+    }
+
+    // Album agreement.
+    let album_matched = if !track.album.trim().is_empty() && !cand.album.trim().is_empty() {
+        let ta = normalize_key(&clean_title(track.album));
+        let ca = normalize_key(&clean_title(cand.album));
+        let tr = normalize_key(track.album);
+        let cr = normalize_key(cand.album);
+        safe_normalized_match(&ca, &ta) || safe_normalized_match(&cr, &tr)
+    } else {
+        false
+    };
+    if album_matched {
+        score += 15;
+    }
+
+    // Duration agreement (strong penalty for mismatched cuts that cannot sync,
+    // and demote <60s ringtones/snippets when the track duration is unknown).
+    let duration_delta = if track.duration_ms > 0 && cand.duration_ms > 0 {
+        let delta = (cand.duration_ms - track.duration_ms).abs();
+        if delta <= 2_000 {
+            score += 20;
+        } else if delta <= 5_000 {
+            score += 12;
+        } else if delta <= 10_000 {
+            // Neutral tolerance for minor intro/outro differences.
+        } else if delta <= 20_000 {
+            score -= 15;
+        } else {
+            score -= 35;
+        }
+        Some(delta)
+    } else {
+        if track.duration_ms <= 0 && cand.duration_ms > 0 && cand.duration_ms < 60_000 {
+            score -= 20;
+        }
+        None
+    };
+
+    // Artist verification.
     if !track.artist.trim().is_empty() {
         let wanted = split_artists(track.artist);
-        if wanted.iter().any(|name| {
-            candidate_artists
-                .iter()
-                .any(|other| names_match(other, name))
-        }) {
-            score += 3;
+        let matched = wanted
+            .iter()
+            .filter(|name| {
+                cand.artists
+                    .iter()
+                    .any(|other| artist_names_match(other, name))
+            })
+            .count();
+        if matched > 0 && matched == wanted.len() {
+            score += 35;
+        } else if matched > 0 {
+            score += 28;
+        } else if album_matched && duration_delta.is_some_and(|d| d <= 2_500) {
+            // Cross-language artist alias (e.g. "Jay Chou" vs "周杰伦") backed
+            // by an exact album and duration match.
+            score -= 10;
+        } else {
+            score -= 45;
         }
     }
-    if track.duration_ms > 0 && duration_ms > 0 {
-        let delta = (duration_ms - track.duration_ms).abs();
-        if delta <= 3000 {
-            score += 2;
-        } else if delta <= 8000 {
-            score += 1;
-        }
-    }
-    score
+
+    (score >= min_accept_score(track)).then_some(score)
 }
 
-/// Case-insensitive "do these two names refer to the same thing", ignoring
-/// punctuation and bracketed suffixes like `(Live)` or `【官方】`.
-fn names_match(a: &str, b: &str) -> bool {
-    let normalize = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(|c| c.to_lowercase())
-            .collect::<String>()
-    };
-    let (a, b) = (normalize(a), normalize(b));
-    !a.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
-}
-
-/// Build a `Lyrics` from an LRC document, rejecting anything unparseable.
+/// Build a `Lyrics` from an LRC document, rejecting unparseable documents,
+/// pure-instrumental placeholders, and credit-only copyright stubs.
 fn from_lrc(text: &str) -> Option<Lyrics> {
     let parsed = lrc::parse(text);
-    (!parsed.is_empty()).then_some(parsed)
+    is_usable_lyrics(&parsed).then_some(parsed)
 }
 
-// ---------------------------------------------------------------------------
-// NetEase Cloud Music
-// ---------------------------------------------------------------------------
-
-fn netease(track: &Track<'_>) -> Option<Lyrics> {
-    // Three searches, in increasing desperation: the cleaned title with the
-    // artist (the usual hit), the raw title with the artist (titles that live
-    // inside brackets), and the cleaned title alone (artists GSMTC cannot
-    // spell the way the provider does). The scored pick below keeps a search
-    // that *did* return the song from grabbing a cover instead.
-    for term in netease_terms(track) {
-        if let Some(lyrics) = netease_search(&term, track) {
-            return Some(lyrics);
-        }
+fn is_usable_lyrics(lyrics: &Lyrics) -> bool {
+    let non_empty: Vec<&str> = lyrics
+        .lines
+        .iter()
+        .map(|l| l.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
     }
-    None
+
+    const PLACEHOLDERS: [&str; 6] = [
+        "纯音乐",
+        "请欣赏",
+        "暂无歌词",
+        "没有填词",
+        "no lyrics",
+        "instrumental",
+    ];
+    if non_empty.len() <= 2
+        && non_empty.iter().all(|line| {
+            let lower = line.to_lowercase();
+            PLACEHOLDERS.iter().any(|p| lower.contains(p))
+        })
+    {
+        return false;
+    }
+
+    const CREDIT_MARKERS: [&str; 12] = [
+        "作词",
+        "作曲",
+        "编曲",
+        "制作人",
+        "词：",
+        "曲：",
+        "词:",
+        "曲:",
+        "lyricist",
+        "composer",
+        "arranger",
+        "演唱",
+    ];
+    if non_empty.len() <= 3
+        && non_empty.iter().all(|line| {
+            let lower = line.to_lowercase();
+            CREDIT_MARKERS.iter().any(|m| lower.contains(m))
+        })
+    {
+        return false;
+    }
+
+    true
 }
 
-/// Search strings for NetEase, most specific first.
-fn netease_terms(track: &Track<'_>) -> Vec<String> {
+/// Search strings for providers, most specific first.
+fn search_terms(track: &Track<'_>) -> Vec<String> {
     let cleaned = clean_title(track.title);
     let raw = track.title.trim();
     let artist = track.artist.trim();
@@ -330,55 +1366,120 @@ fn netease_terms(track: &Track<'_>) -> Vec<String> {
     terms
 }
 
+// ---------------------------------------------------------------------------
+// NetEase Cloud Music
+// ---------------------------------------------------------------------------
+
+fn netease(track: &Track<'_>) -> Option<Lyrics> {
+    for term in search_terms(track) {
+        if let Some(lyrics) = netease_search(&term, track) {
+            return Some(lyrics);
+        }
+    }
+    None
+}
+
 fn netease_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
     if term.trim().is_empty() {
         return None;
     }
-    let url = format!(
-        "https://music.163.com/api/search/get/web?{}",
-        query(&[
-            ("s", term.to_string()),
-            ("type", "1".into()),
-            ("offset", "0".into()),
-            ("total", "true".into()),
-            ("limit", "10".into()),
-        ])
-    );
-    let json = get_json(&url, None)?;
-    let songs = json.get("result")?.get("songs")?.as_array()?;
+    let endpoints = [
+        format!(
+            "https://music.163.com/api/search/get/web?{}",
+            query(&[
+                ("s", term.to_string()),
+                ("type", "1".into()),
+                ("offset", "0".into()),
+                ("total", "true".into()),
+                ("limit", "15".into()),
+            ])
+        ),
+        format!(
+            "https://music.163.com/api/cloudsearch/pc?{}",
+            query(&[
+                ("s", term.to_string()),
+                ("type", "1".into()),
+                ("offset", "0".into()),
+                ("limit", "15".into()),
+            ])
+        ),
+    ];
 
-    // Score every candidate and take the best: the endpoint ranks by its own
-    // relevance, which puts covers and live cuts on top more often than it
-    // should. A tie keeps the endpoint's own order.
-    let mut best: Option<(i32, usize)> = None;
-    for (index, song) in songs.iter().enumerate() {
-        let title = song.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let artists: Vec<String> = song
-            .get("artists")
-            .and_then(|a| a.as_array())
-            .map(|artists| {
-                artists
-                    .iter()
-                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let duration = song.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
-        let score = score_candidate(title, &artists, duration, track);
-        if best
-            .map(|(best_score, _)| score > best_score)
-            .unwrap_or(true)
-        {
-            best = Some((score, index));
+    let mut tried_ids: Vec<i64> = Vec::new();
+    for url in &endpoints {
+        let Some(json) = get_json(url, None) else {
+            continue;
+        };
+        let Some(songs) = json
+            .get("result")
+            .and_then(|r| r.get("songs"))
+            .and_then(|s| s.as_array())
+        else {
+            continue;
+        };
+        if songs.is_empty() {
+            continue;
+        }
+
+        let mut ranked: Vec<(i32, i64)> = Vec::new();
+        for song in songs {
+            let Some(song_id) = song.get("id").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            }) else {
+                continue;
+            };
+            if tried_ids.contains(&song_id) {
+                continue;
+            }
+            let title = song.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let artists: Vec<String> = song
+                .get("artists")
+                .or_else(|| song.get("ar"))
+                .and_then(|a| a.as_array())
+                .map(|artists| {
+                    artists
+                        .iter()
+                        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let album = song
+                .get("album")
+                .or_else(|| song.get("al"))
+                .and_then(|a| a.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            let duration = song
+                .get("duration")
+                .or_else(|| song.get("dt"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let cand = CandidateMeta {
+                title,
+                artists: &artists,
+                album,
+                duration_ms: duration,
+            };
+            if let Some(score) = score_candidate(&cand, track) {
+                ranked.push((score, song_id));
+            }
+        }
+
+        // Stable sort descending so ties preserve NetEase's own ranking.
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, song_id) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+            tried_ids.push(song_id);
+            if let Some(lyrics) = netease_download(song_id) {
+                return Some(lyrics);
+            }
         }
     }
-    let index = best?.1;
-    let song_id = songs.get(index)?.get("id").and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-    })?;
+    None
+}
 
+fn netease_download(song_id: i64) -> Option<Lyrics> {
     let url = format!(
         "https://music.163.com/api/song/lyric?{}",
         query(&[
@@ -397,7 +1498,7 @@ fn netease_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
 // ---------------------------------------------------------------------------
 
 fn qq(track: &Track<'_>) -> Option<Lyrics> {
-    for term in netease_terms(track) {
+    for term in search_terms(track) {
         if let Some(lyrics) = qq_search(&term, track) {
             return Some(lyrics);
         }
@@ -421,10 +1522,11 @@ fn qq_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
     let json = get_json(&url, Some("https://y.qq.com/"))?;
     let list = json.get("data")?.get("song")?.get("list")?.as_array()?;
 
-    // Score candidates rather than taking the first hit: the search returns
-    // covers and live versions mixed in with the original.
-    let mut best: Option<(i32, &Value)> = None;
+    let mut ranked: Vec<(i32, &str)> = Vec::new();
     for song in list {
+        let Some(song_mid) = song.get("songmid").and_then(|v| v.as_str()) else {
+            continue;
+        };
         let title = song.get("songname").and_then(|v| v.as_str()).unwrap_or("");
         let artists: Vec<String> = song
             .get("singer")
@@ -437,20 +1539,35 @@ fn qq_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
                     .collect()
             })
             .unwrap_or_default();
+        let album = song.get("albumname").and_then(|v| v.as_str()).unwrap_or("");
         let interval = song.get("interval").and_then(|v| v.as_i64()).unwrap_or(0) * 1000;
-        let score = score_candidate(title, &artists, interval, track);
-        if score > best.map(|(s, _)| s).unwrap_or(-1) {
-            best = Some((score, song));
+        let cand = CandidateMeta {
+            title,
+            artists: &artists,
+            album,
+            duration_ms: interval,
+        };
+        if let Some(score) = score_candidate(&cand, track) {
+            ranked.push((score, song_mid));
         }
     }
 
-    let song_mid = best?.1.get("songmid")?.as_str()?;
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, song_mid) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+        if let Some(lyrics) = qq_download(song_mid) {
+            return Some(lyrics);
+        }
+    }
+    None
+}
+
+fn qq_download(song_mid: &str) -> Option<Lyrics> {
     let url = format!(
         "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?{}",
         query(&[
             ("songmid", song_mid.to_string()),
             ("format", "json".into()),
-            // `nobase64=1` returns plain LRC; the default is a base64 blob.
+            // `nobase64=1` returns plain LRC; fall back to base64 if needed.
             ("nobase64", "1".into()),
             ("g_tk", "5381".into()),
         ])
@@ -459,7 +1576,12 @@ fn qq_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
     if json.get("retcode").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
         return None;
     }
-    from_lrc(json.get("lyric")?.as_str()?)
+    let raw = json.get("lyric")?.as_str()?;
+    if let Some(lyrics) = from_lrc(raw) {
+        return Some(lyrics);
+    }
+    let decoded = beautify_core::model::base64::decode(raw)?;
+    from_lrc(&String::from_utf8_lossy(&decoded))
 }
 
 // ---------------------------------------------------------------------------
@@ -467,23 +1589,18 @@ fn qq_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
 // ---------------------------------------------------------------------------
 
 fn kugou(track: &Track<'_>) -> Option<Lyrics> {
-    // Keyword search first: one request, but it frequently returns nothing at
-    // all — the endpoint answers 200 with an empty candidate list — so the
-    // hash route below is not a rare fallback, it is the usual path. The
-    // cleaned title goes first for the same reason as everywhere else.
-    let raw = track.title.trim();
-    let cleaned = clean_title(track.title);
-    let mut keywords = Vec::new();
-    if !raw.is_empty() && raw != cleaned {
-        keywords.push(raw.to_string());
-    }
-    keywords.push(cleaned.clone());
-    for keyword in keywords {
-        if let Some(lyrics) = kugou_search_by_keyword(&keyword, track.duration_ms) {
+    let terms = search_terms(track);
+    for term in &terms {
+        if let Some(lyrics) = kugou_search_by_keyword(term, track) {
             return Some(lyrics);
         }
     }
-    kugou_search_by_hash(&cleaned, track)
+    for term in &terms {
+        if let Some(lyrics) = kugou_search_by_hash(term, track) {
+            return Some(lyrics);
+        }
+    }
+    None
 }
 
 fn kugou_candidates(url: &str) -> Option<Vec<Value>> {
@@ -503,41 +1620,49 @@ fn kugou_candidates(url: &str) -> Option<Vec<Value>> {
     Some(candidates)
 }
 
-fn kugou_search_by_keyword(keyword: &str, duration_ms: i64) -> Option<Lyrics> {
-    let url = format!(
-        "https://lyrics.kugou.com/search?{}",
-        query(&[
-            ("ver", "1".into()),
-            ("man", "yes".into()),
-            ("client", "pc".into()),
-            ("keyword", keyword.to_string()),
-            ("duration", duration_ms.max(0).to_string()),
-        ])
-    );
+fn kugou_search_by_keyword(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
+    let mut params = vec![
+        ("ver", "1".into()),
+        ("man", "yes".into()),
+        ("client", "pc".into()),
+        ("keyword", keyword.to_string()),
+    ];
+    // Never pass `duration=0`: Kugou ranks ~25s ringtones first when asked for
+    // duration 0. Omit the parameter when track duration is unknown.
+    if track.duration_ms > 0 {
+        params.push(("duration", track.duration_ms.to_string()));
+    }
+    let url = format!("https://lyrics.kugou.com/search?{}", query(&params));
     let candidates = kugou_candidates(&url)?;
-    // The lyric index lists every transcription of the song it has; the first
-    // entry is the one its ranker liked, which is not always the one that
-    // matches the track's duration. Candidates carry `duration` in ms, so the
-    // closest one wins when the track duration is known.
-    let mut best: Option<(i64, &Value)> = None;
+    let mut ranked: Vec<(i32, &Value)> = Vec::new();
     for candidate in &candidates {
-        let candidate_duration = candidate
+        let title = candidate.get("song").and_then(|v| v.as_str()).unwrap_or("");
+        let artists: Vec<String> = candidate
+            .get("singer")
+            .and_then(|v| v.as_str())
+            .map(split_artists)
+            .unwrap_or_default();
+        let duration = candidate
             .get("duration")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let delta = if duration_ms > 0 && candidate_duration > 0 {
-            (candidate_duration - duration_ms).abs()
-        } else {
-            i64::MAX
+        let cand = CandidateMeta {
+            title,
+            artists: &artists,
+            album: "",
+            duration_ms: duration,
         };
-        if best
-            .map(|(best_delta, _)| delta < best_delta)
-            .unwrap_or(true)
-        {
-            best = Some((delta, candidate));
+        if let Some(score) = score_candidate(&cand, track) {
+            ranked.push((score, candidate));
         }
     }
-    kugou_download(best?.1)
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, candidate) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+        if let Some(lyrics) = kugou_download(candidate) {
+            return Some(lyrics);
+        }
+    }
+    None
 }
 
 /// Resolve the lyric through the song-search index instead of the lyric index.
@@ -570,36 +1695,52 @@ fn kugou_search_by_hash(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
         .and_then(|l| l.as_array())?;
     tracing::debug!(count = lists.len(), "kugou: song search hits");
 
-    // Same shared scoring as the other providers: the song index also mixes
-    // covers and live versions in, and `Duration` here is whole seconds.
-    let mut best: Option<(i32, &Value)> = None;
+    let mut ranked: Vec<(i32, &str)> = Vec::new();
     for song in lists {
+        let Some(hash) = song.get("FileHash").and_then(|v| v.as_str()) else {
+            continue;
+        };
         let title = song.get("SongName").and_then(|v| v.as_str()).unwrap_or("");
         let artists: Vec<String> = song
             .get("SingerName")
             .and_then(|v| v.as_str())
             .map(split_artists)
             .unwrap_or_default();
+        let album = song.get("AlbumName").and_then(|v| v.as_str()).unwrap_or("");
         let duration = song.get("Duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000;
-        let score = score_candidate(title, &artists, duration, track);
-        if score > best.map(|(s, _)| s).unwrap_or(-1) {
-            best = Some((score, song));
+        let cand = CandidateMeta {
+            title,
+            artists: &artists,
+            album,
+            duration_ms: duration,
+        };
+        if let Some(score) = score_candidate(&cand, track) {
+            ranked.push((score, hash));
         }
     }
-    let hash = best?.1.get("FileHash")?.as_str()?;
-    tracing::debug!(hash, "kugou: resolved file hash");
 
-    let url = format!(
-        "https://lyrics.kugou.com/search?{}",
-        query(&[
-            ("ver", "1".into()),
-            ("man", "yes".into()),
-            ("client", "pc".into()),
-            ("hash", hash.to_string()),
-        ])
-    );
-    let candidates = kugou_candidates(&url)?;
-    kugou_download(candidates.first()?)
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, hash) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+        tracing::debug!(hash, "kugou: trying file hash");
+        let url = format!(
+            "https://lyrics.kugou.com/search?{}",
+            query(&[
+                ("ver", "1".into()),
+                ("man", "yes".into()),
+                ("client", "pc".into()),
+                ("hash", hash.to_string()),
+            ])
+        );
+        let Some(candidates) = kugou_candidates(&url) else {
+            continue;
+        };
+        for candidate in candidates.iter().take(2) {
+            if let Some(lyrics) = kugou_download(candidate) {
+                return Some(lyrics);
+            }
+        }
+    }
+    None
 }
 
 fn kugou_download(candidate: &Value) -> Option<Lyrics> {
@@ -672,7 +1813,7 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
     );
     let json = get_json(&url, None)?;
     let entries = json.as_array()?;
-    let mut best: Option<(i32, String)> = None;
+    let mut ranked: Vec<(i32, &str)> = Vec::new();
     for entry in entries {
         let Some(text) = entry.get("syncedLyrics").and_then(|v| v.as_str()) else {
             continue;
@@ -686,26 +1827,72 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
             .and_then(|v| v.as_str())
             .map(split_artists)
             .unwrap_or_default();
+        let album = entry
+            .get("album_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let duration = entry.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000;
-        let score = score_candidate(title, &artists, duration, track);
-        if score > best.as_ref().map(|(s, _)| *s).unwrap_or(-1) {
-            best = Some((score, text.to_string()));
+        let cand = CandidateMeta {
+            title,
+            artists: &artists,
+            album,
+            duration_ms: duration,
+        };
+        if let Some(score) = score_candidate(&cand, track) {
+            ranked.push((score, text));
         }
     }
-    best.and_then(|(_, text)| from_lrc(&text))
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, text) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+        if let Some(lyrics) = from_lrc(text) {
+            return Some(lyrics);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn mk_track<'a>(
+        title: &'a str,
+        artist: &'a str,
+        album: &'a str,
+        duration_ms: i64,
+    ) -> Track<'a> {
+        Track {
+            title,
+            artist,
+            album,
+            source_app: "",
+            duration_ms,
+        }
+    }
+
+    fn score(
+        cand_title: &str,
+        cand_artists: &[String],
+        cand_album: &str,
+        cand_dur: i64,
+        track: &Track<'_>,
+    ) -> Option<i32> {
+        score_candidate(
+            &CandidateMeta {
+                title: cand_title,
+                artists: cand_artists,
+                album: cand_album,
+                duration_ms: cand_dur,
+            },
+            track,
+        )
+    }
+
     #[test]
-    fn names_match_ignores_case_punctuation_and_suffixes() {
-        assert!(names_match("Hello, World!", "hello world"));
-        assert!(names_match("夜曲", "夜曲"));
-        assert!(names_match("Song (Live)", "song"));
-        assert!(!names_match("Song A", "Song B"));
-        assert!(!names_match("", "anything"));
+    fn normalize_key_folds_traditional_chinese_and_fullwidth() {
+        assert_eq!(normalize_key("周杰倫"), normalize_key("周杰伦"));
+        assert_eq!(normalize_key("海闊天空"), normalize_key("海阔天空"));
+        assert_eq!(normalize_key("Ｈｅｌｌｏ，Ｗｏｒｌｄ！"), "helloworld");
     }
 
     #[test]
@@ -736,36 +1923,108 @@ mod tests {
     }
 
     #[test]
-    fn scoring_prefers_the_original_over_covers_and_live_cuts() {
-        let track = Track {
-            title: "海阔天空 (Live)",
-            artist: "Beyond",
-            album: "",
-            duration_ms: 326_000,
-        };
+    fn scoring_rejects_covers_and_wrong_artists() {
+        let track = mk_track("晴天", "周杰伦", "叶惠美", 269_000);
+        // Real NetEase cover hits returned when NetEase lacks Jay Chou copyright.
+        assert!(score(
+            "晴天 (原唱 周杰伦)",
+            &["RyaVocal".into()],
+            "",
+            270_738,
+            &track
+        )
+        .is_none());
+        assert!(score("晴天", &["Jay".into()], "", 112_373, &track).is_none());
+        assert!(score("晴天", &["舟子".into()], "", 252_760, &track).is_none());
+        assert!(score(
+            "晴天 (钢琴版) [原唱: 周杰伦]",
+            &["纪钧瀚".into()],
+            "",
+            238_098,
+            &track
+        )
+        .is_none());
 
-        let original = score_candidate("海阔天空", &["Beyond".into()], 325_000, &track);
-        let cover = score_candidate("海阔天空", &["Someone Else".into()], 325_000, &track);
-        let live_by_original =
-            score_candidate("海阔天空 (Live)", &["Beyond".into()], 400_000, &track);
-        assert!(original >= 6, "title + artist + duration: {original}");
-        assert!(cover < original, "a cover must not outrank the original");
+        // Official QQ Music studio hit passes with a high score.
+        let official = score("晴天", &["周杰伦".into()], "叶惠美", 269_000, &track)
+            .expect("official track must pass");
+        assert!(official >= 100, "official score = {official}");
+    }
+
+    #[test]
+    fn scoring_prefers_the_original_over_covers_and_live_cuts() {
+        let track = mk_track("海阔天空 (Live)", "Beyond", "", 326_000);
+        let original = score("海阔天空", &["Beyond".into()], "", 325_000, &track)
+            .expect("matching duration original passes");
+        let cover = score("海阔天空", &["Someone Else".into()], "", 325_000, &track);
+        let live_long = score("海阔天空 (Live)", &["Beyond".into()], "", 400_000, &track);
+        assert!(cover.is_none(), "cover must be rejected: {cover:?}");
         assert!(
-            live_by_original < original,
-            "a live cut at a different length must not outrank the studio take"
+            live_long.map(|s| s < original).unwrap_or(true),
+            "a live cut 74s longer must not outrank the matching take"
         );
     }
 
     #[test]
+    fn scoring_matches_traditional_chinese_and_cross_language_alias_with_album() {
+        let trad_track = mk_track("海闊天空", "Beyond", "", 326_000);
+        assert!(score("海阔天空", &["Beyond".into()], "", 325_000, &trad_track).is_some());
+
+        let spotify_track = mk_track("晴天", "Jay Chou", "叶惠美", 269_000);
+        assert!(score(
+            "晴天",
+            &["周杰伦".into()],
+            "叶惠美",
+            269_000,
+            &spotify_track
+        )
+        .is_some());
+    }
+
+    #[test]
     fn scoring_needs_no_duration_when_the_track_has_none() {
-        let track = Track {
-            title: "Song",
-            artist: "",
-            album: "",
-            duration_ms: 0,
+        let track = mk_track("Song", "", "", 0);
+        let scored = score("Song", &["Anyone".into()], "", 0, &track);
+        assert_eq!(scored, Some(45));
+
+        // When track duration is unknown, full-length songs must outrank <60s ringtones.
+        let zh = mk_track("海阔天空", "Beyond", "", 0);
+        let ringtone = score("海阔天空", &["Beyond".into()], "", 25_000, &zh).unwrap();
+        let full = score("海阔天空", &["Beyond".into()], "", 322_000, &zh).unwrap();
+        assert!(full > ringtone, "full={full} ringtone={ringtone}");
+    }
+
+    #[test]
+    fn auto_order_prioritizes_active_player() {
+        let qq = Track {
+            source_app: "QQMusic.exe",
+            ..mk_track("像风一样", "薛之谦", "", 255_000)
         };
-        let scored = score_candidate("Song", &["Anyone".into()], 0, &track);
-        assert_eq!(scored, 4);
+        assert_eq!(auto_order(&qq)[0], Provider::Qq);
+
+        let netease = Track {
+            source_app: "cloudmusic.exe",
+            ..mk_track("像风一样", "薛之谦", "", 255_000)
+        };
+        assert_eq!(auto_order(&netease)[0], Provider::Netease);
+
+        let kugou = Track {
+            source_app: "KuGou.exe",
+            ..mk_track("像风一样", "薛之谦", "", 255_000)
+        };
+        assert_eq!(auto_order(&kugou)[0], Provider::Kugou);
+
+        let spotify_en = Track {
+            source_app: "Spotify.exe",
+            ..mk_track("Yellow", "Coldplay", "", 267_000)
+        };
+        assert_eq!(auto_order(&spotify_en)[0], Provider::Lrclib);
+
+        let spotify_zh = Track {
+            source_app: "Spotify.exe",
+            ..mk_track("晴天", "周杰伦", "", 269_000)
+        };
+        assert_eq!(auto_order(&spotify_zh)[0], Provider::Qq);
     }
 
     #[test]
@@ -787,29 +2046,16 @@ mod tests {
 
     #[test]
     fn the_search_term_omits_a_missing_artist() {
-        let track = Track {
-            title: "Song",
-            artist: "",
-            album: "",
-            duration_ms: 0,
-        };
+        let track = mk_track("Song", "", "", 0);
         assert_eq!(search_term(&track), "Song");
-        let track = Track {
-            artist: "Artist",
-            ..track
-        };
+        let track = mk_track("Song", "Artist", "", 0);
         assert_eq!(search_term(&track), "Song Artist");
     }
 
     #[test]
     fn search_terms_put_the_cleaned_title_first_and_keep_the_raw_one() {
-        let track = Track {
-            title: "晴天 (Official MV)",
-            artist: "周杰伦",
-            album: "",
-            duration_ms: 0,
-        };
-        let terms = netease_terms(&track);
+        let track = mk_track("晴天 (Official MV)", "周杰伦", "", 0);
+        let terms = search_terms(&track);
         assert_eq!(terms.first().map(String::as_str), Some("晴天 周杰伦"));
         assert!(
             terms.iter().any(|term| term.contains("晴天 (Official MV)")),
@@ -818,11 +2064,12 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_failure_is_not_mistaken_for_a_hit() {
-        // Providers return HTML error pages or empty objects under load; those
-        // must not be reported as lyrics.
+    fn a_parse_failure_or_stub_is_not_mistaken_for_a_hit() {
         assert!(from_lrc("").is_none());
         assert!(from_lrc("<html>error</html>").is_none());
+        assert!(from_lrc("[00:00.00]纯音乐，请欣赏").is_none());
+        assert!(from_lrc("[00:00.00]作词 : 周杰伦\n[00:01.00]作曲 : 周杰伦").is_none());
+        assert!(from_lrc("[00:01.00]故事的小黄花").is_some());
     }
 
     #[test]

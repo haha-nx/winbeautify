@@ -366,6 +366,10 @@ const ANCHORS: &[Choice] = &[
 
 const LYRIC_PROVIDERS: &[Choice] = &[
     Choice {
+        value: "auto",
+        label: "自动（按播放器优先匹配）",
+    },
+    Choice {
         value: "off",
         label: "关闭（只读本地 .lrc）",
     },

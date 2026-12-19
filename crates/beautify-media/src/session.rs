@@ -7,8 +7,9 @@
 //! (track, transport state, capabilities) is event-driven.
 
 use beautify_core::model::{MediaSnapshot, PlaybackStatus};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{IUnknown, Interface, Result as WinResult};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -39,7 +40,10 @@ pub enum Command {
 #[derive(Clone)]
 pub struct WakeEvent(Arc<WakeInner>);
 
-struct WakeInner(isize);
+struct WakeInner {
+    handle: isize,
+    flags: AtomicU8,
+}
 
 // SAFETY: a Win32 event handle is a process-wide kernel object. `SetEvent` is
 // documented as callable from any thread, and the handle is closed only after
@@ -48,20 +52,45 @@ unsafe impl Send for WakeInner {}
 unsafe impl Sync for WakeInner {}
 
 impl WakeEvent {
+    /// A full session/metadata/playback refresh is required.
+    pub const FLAG_FULL: u8 = 1 << 0;
+    /// Only the active session's timeline changed (high-frequency on QQ Music).
+    pub const FLAG_TIMELINE: u8 = 1 << 1;
+
     /// Create a manual-reset event, so a signal arriving while the watcher is
     /// busy is not lost.
     pub fn new() -> Option<Self> {
         use windows::Win32::System::Threading::CreateEventW;
         let handle = unsafe { CreateEventW(None, true, false, None) }.ok()?;
-        Some(Self(Arc::new(WakeInner(handle.0 as isize))))
+        Some(Self(Arc::new(WakeInner {
+            handle: handle.0 as isize,
+            flags: AtomicU8::new(0),
+        })))
     }
 
     /// The underlying Win32 handle, for `WaitForMultipleObjects`.
     pub fn raw_handle(&self) -> *mut core::ffi::c_void {
-        self.0 .0 as *mut core::ffi::c_void
+        self.0.handle as *mut core::ffi::c_void
     }
 
+    /// Signal a full media refresh (commands, config changes, metadata/playback events).
     pub fn signal(&self) {
+        self.0.flags.fetch_or(Self::FLAG_FULL, Ordering::AcqRel);
+        self.set_event();
+    }
+
+    /// Signal a lightweight timeline-only update.
+    pub fn signal_timeline(&self) {
+        self.0.flags.fetch_or(Self::FLAG_TIMELINE, Ordering::AcqRel);
+        self.set_event();
+    }
+
+    /// Atomically drain accumulated wake reason flags.
+    pub fn take_flags(&self) -> u8 {
+        self.0.flags.swap(0, Ordering::AcqRel)
+    }
+
+    fn set_event(&self) {
         use windows::Win32::System::Threading::SetEvent;
         unsafe {
             let _ = SetEvent(windows::Win32::Foundation::HANDLE(self.raw_handle()));
@@ -96,7 +125,7 @@ impl Drop for WakeInner {
     fn drop(&mut self) {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         unsafe {
-            let _ = CloseHandle(HANDLE(self.0 as *mut core::ffi::c_void));
+            let _ = CloseHandle(HANDLE(self.handle as *mut core::ffi::c_void));
         }
     }
 }
@@ -142,6 +171,55 @@ pub(crate) fn should_hold_pending_seek(
     SeekRefreshAction::Confirm
 }
 
+/// 100ns ticks between 1601-01-01 (WinRT `DateTime` / `FILETIME`) and
+/// 1970-01-01 (Unix epoch).
+const WIN_EPOCH_TO_UNIX_TICKS: i64 = 116_444_736_000_000_000;
+/// Ignore `LastUpdatedTime` deltas larger than 10 minutes (guards against
+/// uninitialized or stale timestamps from broken SMTC providers).
+const MAX_PLAUSIBLE_UPDATE_AGE_MS: i64 = 600_000;
+/// Fallback extrapolation cap when a player does not report `EndTime`.
+const MAX_UNKNOWN_DURATION_AGE_MS: i64 = 300_000;
+
+fn now_windows_ticks() -> i64 {
+    let unix_ticks = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_nanos() / 100) as i64)
+        .unwrap_or(0);
+    WIN_EPOCH_TO_UNIX_TICKS.saturating_add(unix_ticks)
+}
+
+/// Compensate a SMTC-reported playback position using `LastUpdatedTime`.
+///
+/// While playing, `Position` reflects where the player was at `LastUpdatedTime`,
+/// not `Instant::now()`. Adding `now - last_updated` removes both QQ Music's
+/// ~50–150ms event lag and multi-second staleness when attaching mid-song.
+pub(crate) fn compensate_timeline_position(
+    reported_ms: i64,
+    last_updated_ticks: i64,
+    now_win_ticks: i64,
+    playing: bool,
+    duration_ms: i64,
+) -> i64 {
+    if !playing || last_updated_ticks <= 0 {
+        return reported_ms;
+    }
+    let age_ms = now_win_ticks.saturating_sub(last_updated_ticks) / 10_000;
+    if age_ms <= 0 || age_ms > MAX_PLAUSIBLE_UPDATE_AGE_MS {
+        return reported_ms;
+    }
+    let max_age = if duration_ms > 0 {
+        duration_ms
+    } else {
+        MAX_UNKNOWN_DURATION_AGE_MS
+    };
+    let effective = reported_ms.saturating_add(age_ms.min(max_age));
+    if duration_ms > 0 {
+        effective.min(duration_ms)
+    } else {
+        effective
+    }
+}
+
 pub(crate) fn normalize_timeline(
     start_ticks: i64,
     end_ticks: i64,
@@ -182,6 +260,7 @@ pub struct GsmtcSession {
     /// interpolation on a repeat would pin the playhead to that stale value,
     /// which is exactly what stopped the lyric cursor from advancing.
     last_reported_ms: i64,
+    last_updated_ticks: i64,
     start_ms: i64,
     pending_seek: Option<PendingSeek>,
     /// Artwork for the track it belongs to, so we only decode it once.
@@ -206,7 +285,8 @@ impl GsmtcSession {
             sessions_token: None,
             wake: None,
             anchor: None,
-            last_reported_ms: 0,
+            last_reported_ms: -1,
+            last_updated_ticks: 0,
             start_ms: 0,
             pending_seek: None,
             artwork_key: String::new(),
@@ -275,7 +355,7 @@ impl GsmtcSession {
         }
         let w = wake.clone();
         let timeline = TypedEventHandler::new(move |_, _| {
-            w.signal();
+            w.signal_timeline();
             Ok(())
         });
         if let Ok(token) = session.TimelinePropertiesChanged(&timeline) {
@@ -314,7 +394,8 @@ impl GsmtcSession {
                     self.session_id = id;
                     self.session = Some(session);
                     self.anchor = None;
-                    self.last_reported_ms = 0;
+                    self.last_reported_ms = -1;
+                    self.last_updated_ticks = 0;
                     self.start_ms = 0;
                     self.pending_seek = None;
                     self.artwork_key.clear();
@@ -332,7 +413,8 @@ impl GsmtcSession {
                     self.session = None;
                     self.session_id.clear();
                     self.anchor = None;
-                    self.last_reported_ms = 0;
+                    self.last_reported_ms = -1;
+                    self.last_updated_ticks = 0;
                     self.start_ms = 0;
                     self.pending_seek = None;
                     self.artwork_key.clear();
@@ -345,7 +427,7 @@ impl GsmtcSession {
             }
         }
 
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.clone() else {
             self.last = MediaSnapshot::default();
             return self.last.clone();
         };
@@ -402,56 +484,38 @@ impl GsmtcSession {
             }
         }
 
-        // --- timeline, with interpolation ------------------------------------
-        let mut reported_position = 0i64;
-        if let Ok(timeline) = session.GetTimelineProperties() {
-            let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-            let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
-            let pos_ticks = timeline.Position().map(|t| t.Duration).unwrap_or(0);
-            let (start_ms, duration_ms, pos_ms) =
-                normalize_timeline(start_ticks, end_ticks, pos_ticks);
-            self.start_ms = start_ms;
-            snapshot.duration_ms = duration_ms;
-            reported_position = pos_ms;
-        }
-        // Hold the optimistic seek anchor briefly until the player's timeline catches
-        // up, preventing an immediate pre-seek refresh from snapping the playhead back.
-        let now = Instant::now();
-        let hold_seek = match self.pending_seek {
-            Some(pending) => match should_hold_pending_seek(&pending, reported_position, now) {
-                SeekRefreshAction::Hold => true,
-                SeekRefreshAction::Confirm | SeekRefreshAction::Expire => {
-                    self.pending_seek = None;
-                    false
-                }
-            },
-            None => false,
-        };
-        if !hold_seek {
-            // Re-anchor only when Windows actually moved the playhead. A session
-            // repeats the same reported position for seconds at a time, and
-            // re-anchoring on every repeat would keep resetting the interpolated
-            // clock back to that stale value — the playhead would never advance.
-            if self.anchor.is_none() || reported_position != self.last_reported_ms {
-                self.anchor = Some((reported_position, now));
-            }
-            self.last_reported_ms = reported_position;
-        }
-        snapshot.position_ms = self.position_now();
-
-        // --- artwork, re-read only when the track changes ---------------------
+        // --- track identity check (before timeline anchoring!) ---------------
         let key = format!(
             "{}\u{1}{}\u{1}{}",
             snapshot.title, snapshot.artist, snapshot.album
         );
-        if key != self.artwork_key {
+        let track_changed = key != self.artwork_key;
+        if track_changed {
             self.artwork_key = key;
             self.artwork = None;
             self.artwork_attempts = 0;
             // Media apps publish the metadata before the artwork is readable, so
             // the first attempt usually fails. Give it a moment, then retry.
             self.artwork_next_try = Some(Instant::now() + ARTWORK_FIRST_DELAY);
+            self.pending_seek = None;
+            self.anchor = None;
+            self.last_reported_ms = -1;
+            self.last_updated_ticks = 0;
         }
+
+        // --- timeline, with LastUpdatedTime compensation & interpolation -----
+        let was_playing = self.last.has_session && self.last.status == PlaybackStatus::Playing;
+        let now_playing = snapshot.status == PlaybackStatus::Playing;
+        let (duration_ms, reported_position, updated_ticks) = self.read_timeline(&session);
+        snapshot.duration_ms = duration_ms;
+        snapshot.position_ms = self.apply_timeline_update(
+            duration_ms,
+            reported_position,
+            updated_ticks,
+            was_playing,
+            now_playing,
+            track_changed,
+        );
 
         let due = self
             .artwork_next_try
@@ -483,6 +547,113 @@ impl GsmtcSession {
 
         self.last = snapshot.clone();
         snapshot
+    }
+
+    /// Lightweight refresh that only re-reads `GetTimelineProperties()` on the
+    /// active session, avoiding full session enumeration and metadata queries on
+    /// high-frequency timeline events (e.g. QQ Music ~200ms ticks).
+    pub fn refresh_timeline_only(&mut self) -> Option<MediaSnapshot> {
+        if !self.last.has_session {
+            return None;
+        }
+        let session = self.session.clone()?;
+        let (duration_ms, reported_position, updated_ticks) = self.read_timeline(&session);
+        let playing = self.last.status == PlaybackStatus::Playing;
+        self.last.duration_ms = duration_ms;
+        self.last.position_ms = self.apply_timeline_update(
+            duration_ms,
+            reported_position,
+            updated_ticks,
+            playing,
+            playing,
+            false,
+        );
+        Some(self.last.clone())
+    }
+
+    pub fn has_pending_seek(&self) -> bool {
+        self.pending_seek.is_some()
+    }
+
+    fn read_timeline(&mut self, session: &Session) -> (i64, i64, i64) {
+        if let Ok(timeline) = session.GetTimelineProperties() {
+            let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+            let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
+            let pos_ticks = timeline.Position().map(|t| t.Duration).unwrap_or(0);
+            let updated_ticks = timeline
+                .LastUpdatedTime()
+                .map(|dt| dt.UniversalTime)
+                .unwrap_or(0);
+            let (start_ms, duration_ms, pos_ms) =
+                normalize_timeline(start_ticks, end_ticks, pos_ticks);
+            self.start_ms = start_ms;
+            (duration_ms, pos_ms, updated_ticks)
+        } else {
+            (self.last.duration_ms, self.last_reported_ms.max(0), 0)
+        }
+    }
+
+    fn apply_timeline_update(
+        &mut self,
+        duration_ms: i64,
+        reported_position: i64,
+        updated_ticks: i64,
+        was_playing: bool,
+        now_playing: bool,
+        track_changed: bool,
+    ) -> i64 {
+        let now = Instant::now();
+        let effective_pos = compensate_timeline_position(
+            reported_position,
+            updated_ticks,
+            now_windows_ticks(),
+            now_playing,
+            duration_ms,
+        );
+
+        let hold_seek = match self.pending_seek {
+            Some(pending) => match should_hold_pending_seek(&pending, reported_position, now) {
+                SeekRefreshAction::Hold => true,
+                SeekRefreshAction::Confirm | SeekRefreshAction::Expire => {
+                    self.pending_seek = None;
+                    false
+                }
+            },
+            None => false,
+        };
+
+        if !hold_seek {
+            let timeline_advanced = reported_position != self.last_reported_ms
+                || (updated_ticks > 0 && updated_ticks != self.last_updated_ticks);
+            if self.anchor.is_none() || track_changed || timeline_advanced {
+                self.anchor = Some((effective_pos, now));
+            } else if was_playing && !now_playing {
+                // Freeze at the interpolated pause moment instead of snapping back
+                // to the stale base timestamp.
+                let frozen = self
+                    .anchor
+                    .map(|(base, at)| {
+                        interpolate(base, at.elapsed().as_millis() as i64, true, duration_ms)
+                    })
+                    .unwrap_or(effective_pos);
+                self.anchor = Some((frozen, now));
+            } else if !was_playing && now_playing {
+                let resumed = self.anchor.map(|(base, _)| base).unwrap_or(effective_pos);
+                self.anchor = Some((resumed, now));
+            }
+            self.last_reported_ms = reported_position;
+            self.last_updated_ticks = updated_ticks;
+        }
+
+        match self.anchor {
+            Some((base, at)) => interpolate(
+                base,
+                at.elapsed().as_millis() as i64,
+                now_playing,
+                duration_ms,
+            ),
+            None => effective_pos,
+        }
     }
 
     /// Where playback is *right now*, interpolated from the last report.
@@ -935,6 +1106,62 @@ mod interpolation_tests {
         assert_eq!(
             should_hold_pending_seek(&pending, 41_600, t0 + Duration::from_millis(1_600)),
             SeekRefreshAction::Expire
+        );
+    }
+
+    #[test]
+    fn last_updated_time_compensation_advances_playing_but_not_paused() {
+        let base_ticks = 133_000_000_000_000_000i64;
+        // 1.5s elapsed since LastUpdatedTime while Playing -> advances by 1500ms.
+        let pos = super::compensate_timeline_position(
+            60_000,
+            base_ticks,
+            base_ticks + 1_500 * 10_000,
+            true,
+            180_000,
+        );
+        assert_eq!(pos, 61_500);
+
+        // Paused -> does not advance past reported position.
+        let paused = super::compensate_timeline_position(
+            60_000,
+            base_ticks,
+            base_ticks + 1_500 * 10_000,
+            false,
+            180_000,
+        );
+        assert_eq!(paused, 60_000);
+
+        // Clamped to track duration.
+        let clamped = super::compensate_timeline_position(
+            179_000,
+            base_ticks,
+            base_ticks + 5_000 * 10_000,
+            true,
+            180_000,
+        );
+        assert_eq!(clamped, 180_000);
+
+        // Uninitialized / absurdly stale LastUpdatedTime is ignored safely.
+        assert_eq!(
+            super::compensate_timeline_position(
+                60_000,
+                0,
+                base_ticks + 5_000 * 10_000,
+                true,
+                180_000,
+            ),
+            60_000
+        );
+        assert_eq!(
+            super::compensate_timeline_position(
+                60_000,
+                base_ticks,
+                base_ticks + 900_000 * 10_000,
+                true,
+                180_000,
+            ),
+            60_000
         );
     }
 }
