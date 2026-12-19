@@ -57,6 +57,7 @@ const TIMER_AIRPODS: usize = 17;
 const TIMER_NOTICE: usize = 18;
 const TIMER_SURFACE_SHRINK: usize = 19;
 const TIMER_IDLE_RELEASE: usize = 20;
+const TIMER_AUTO_COLLAPSE: usize = 21;
 
 const ANIMATE_MS: u32 = 12;
 const SAFETY_MS: u32 = 1500;
@@ -68,7 +69,17 @@ const AIRPODS_TICK_MS: u32 = 400;
 const NOTICE_TICK_MS: u32 = 250;
 const SURFACE_SHRINK_DELAY_MS: u32 = 2000;
 const IDLE_RELEASE_DELAY_MS: u32 = 3000;
+const AUTO_COLLAPSE_DELAY_MS: u32 = 900;
 const DT_SECS: f32 = 0.012;
+
+fn should_auto_collapse_on_pointer_leave(
+    visible: bool,
+    expanded: bool,
+    dragging_seek: bool,
+    pointer_inside: bool,
+) -> bool {
+    visible && expanded && !dragging_seek && !pointer_inside
+}
 
 fn should_auto_collapse_on_airpods_end(
     has_airpods: bool,
@@ -208,6 +219,7 @@ struct IslandPump {
     cursor_timer: bool,
     airpods_timer: bool,
     notice_timer: bool,
+    auto_collapse_timer: bool,
     airpods_auto_expanded: bool,
     notice_hover_expanded: bool,
     notice_detail_lines: usize,
@@ -337,6 +349,7 @@ impl IslandPump {
         self.expanded = true;
         self.airpods_auto_expanded = false;
         self.notice_hover_expanded = from_hover;
+        self.cancel_auto_collapse();
         self.promote_expanded_surface();
         if !from_hover {
             self.set_noactivate(false);
@@ -379,6 +392,7 @@ impl IslandPump {
         self.notice_hover_expanded = false;
         self.dragging_seek = false;
         self.hover = None;
+        self.cancel_auto_collapse();
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -492,6 +506,7 @@ impl IslandPump {
     }
 
     fn release_hidden_surface(&mut self) {
+        self.cancel_auto_collapse();
         unsafe {
             KillTimer(Some(self.hwnd), TIMER_IDLE_RELEASE).ok();
             KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok();
@@ -522,6 +537,7 @@ impl IslandPump {
                 self.enter_started_at = None;
                 self.dragging_seek = false;
                 self.hover = None;
+                self.cancel_auto_collapse();
                 self.set_noactivate(true);
                 self.sync_outside_hook();
                 unsafe {
@@ -738,6 +754,7 @@ impl IslandPump {
                 self.pill_width = self.target_pill_width;
                 self.expanded = true;
                 self.airpods_auto_expanded = !was_expanded;
+                self.cancel_auto_collapse();
                 self.set_noactivate(false);
                 self.sync_outside_hook();
                 self.sync_progress_timer();
@@ -758,6 +775,7 @@ impl IslandPump {
             self.expanded = false;
             self.airpods_auto_expanded = false;
             self.hover = None;
+            self.cancel_auto_collapse();
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -869,6 +887,41 @@ impl IslandPump {
 
     fn sync_progress_timer(&mut self) {
         self.sync_tick_timer();
+    }
+
+    fn schedule_auto_collapse(&mut self) {
+        if !self.visible || !self.expanded || self.dragging_seek || self.auto_collapse_timer {
+            return;
+        }
+        self.auto_collapse_timer = true;
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_AUTO_COLLAPSE,
+                AUTO_COLLAPSE_DELAY_MS,
+                None,
+            );
+        }
+    }
+
+    fn cancel_auto_collapse(&mut self) {
+        if self.auto_collapse_timer {
+            self.auto_collapse_timer = false;
+            unsafe { KillTimer(Some(self.hwnd), TIMER_AUTO_COLLAPSE).ok() };
+        }
+    }
+
+    fn sync_auto_collapse(&mut self, pointer_inside: bool) {
+        if should_auto_collapse_on_pointer_leave(
+            self.visible,
+            self.expanded,
+            self.dragging_seek,
+            pointer_inside,
+        ) {
+            self.schedule_auto_collapse();
+        } else {
+            self.cancel_auto_collapse();
+        }
     }
 
     fn kick_animation(&mut self) -> bool {
@@ -1206,6 +1259,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         cursor_timer: false,
         airpods_timer: false,
         notice_timer: false,
+        auto_collapse_timer: false,
         airpods_auto_expanded: false,
         notice_hover_expanded: false,
         notice_detail_lines: 0,
@@ -1265,6 +1319,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         KillTimer(Some(hwnd), TIMER_NOTICE).ok();
         KillTimer(Some(hwnd), TIMER_SURFACE_SHRINK).ok();
         KillTimer(Some(hwnd), TIMER_IDLE_RELEASE).ok();
+        KillTimer(Some(hwnd), TIMER_AUTO_COLLAPSE).ok();
     }
     ISLAND_PUMP.with(|slot| {
         if let Some(p) = slot.borrow_mut().as_mut() {
@@ -1568,6 +1623,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 };
                 let state = pump.shared.snapshot();
                 if pump.dragging_seek {
+                    pump.cancel_auto_collapse();
                     pump.seek_from_local_x(lx, &state);
                     pump.draw();
                     return;
@@ -1584,23 +1640,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         pump.expand_from_notice_hover();
                         return;
                     }
-                    if pump.notice_hover_expanded && hit.is_none() && pump.card_t > 0.90 {
-                        pump.collapse();
-                        return;
-                    }
                     pump.sync_notice_pause();
                     pump.draw();
                 }
+                pump.sync_auto_collapse(hit.is_some());
             });
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             with_pump(|pump| {
                 pump.tracking_leave = false;
-                if pump.notice_hover_expanded && !pump.dragging_seek {
-                    pump.collapse();
-                    return;
-                }
+                pump.sync_auto_collapse(false);
                 if pump.hover.take().is_some() && !pump.dragging_seek {
                     pump.sync_notice_pause();
                     let moved = pump.sync_state();
@@ -1648,6 +1698,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if state.media.duration_ms > 0 && state.media.can_seek {
                             pump.airpods_auto_expanded = false;
                             pump.dragging_seek = true;
+                            pump.cancel_auto_collapse();
                             pump.sync_progress_timer();
                             need_capture = true;
                             let _ = pump.seek_from_local_x(lx, &state);
@@ -1695,6 +1746,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             .clamp(0, state.media.duration_ms.max(0))
                     });
                 pump.optimistic_seek = Some((target_ms, Instant::now()));
+                let pointer_inside = local_cursor(pump)
+                    .is_some_and(|(lx, ly)| pump.hit_test(lx, ly, &state).is_some());
+                pump.sync_auto_collapse(pointer_inside);
                 pump.sync_progress_timer();
                 pump.draw();
                 Some(WidgetAction::Seek(target_ms))
@@ -1714,6 +1768,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_pump(|pump| {
                 if pump.dragging_seek {
                     pump.dragging_seek = false;
+                    let state = pump.shared.snapshot();
+                    let pointer_inside = local_cursor(pump)
+                        .is_some_and(|(lx, ly)| pump.hit_test(lx, ly, &state).is_some());
+                    pump.sync_auto_collapse(pointer_inside);
                     pump.sync_progress_timer();
                     pump.draw();
                 }
@@ -2023,6 +2081,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 TIMER_IDLE_RELEASE => {
                     with_pump(|pump| pump.release_hidden_surface());
                 }
+                TIMER_AUTO_COLLAPSE => {
+                    unsafe { KillTimer(Some(hwnd), TIMER_AUTO_COLLAPSE).ok() };
+                    with_pump(|pump| {
+                        pump.auto_collapse_timer = false;
+                        let state = pump.shared.snapshot();
+                        let pointer_inside = local_cursor(pump)
+                            .is_some_and(|(lx, ly)| pump.hit_test(lx, ly, &state).is_some());
+                        if should_auto_collapse_on_pointer_leave(
+                            pump.visible,
+                            pump.expanded,
+                            pump.dragging_seek,
+                            pointer_inside,
+                        ) {
+                            pump.collapse();
+                        }
+                    });
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2065,6 +2140,25 @@ mod tests {
         // AirPods solo banner -> collapses when popup ends even if not tracked via flag.
         assert!(should_auto_collapse_on_airpods_end(
             false, true, false, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn pointer_leave_auto_collapse_respects_visibility_drag_and_hover() {
+        assert!(should_auto_collapse_on_pointer_leave(
+            true, true, false, false
+        ));
+        assert!(!should_auto_collapse_on_pointer_leave(
+            true, true, false, true
+        ));
+        assert!(!should_auto_collapse_on_pointer_leave(
+            true, true, true, false
+        ));
+        assert!(!should_auto_collapse_on_pointer_leave(
+            true, false, false, false
+        ));
+        assert!(!should_auto_collapse_on_pointer_leave(
+            false, true, false, false
         ));
     }
 }

@@ -1239,7 +1239,11 @@ impl Painter {
         } else {
             ["左耳", "右耳", "充电盒"]
         };
-        let pods = [snap.left, snap.right, snap.case];
+        let pods = if snap.is_active() {
+            [snap.left, snap.right, snap.case]
+        } else {
+            [Default::default(); 3]
+        };
         for i in 0..3 {
             let Some(cell) = ap.meters[i] else {
                 continue;

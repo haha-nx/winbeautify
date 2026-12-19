@@ -30,6 +30,7 @@ use crate::bluetooth::{
 };
 
 const BLE_STALE_MS: u64 = 12_000;
+const DISCONNECT_BLE_SUPPRESS_MS: u64 = 15_000;
 
 /// Immediate synchronous response when requesting a headset connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +59,35 @@ struct AirPodsTracker {
     last_lid_count: Option<u8>,
     ignored_lid_count: Option<u8>,
     ignore_until_gap: bool,
+    suppress_ble_while_disconnected: bool,
+    suppress_ble_until_ms: u64,
     popup_seq: u64,
 }
 
 impl AirPodsTracker {
+    fn clear_telemetry(&mut self) {
+        self.snapshot.ble_visible = false;
+        self.snapshot.lid_open = false;
+        self.snapshot.popup_until_ms = 0;
+        self.snapshot.rssi = 0;
+        self.snapshot.left = AirPodsPodState::default();
+        self.snapshot.right = AirPodsPodState::default();
+        self.snapshot.case = AirPodsPodState::default();
+    }
+
+    fn mark_disconnected(&mut self, now_ms: u64) {
+        self.snapshot.connected = false;
+        self.snapshot.connecting = false;
+        self.snapshot.is_default_audio = false;
+        self.snapshot.audio_endpoint_id = None;
+        self.clear_telemetry();
+        self.ignore_until_gap = true;
+        self.ignored_lid_count = self.last_lid_count;
+        self.suppress_ble_while_disconnected = true;
+        self.suppress_ble_until_ms = now_ms.saturating_add(DISCONNECT_BLE_SUPPRESS_MS);
+        self.snapshot.updated_at_ms = now_ms;
+    }
+
     fn trigger_popup(&mut self, cfg: &Config, now_ms: u64) {
         if !cfg.airpods.lid_open_popup {
             return;
@@ -88,6 +114,27 @@ impl AirPodsTracker {
             return false;
         }
 
+        let lid_count_changed = self
+            .last_lid_count
+            .is_some_and(|prev_c| prev_c != pkt.lid_open_count);
+        let gap_since_last =
+            self.last_ble_ms == 0 || now_ms.saturating_sub(self.last_ble_ms) > 8_000;
+        let fresh_lid_flip =
+            lid_count_changed && Some(pkt.lid_open_count) != self.ignored_lid_count;
+
+        if !self.snapshot.connected && self.suppress_ble_while_disconnected {
+            let timed_out = now_ms >= self.suppress_ble_until_ms && gap_since_last;
+            if !fresh_lid_flip && !timed_out {
+                // Keep last_ble_ms fresh so continuous stale beacons from a just-disconnected
+                // headset never reopen ble_visible or repopulate battery values.
+                self.last_ble_ms = now_ms;
+                self.last_lid_count = Some(pkt.lid_open_count);
+                return false;
+            }
+            self.suppress_ble_while_disconnected = false;
+            self.suppress_ble_until_ms = 0;
+        }
+
         let prev_model = self.snapshot.model;
         let prev_name = self.snapshot.device_name.clone();
         let prev_paired = self.snapshot.paired;
@@ -99,11 +146,6 @@ impl AirPodsTracker {
         let prev_case = self.snapshot.case;
 
         let was_visible = self.snapshot.ble_visible;
-        let lid_count_changed = self
-            .last_lid_count
-            .is_some_and(|prev_c| prev_c != pkt.lid_open_count);
-        let gap_since_last =
-            self.last_ble_ms == 0 || now_ms.saturating_sub(self.last_ble_ms) > 8_000;
 
         self.last_ble_ms = now_ms;
         self.last_lid_count = Some(pkt.lid_open_count);
@@ -198,6 +240,8 @@ impl AirPodsTracker {
         self.snapshot.connected = connected;
         if connected {
             self.snapshot.connecting = false;
+            self.suppress_ble_while_disconnected = false;
+            self.suppress_ble_until_ms = 0;
         }
         self.snapshot.paired = paired;
         self.snapshot.audio_endpoint_id = endpoint_id.clone();
@@ -209,17 +253,21 @@ impl AirPodsTracker {
             if cfg.airpods.auto_switch_audio && !is_default {
                 effects.auto_switch_endpoint = endpoint_id;
             }
+        } else if was_connected && !connected {
+            self.mark_disconnected(now_ms);
         }
 
         // Expire stale BLE advertisements if not seen recently.
         if self.snapshot.ble_visible && now_ms.saturating_sub(self.last_ble_ms) > BLE_STALE_MS {
-            self.snapshot.ble_visible = false;
-            self.snapshot.lid_open = false;
             if !self.snapshot.connected {
-                self.snapshot.left = AirPodsPodState::default();
-                self.snapshot.right = AirPodsPodState::default();
-                self.snapshot.case = AirPodsPodState::default();
+                self.clear_telemetry();
+            } else {
+                self.snapshot.ble_visible = false;
+                self.snapshot.lid_open = false;
             }
+        }
+        if !self.snapshot.connected && !self.snapshot.ble_visible {
+            self.clear_telemetry();
         }
         if self.snapshot.popup_until_ms != 0 && now_ms >= self.snapshot.popup_until_ms {
             self.snapshot.lid_open = false;
@@ -241,7 +289,35 @@ struct Shared {
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
     wake_gen: std::sync::atomic::AtomicU64,
+    disconnecting: AtomicBool,
     stop: AtomicBool,
+}
+
+struct ComMtaGuard {
+    com_ok: bool,
+    mta_cookie: Option<windows::Win32::System::Com::CO_MTA_USAGE_COOKIE>,
+}
+
+impl ComMtaGuard {
+    fn new() -> Self {
+        Self {
+            com_ok: unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+            mta_cookie: unsafe { CoIncrementMTAUsage() }.ok(),
+        }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if let Some(cookie) = self.mta_cookie.take() {
+            unsafe {
+                let _ = CoDecrementMTAUsage(cookie);
+            }
+        }
+        if self.com_ok {
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 impl Shared {
@@ -319,6 +395,7 @@ impl AirPodsModule {
                 wake_lock: Mutex::new(()),
                 wake_cv: Condvar::new(),
                 wake_gen: std::sync::atomic::AtomicU64::new(0),
+                disconnecting: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
             }),
             worker: Mutex::new(None),
@@ -338,10 +415,17 @@ impl AirPodsModule {
             .or_else(|| find_airpods_audio_endpoint(Some(snap.display_name())).0)
             .ok_or_else(|| "未找到已连接的 AirPods 音频播放设备".to_string())?;
         let outcome = set_default_device(Flow::Render, &endpoint_id)?;
+        {
+            let mut tr = self.shared.tracker.lock();
+            tr.snapshot.audio_endpoint_id = Some(endpoint_id);
+            tr.snapshot.is_default_audio = true;
+            tr.snapshot.updated_at_ms = beautify_core::now_millis().max(0) as u64;
+        }
+        self.shared.publish_if_changed(true);
         if let Some(bus) = self.shared.bus.read().as_ref() {
             bus.publish(&Event::AudioDeviceChanged);
         }
-        self.shared.refresh_classic();
+        self.shared.wake();
         Ok(outcome.name)
     }
 
@@ -351,6 +435,9 @@ impl AirPodsModule {
         &self,
         on_done: impl FnOnce(Result<String, String>) + Send + 'static,
     ) -> Result<ConnectOutcome, String> {
+        if self.shared.disconnecting.load(Ordering::Acquire) {
+            return Err("正在断开蓝牙连接，请稍候".to_string());
+        }
         let snap = self.snapshot();
         if snap.connected {
             let switched = self.switch_audio_to_airpods()?;
@@ -450,15 +537,65 @@ impl AirPodsModule {
         Ok(ConnectOutcome::Connecting(snap.display_name().to_string()))
     }
 
-    /// Disconnect active Classic Bluetooth audio connection cleanly.
-    pub fn disconnect_airpods(&self) -> Result<(), String> {
+    /// Disconnect active Classic Bluetooth audio connection asynchronously without blocking UI.
+    ///
+    /// Returns `Ok(true)` when a disconnect worker was started, or `Ok(false)` if one is already running.
+    pub fn disconnect_airpods(
+        &self,
+        on_done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) -> Result<bool, String> {
+        if self
+            .shared
+            .disconnecting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
+        }
+
         let (name, addr) = {
             let tr = self.shared.tracker.lock();
             (tr.snapshot.display_name().to_string(), tr.classic_address)
         };
-        disconnect_classic_airpods(Some(&name), addr)?;
-        self.shared.refresh_classic();
-        Ok(())
+        let shared = Arc::clone(&self.shared);
+        let spawn_res = std::thread::Builder::new()
+            .name("wb-airpods-disconnect".into())
+            .spawn(move || {
+                struct ResetGuard(Arc<Shared>);
+                impl Drop for ResetGuard {
+                    fn drop(&mut self) {
+                        self.0.disconnecting.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetGuard(Arc::clone(&shared));
+                let _com = ComMtaGuard::new();
+
+                let res = disconnect_classic_airpods(Some(&name), addr);
+                if res.is_ok() {
+                    let now_ms = beautify_core::now_millis().max(0) as u64;
+                    {
+                        let mut tr = shared.tracker.lock();
+                        tr.mark_disconnected(now_ms);
+                    }
+                    if let Some(target_addr) = addr {
+                        let mut cache = shared.classic_cache.write();
+                        for dev in cache.iter_mut() {
+                            if dev.address == target_addr {
+                                dev.connected = false;
+                            }
+                        }
+                    }
+                    shared.publish_if_changed(true);
+                } else {
+                    shared.refresh_classic();
+                }
+                on_done(res);
+            });
+        if let Err(err) = spawn_res {
+            self.shared.disconnecting.store(false, Ordering::Release);
+            return Err(format!("启动断开线程失败：{err}"));
+        }
+        Ok(true)
     }
 
     /// Ignore / dismiss transient lid-open banner until the case closes and re-opens.
@@ -515,27 +652,7 @@ impl Module for AirPodsModule {
             Some(fault_bus),
             Default::default(),
             move || {
-                struct ComMtaGuard {
-                    com_ok: bool,
-                    mta_cookie: Option<windows::Win32::System::Com::CO_MTA_USAGE_COOKIE>,
-                }
-                impl Drop for ComMtaGuard {
-                    fn drop(&mut self) {
-                        if let Some(cookie) = self.mta_cookie.take() {
-                            unsafe {
-                                let _ = CoDecrementMTAUsage(cookie);
-                            }
-                        }
-                        if self.com_ok {
-                            unsafe { CoUninitialize() };
-                        }
-                    }
-                }
-
-                let _com = ComMtaGuard {
-                    com_ok: unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
-                    mta_cookie: unsafe { CoIncrementMTAUsage() }.ok(),
-                };
+                let _com = ComMtaGuard::new();
 
                 let ble_shared = Arc::clone(&shared);
                 let ble_cb: Arc<dyn Fn(u64, BleContinuityPacket) + Send + Sync> =
@@ -734,5 +851,88 @@ mod tests {
         }];
         let fx = tr.apply_classic_and_audio(&classic, (Some("ep-1".into()), false), &cfg, 5_000);
         assert_eq!(fx.auto_switch_endpoint.as_deref(), Some("ep-1"));
+    }
+
+    #[test]
+    fn tracker_clears_battery_and_suppresses_stale_ble_on_disconnect() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        let connected = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods Pro".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: true,
+            paired: true,
+        }];
+        let disconnected = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods Pro".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: false,
+            paired: true,
+        }];
+
+        tr.apply_classic_and_audio(&connected, (Some("ep-1".into()), true), &cfg, 1_000);
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 3), -68, &connected, &cfg, 1_500));
+        assert_eq!(tr.snapshot.left.battery, Some(80));
+        assert_eq!(tr.snapshot.right.battery, Some(90));
+        assert_eq!(tr.snapshot.case.battery, Some(70));
+
+        // Transition to disconnected clears all live telemetry immediately.
+        let fx = tr.apply_classic_and_audio(&disconnected, (None, false), &cfg, 2_000);
+        assert!(fx.snapshot_changed);
+        assert!(!tr.snapshot.connected);
+        assert!(!tr.snapshot.ble_visible);
+        assert_eq!(tr.snapshot.left.battery, None);
+        assert_eq!(tr.snapshot.right.battery, None);
+        assert_eq!(tr.snapshot.case.battery, None);
+        assert_eq!(tr.snapshot.rssi, 0);
+
+        // Continuous stale BLE beacons with the same lid count stay suppressed even past 15s.
+        for t in [3_000, 7_000, 11_000, 15_000, 18_000] {
+            assert!(
+                !tr.apply_ble(sample_ble(80, 90, 70, 3), -68, &disconnected, &cfg, t),
+                "continuous stale beacon at t={t} must remain suppressed"
+            );
+        }
+        assert!(!tr.snapshot.ble_visible);
+        assert_eq!(tr.snapshot.left.battery, None);
+
+        // A real lid-open counter increment re-enables the popup and fresh battery telemetry.
+        assert!(tr.apply_ble(sample_ble(80, 90, 60, 4), -68, &disconnected, &cfg, 19_000));
+        assert!(tr.snapshot.ble_visible);
+        assert_eq!(tr.snapshot.case.battery, Some(60));
+    }
+
+    #[test]
+    fn tracker_clears_leftover_batteries_when_disconnected_without_ble() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        tr.snapshot.paired = true;
+        tr.snapshot.left = AirPodsPodState {
+            battery: Some(50),
+            charging: false,
+        };
+        tr.snapshot.right = AirPodsPodState {
+            battery: Some(60),
+            charging: false,
+        };
+        tr.snapshot.case = AirPodsPodState {
+            battery: Some(70),
+            charging: true,
+        };
+
+        let disconnected = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: false,
+            paired: true,
+        }];
+        let fx = tr.apply_classic_and_audio(&disconnected, (None, false), &cfg, 10_000);
+        assert!(fx.snapshot_changed);
+        assert_eq!(tr.snapshot.left.battery, None);
+        assert_eq!(tr.snapshot.right.battery, None);
+        assert_eq!(tr.snapshot.case.battery, None);
     }
 }

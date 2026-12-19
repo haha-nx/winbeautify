@@ -121,7 +121,8 @@ pub fn decode_apple_manufacturer_data(data: &[u8], rssi: i16) -> Option<BleConti
 }
 
 fn decode_proximity_pairing(msg: &[u8], rssi: i16) -> Option<BleContinuityPacket> {
-    if msg.len() < 27 || msg[0] != CONTINUITY_PROXIMITY_PAIRING {
+    // Only decode Paired/Status subtype (`msg[2] == 0x01`); pairing-mode (`0x00`) uses a different byte layout.
+    if msg.len() < 27 || msg[0] != CONTINUITY_PROXIMITY_PAIRING || msg[2] != 0x01 {
         return None;
     }
     let model_id = u16::from_be_bytes([msg[3], msg[4]]);
@@ -286,5 +287,12 @@ mod tests {
         assert_eq!(decoded.left.battery, None);
         assert_eq!(decoded.right.battery, Some(0));
         assert_eq!(decoded.case.battery, Some(0));
+    }
+
+    #[test]
+    fn rejects_pairing_mode_subtype_with_incompatible_layout() {
+        let mut pkt = sample_packet(0x14, 0x20, 0x25, 0x88, 0x0A, 0x03);
+        pkt[2] = 0x00;
+        assert!(decode_apple_manufacturer_data(&pkt, -55).is_none());
     }
 }

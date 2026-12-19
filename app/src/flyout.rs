@@ -86,11 +86,23 @@ pub fn connect_airpods(app: &AppContext) {
 
 pub fn disconnect_airpods(app: &AppContext) {
     let state = app.state();
-    match state.airpods.disconnect_airpods() {
-        Ok(()) => {
-            state.notify("AirPods", "已断开蓝牙音频连接");
+    let dispatch_ctx = app.clone();
+    match state.airpods.disconnect_airpods(move |result| {
+        dispatch_ctx.dispatch(move |c| {
+            match result {
+                Ok(()) => c.state().notify("AirPods", "已断开蓝牙音频连接"),
+                Err(err) => c.state().notify("AirPods 断开提示", &err),
+            }
+            refresh(c);
+            crate::settings::refresh(c);
+        });
+    }) {
+        Ok(true) => {
+            state.notify("正在断开 AirPods", "正在断开蓝牙音频连接…");
             refresh(app);
-            crate::settings::refresh(app);
+        }
+        Ok(false) => {
+            state.notify("AirPods", "正在断开中，请稍候…");
         }
         Err(err) => state.notify("AirPods 断开提示", &err),
     }
