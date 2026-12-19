@@ -91,7 +91,10 @@ fn main() {
 
     let config_path = paths::config_path();
     if let Err(e) = paths::ensure_dirs() {
-        eprintln!("{APP_NAME}: cannot create {}: {e}", paths::data_dir().display());
+        eprintln!(
+            "{APP_NAME}: cannot create {}: {e}",
+            paths::data_dir().display()
+        );
     }
 
     let manager = Arc::new(ConfigManager::new(config_path));
@@ -125,7 +128,7 @@ fn main() {
 
         beautify_snip::on_pins_changed({
             let ctx = ready_ctx.clone();
-            move || ctx.dispatch(|c| flyout::refresh(c))
+            move || ctx.dispatch(flyout::refresh)
         });
 
         if let Err(e) = tray::install(ready_ctx) {
@@ -148,7 +151,8 @@ fn main() {
         }
 
         let launch_args: Vec<String> = std::env::args().collect();
-        if should_open_settings_on_start(manager.read(|c| c.general.start_minimized), &launch_args) {
+        if should_open_settings_on_start(manager.read(|c| c.general.start_minimized), &launch_args)
+        {
             settings::open(ready_ctx);
         }
     });
@@ -317,7 +321,7 @@ fn bridge_events(ctx: &AppContext) {
                 tracing::error!(module, "showing fault toast: {message}");
                 state
                     .toast
-                    .show(&format!("模块 {module} 异常已暂停"), &message);
+                    .show(&format!("模块 {module} 异常已暂停"), message);
             }
             Event::AirPodsChanged(_) => {
                 flyout::refresh(&handle);

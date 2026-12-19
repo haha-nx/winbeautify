@@ -25,9 +25,8 @@ use crate::state::AppState;
 pub fn open(app: &AppContext) {
     let state = app.state();
     let mut window = state.settings_window.lock();
-    let window = window.get_or_insert_with(|| {
-        SettingsWindow::new(Arc::new(SettingsHost { app: app.clone() }))
-    });
+    let window = window
+        .get_or_insert_with(|| SettingsWindow::new(Arc::new(SettingsHost { app: app.clone() })));
     window.open();
 }
 
@@ -120,8 +119,7 @@ impl Host for SettingsHost {
     fn update_preview_for(&self, config: Config, path: &str) -> Config {
         let state = self.state();
         let preview_lyric_width = path == "widget.lyric_max_width";
-        let preview_flyout_size =
-            path == "widget.flyout_width" || path == "widget.flyout_height";
+        let preview_flyout_size = path == "widget.flyout_width" || path == "widget.flyout_height";
         state.widget.set_lyric_width_preview(preview_lyric_width);
         let applied = self.update_preview(config);
         if preview_flyout_size {
@@ -161,17 +159,32 @@ impl Host for SettingsHost {
             }
         }
 
-        let (version_summary, update_available) =
-            state.update_status.read().version_summary(env!("CARGO_PKG_VERSION"));
+        let (version_summary, update_available) = state
+            .update_status
+            .read()
+            .version_summary(env!("CARGO_PKG_VERSION"));
         status.update_available = update_available;
         status.set_info(InfoKey::Version, version_summary);
-        status.set_info(InfoKey::ConfigPath, state.config.path().display().to_string());
-        status.set_info(InfoKey::DataDir, beautify_core::paths::data_dir().display().to_string());
-        status.set_info(InfoKey::LogsDir, beautify_core::paths::logs_dir().display().to_string());
+        status.set_info(
+            InfoKey::ConfigPath,
+            state.config.path().display().to_string(),
+        );
+        status.set_info(
+            InfoKey::DataDir,
+            beautify_core::paths::data_dir().display().to_string(),
+        );
+        status.set_info(
+            InfoKey::LogsDir,
+            beautify_core::paths::logs_dir().display().to_string(),
+        );
 
         let ap = state.airpods.snapshot();
         let ap_summary = if ap.is_active() {
-            let conn = if ap.connected { "已连接" } else { "BLE 附近" };
+            let conn = if ap.connected {
+                "已连接"
+            } else {
+                "BLE 附近"
+            };
             format!("{} · {conn} · {}", ap.display_name(), ap.compact_label())
         } else {
             "未检测到活跃耳机（BLE 监听中）".to_string()
@@ -181,7 +194,11 @@ impl Host for SettingsHost {
         let last = state.last_action.read().clone();
         status.set_info(
             InfoKey::LastAction,
-            if last.is_empty() { "还没有执行过操作".to_string() } else { last },
+            if last.is_empty() {
+                "还没有执行过操作".to_string()
+            } else {
+                last
+            },
         );
         status
     }
@@ -189,11 +206,9 @@ impl Host for SettingsHost {
     fn action(&self, action: ActionId) {
         let state = self.state();
         match action {
-            ActionId::TestLyricProvider => {
-                match test_lyric_provider_impl(state) {
-                    Ok(message) | Err(message) => self.note(message),
-                }
-            }
+            ActionId::TestLyricProvider => match test_lyric_provider_impl(state) {
+                Ok(message) | Err(message) => self.note(message),
+            },
             ActionId::OpenLyricsDir => self.note(reveal(&beautify_core::paths::lyrics_dir())),
             ActionId::OpenDataDir => self.note(reveal(&beautify_core::paths::data_dir())),
             ActionId::OpenLogsDir => self.note(reveal(&beautify_core::paths::logs_dir())),
@@ -249,24 +264,18 @@ impl Host for SettingsHost {
                 beautify_snip::close_all_pins();
                 self.note("已关闭全部贴图");
             }
-            ActionId::InstallAgentHooks => {
-                match beautify_agent::hooks::install_for_current_exe() {
-                    Ok(report) => self.note(&report.summary(true)),
-                    Err(err) => self.note(&format!("配置钩子失败：{err}")),
-                }
-            }
-            ActionId::RemoveAgentHooks => {
-                match beautify_agent::hooks::remove_for_current_user() {
-                    Ok(report) => self.note(&report.summary(false)),
-                    Err(err) => self.note(&format!("清理钩子失败：{err}")),
-                }
-            }
-            ActionId::AirPodsSwitchAudio => {
-                match state.airpods.switch_audio_to_airpods() {
-                    Ok(name) => self.note(format!("已切换输出至：{name}")),
-                    Err(err) => self.note(err),
-                }
-            }
+            ActionId::InstallAgentHooks => match beautify_agent::hooks::install_for_current_exe() {
+                Ok(report) => self.note(report.summary(true)),
+                Err(err) => self.note(format!("配置钩子失败：{err}")),
+            },
+            ActionId::RemoveAgentHooks => match beautify_agent::hooks::remove_for_current_user() {
+                Ok(report) => self.note(report.summary(false)),
+                Err(err) => self.note(format!("清理钩子失败：{err}")),
+            },
+            ActionId::AirPodsSwitchAudio => match state.airpods.switch_audio_to_airpods() {
+                Ok(name) => self.note(format!("已切换输出至：{name}")),
+                Err(err) => self.note(err),
+            },
             ActionId::CheckUpdate => {
                 crate::update::check_manual(&self.app);
                 self.note("正在检查版本更新");

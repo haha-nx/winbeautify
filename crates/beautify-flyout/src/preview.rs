@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
@@ -290,13 +292,18 @@ fn render_and_present(
         cached.target.FillRoundedRectangle(&shape, &cached.brush);
         if spec.border.a > 0.0 {
             canvas::set_brush(&cached.brush, spec.border);
-            cached.target.DrawRoundedRectangle(&shape, &cached.brush, 1.0, None);
+            cached
+                .target
+                .DrawRoundedRectangle(&shape, &cached.brush, 1.0, None);
         }
         cached.target.EndDraw(None, None)?;
     }
 
-    let lock: IWICBitmapLock =
-        unsafe { cached.bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)? };
+    let lock: IWICBitmapLock = unsafe {
+        cached
+            .bitmap
+            .Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)?
+    };
     let stride = unsafe { lock.GetStride()? } as usize;
     let mut ptr = std::ptr::null_mut();
     let mut len = 0u32;
@@ -328,7 +335,8 @@ fn run_thread(
         RegisterClassExW(&class);
     }
 
-    let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+    let ex_style =
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -409,8 +417,7 @@ mod tests {
     fn flyout_preview_overlay_renders_translucent_rounded_pixels() {
         let _com = ComGuard::init_sta();
         let d2d: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .expect("d2d");
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.expect("d2d");
         let wic = beautify_ui::images::create_wic_factory().expect("wic");
 
         let spec = PreviewSpec {
@@ -432,8 +439,12 @@ mod tests {
             entry.target.FillRoundedRectangle(&shape, &entry.brush);
             entry.target.EndDraw(None, None).expect("end draw");
         }
-        let lock: IWICBitmapLock =
-            unsafe { entry.bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32) }.expect("lock");
+        let lock: IWICBitmapLock = unsafe {
+            entry
+                .bitmap
+                .Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)
+        }
+        .expect("lock");
         let stride = unsafe { lock.GetStride() }.expect("stride") as usize;
         let mut ptr = std::ptr::null_mut();
         let mut len = 0u32;

@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
@@ -43,14 +45,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, IsWindowVisible,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::layout::{self, AirPodsControl, FooterAction, Hit, Metrics, RowTarget, Scene, Segment};
@@ -124,15 +126,7 @@ impl FlyoutWindow {
     pub fn show(&self, x: i32, y: i32, width: i32, height: i32) {
         if let Some(hwnd) = self.handle() {
             unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOZORDER,
-                );
+                let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = PostMessageW(Some(hwnd), WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
@@ -194,15 +188,7 @@ impl FlyoutWindow {
     pub fn reposition(&self, x: i32, y: i32, width: i32, height: i32) {
         if let Some(hwnd) = self.handle() {
             unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOZORDER,
-                );
+                let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER);
                 let _ = PostMessageW(Some(hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
             }
         }
@@ -356,7 +342,11 @@ impl Panel {
                 self.stats,
                 &|text, width, px, max_lines| self.text_height(text, width, px, max_lines),
             )
-            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1, self.enabled_tabs.2)
+            .with_enabled_tabs(
+                self.enabled_tabs.0,
+                self.enabled_tabs.1,
+                self.enabled_tabs.2,
+            )
             .with_airpods(&self.airpods),
             self.scroll,
         );
@@ -382,7 +372,11 @@ impl Panel {
                 self.stats,
                 &|text, width, px, max_lines| self.text_height(text, width, px, max_lines),
             )
-            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1, self.enabled_tabs.2)
+            .with_enabled_tabs(
+                self.enabled_tabs.0,
+                self.enabled_tabs.1,
+                self.enabled_tabs.2,
+            )
             .with_airpods(&self.airpods),
             self.scroll,
         );
@@ -753,7 +747,12 @@ impl Panel {
         self.stop_scroll();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            SetTimer(Some(self.hwnd), IDLE_RELEASE_TIMER_ID, IDLE_RELEASE_DELAY_MS, None);
+            SetTimer(
+                Some(self.hwnd),
+                IDLE_RELEASE_TIMER_ID,
+                IDLE_RELEASE_DELAY_MS,
+                None,
+            );
         }
         self.host.dismissed();
     }
@@ -1148,7 +1147,8 @@ impl Panel {
         }
         let len = self.interaction.editing_text.chars().count();
         self.editing_cursor = self.editing_cursor.min(len);
-        let byte_pos = Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor);
+        let byte_pos =
+            Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor);
         self.interaction.editing_text.insert_str(byte_pos, added);
         self.editing_cursor += added.chars().count();
         self.sync_edited_text();
@@ -1165,7 +1165,8 @@ impl Panel {
         let len = self.interaction.editing_text.chars().count();
         self.editing_cursor = self.editing_cursor.min(len);
         if self.editing_cursor > 0 {
-            let remove_at = Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor - 1);
+            let remove_at =
+                Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor - 1);
             self.interaction.editing_text.remove(remove_at);
             self.editing_cursor -= 1;
         }
@@ -1183,7 +1184,8 @@ impl Panel {
         let len = self.interaction.editing_text.chars().count();
         self.editing_cursor = self.editing_cursor.min(len);
         if self.editing_cursor < len {
-            let remove_at = Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor);
+            let remove_at =
+                Self::byte_index_at_char(&self.interaction.editing_text, self.editing_cursor);
             self.interaction.editing_text.remove(remove_at);
             self.sync_edited_text();
         }

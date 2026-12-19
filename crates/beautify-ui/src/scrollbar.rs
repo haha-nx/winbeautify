@@ -424,10 +424,12 @@ mod tests {
 
     #[test]
     fn a_glide_decays_to_a_stop() {
-        let mut drag = ScrollDrag::default();
-        drag.gliding = true;
-        drag.velocity = 300.0;
-        drag.last_tick = Some(Instant::now());
+        let mut drag = ScrollDrag {
+            gliding: true,
+            velocity: 300.0,
+            last_tick: Some(Instant::now()),
+            ..Default::default()
+        };
 
         let mut scroll = 0.0;
         let mut beats = 0;
@@ -449,10 +451,12 @@ mod tests {
 
     #[test]
     fn a_glide_stops_at_the_end_of_its_range() {
-        let mut drag = ScrollDrag::default();
-        drag.gliding = true;
-        drag.velocity = 5000.0;
-        drag.last_tick = Some(Instant::now());
+        let mut drag = ScrollDrag {
+            gliding: true,
+            velocity: 5000.0,
+            last_tick: Some(Instant::now()),
+            ..Default::default()
+        };
 
         let mut scroll = MAX - 5.0;
         let at = Instant::now();
@@ -465,10 +469,12 @@ mod tests {
 
     #[test]
     fn a_glide_tick_never_trusts_a_stalled_timer() {
-        let mut drag = ScrollDrag::default();
-        drag.gliding = true;
-        drag.velocity = 1000.0;
-        drag.last_tick = Some(Instant::now());
+        let mut drag = ScrollDrag {
+            gliding: true,
+            velocity: 1000.0,
+            last_tick: Some(Instant::now()),
+            ..Default::default()
+        };
 
         let mut scroll = 0.0;
         // Five seconds between beats: the tick clamps its own step, so the
@@ -480,9 +486,11 @@ mod tests {
 
     #[test]
     fn stopping_clears_everything() {
-        let mut drag = ScrollDrag::default();
-        drag.gliding = true;
-        drag.velocity = 500.0;
+        let mut drag = ScrollDrag {
+            gliding: true,
+            velocity: 500.0,
+            ..Default::default()
+        };
         drag.stop();
         assert!(!drag.is_dragging() && !drag.is_gliding());
         let mut scroll = 0.0;

@@ -10,26 +10,26 @@
 //! and re-plugs, which the enumeration index does not, so it is what the config
 //! stores and what a switch looks up.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, ERole, EndpointFormFactor, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, Headphones, Headset, Speakers, PKEY_AudioEndpoint_FormFactor,
-};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::{
+    eCapture, eConsole, eRender, EDataFlow, ERole, EndpointFormFactor, Headphones, Headset,
+    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, Speakers, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl,
-    CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// Which side of the audio stack an operation applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -480,7 +480,9 @@ pub fn watch_default_device(
             unsafe {
                 let _ = CloseHandle(stop_event);
             }
-            return Err(windows::core::Error::from_hresult(windows_core::HRESULT(-2147467259i32)));
+            return Err(windows::core::Error::from_hresult(windows_core::HRESULT(
+                -2147467259i32,
+            )));
         }
     };
 
@@ -502,7 +504,9 @@ pub fn watch_default_device(
             unsafe {
                 let _ = CloseHandle(stop_event);
             }
-            Err(windows::core::Error::from_hresult(windows_core::HRESULT(-2147467259i32)))
+            Err(windows::core::Error::from_hresult(windows_core::HRESULT(
+                -2147467259i32,
+            )))
         }
     }
 }
@@ -517,7 +521,10 @@ mod tests {
             DeviceKind::from_form_factor(Headphones),
             DeviceKind::Headphones
         );
-        assert_eq!(DeviceKind::from_form_factor(Headset), DeviceKind::Headphones);
+        assert_eq!(
+            DeviceKind::from_form_factor(Headset),
+            DeviceKind::Headphones
+        );
         assert_eq!(DeviceKind::from_form_factor(Speakers), DeviceKind::Speakers);
         // Everything else is Other rather than guessed at.
         assert_eq!(

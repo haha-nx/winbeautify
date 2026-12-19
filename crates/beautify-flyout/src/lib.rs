@@ -29,8 +29,8 @@ use std::sync::Arc;
 
 pub use beautify_core::model::{AirPodsModel, AirPodsSnapshot};
 pub use layout::{
-    AirPodsControl, AirPodsPanelLayout, FooterAction, Hit, Metrics, Row, RowTarget, Scene,
-    Segment, DEFAULT_SIZE,
+    AirPodsControl, AirPodsPanelLayout, FooterAction, Hit, Metrics, Row, RowTarget, Scene, Segment,
+    DEFAULT_SIZE,
 };
 pub use paint::{Interaction, Palette};
 pub use preview::{PreviewOverlay, PreviewSpec};

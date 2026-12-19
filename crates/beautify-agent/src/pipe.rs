@@ -100,10 +100,7 @@ pub fn parse_hook_stdin(source: &str, stdin_json: &str) -> Option<AgentEventPayl
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    let tool_name = val
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let tool_name = val.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
     let title = if !cwd.is_empty() {
         cwd
     } else {
@@ -192,7 +189,10 @@ pub fn send_event(payload: &AgentEventPayload) -> bool {
     send_event_named(PIPE_NAME, payload)
 }
 
-pub fn run_pipe_server(stop: Arc<AtomicBool>, on_event: Arc<dyn Fn(AgentEventPayload) + Send + Sync>) {
+pub fn run_pipe_server(
+    stop: Arc<AtomicBool>,
+    on_event: Arc<dyn Fn(AgentEventPayload) + Send + Sync>,
+) {
     run_pipe_server_named(PIPE_NAME, stop, on_event);
 }
 
@@ -277,8 +277,7 @@ pub(crate) fn run_pipe_server_named(
         // Win32 quirk: if a client connects between CreateNamedPipeW/DisconnectNamedPipe
         // and ConnectNamedPipe, ConnectNamedPipe returns FALSE with ERROR_PIPE_CONNECTED.
         let connect_res = unsafe { ConnectNamedPipe(pipe, None) };
-        let connected = connect_res.is_ok()
-            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        let connected = connect_res.is_ok() || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
 
         if stop.load(Ordering::Acquire) {
             unsafe {
@@ -293,7 +292,8 @@ pub(crate) fn run_pipe_server_named(
             let mut total = 0usize;
             while total < buf.len() {
                 let mut read = 0u32;
-                let ok = unsafe { ReadFile(pipe, Some(&mut buf[total..]), Some(&mut read), None) }.is_ok();
+                let ok = unsafe { ReadFile(pipe, Some(&mut buf[total..]), Some(&mut read), None) }
+                    .is_ok();
                 if !ok || read == 0 {
                     break;
                 }
@@ -393,10 +393,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::time::{Duration, Instant};
 
-        let pipe_name = format!(
-            r"\\.\pipe\winbeautify-agent-test-{}",
-            std::process::id()
-        );
+        let pipe_name = format!(r"\\.\pipe\winbeautify-agent-test-{}", std::process::id());
         let stop = Arc::new(AtomicBool::new(false));
         let received = Arc::new(AtomicUsize::new(0));
         let srv_stop = Arc::clone(&stop);
@@ -435,7 +432,9 @@ mod tests {
         }
 
         let wait_start = Instant::now();
-        while received.load(Ordering::Relaxed) < total && wait_start.elapsed() < Duration::from_secs(2) {
+        while received.load(Ordering::Relaxed) < total
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(received.load(Ordering::Relaxed), total);

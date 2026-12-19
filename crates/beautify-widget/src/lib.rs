@@ -485,10 +485,7 @@ impl WidgetModule {
         config.island.enabled
     }
 
-    fn stop_window(
-        slot: &Mutex<Option<std::thread::JoinHandle<()>>>,
-        hwnd_slot: &AtomicIsize,
-    ) {
+    fn stop_window(slot: &Mutex<Option<std::thread::JoinHandle<()>>>, hwnd_slot: &AtomicIsize) {
         let handle = slot.lock().take();
         let raw = hwnd_slot.load(Ordering::Acquire);
         if raw != 0 {
@@ -512,15 +509,13 @@ impl WidgetModule {
             let mut guard = self.thread.lock();
             if guard.is_none() {
                 let shared = Arc::clone(&self.shared);
-                *guard = Some(
-                    std::thread::Builder::new()
-                        .name("wb-widget".into())
-                        .spawn(move || {
-                            if let Err(e) = window::run(shared) {
-                                tracing::error!("widget window exited: {e}");
-                            }
-                        })?,
-                );
+                *guard = Some(std::thread::Builder::new().name("wb-widget".into()).spawn(
+                    move || {
+                        if let Err(e) = window::run(shared) {
+                            tracing::error!("widget window exited: {e}");
+                        }
+                    },
+                )?);
             }
         } else {
             Self::stop_window(&self.thread, &self.shared.hwnd);
@@ -531,15 +526,13 @@ impl WidgetModule {
             let mut guard = self.island_thread.lock();
             if guard.is_none() {
                 let shared_island = Arc::clone(&self.shared);
-                *guard = Some(
-                    std::thread::Builder::new()
-                        .name("wb-island".into())
-                        .spawn(move || {
-                            if let Err(e) = island::run(shared_island) {
-                                tracing::error!("dynamic island window exited: {e}");
-                            }
-                        })?,
-                );
+                *guard = Some(std::thread::Builder::new().name("wb-island".into()).spawn(
+                    move || {
+                        if let Err(e) = island::run(shared_island) {
+                            tracing::error!("dynamic island window exited: {e}");
+                        }
+                    },
+                )?);
             }
         } else {
             Self::stop_window(&self.island_thread, &self.shared.island_hwnd);

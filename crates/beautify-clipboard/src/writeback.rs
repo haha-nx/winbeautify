@@ -82,7 +82,9 @@ unsafe fn alloc_and_fill(bytes: &[u8]) -> Result<HANDLE, WriteError> {
         .map_err(|_| WriteError::Win32("GlobalAlloc"))?;
     let ptr = unsafe { GlobalLock(hglobal) };
     if ptr.is_null() {
-        unsafe { let _ = GlobalFree(Some(hglobal)); }
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
         return Err(WriteError::Win32("GlobalLock"));
     }
     unsafe {
@@ -183,12 +185,14 @@ pub fn put(hwnd: HWND, kind: ClipKind, text: &str, image_bmp_path: &str) -> Resu
                 .map_err(|_| WriteError::Win32("SetClipboardData(CF_HDROP)"))?;
             // Offering the paths as text as well is what Explorer does, and it
             // makes pasting into a terminal work.
-            if let Ok(text_handle) = unsafe { alloc_and_fill(&encode_utf16_z(&paths.join("\r\n"))) } {
+            if let Ok(text_handle) = unsafe { alloc_and_fill(&encode_utf16_z(&paths.join("\r\n"))) }
+            {
                 let _ = unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(text_handle)) };
             }
         }
         ClipKind::Image => {
-            let bytes = std::fs::read(image_bmp_path).map_err(|_| WriteError::Win32("read image"))?;
+            let bytes =
+                std::fs::read(image_bmp_path).map_err(|_| WriteError::Win32("read image"))?;
             let dib = image_bytes_to_dib(&bytes).ok_or(WriteError::Win32("decode image"))?;
             let handle = unsafe { alloc_and_fill(&dib)? };
             unsafe { SetClipboardData(CF_DIB.0 as u32, Some(handle)) }

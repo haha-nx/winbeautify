@@ -5,14 +5,14 @@
 //! lifecycle registry — plus the bits of UI state that outlive any single
 //! window (the remembered flyout tab, the widget bar's current width).
 
+use beautify_agent::AgentModule;
+use beautify_airpods::AirPodsModule;
 use beautify_clipboard::ClipboardModule;
 use beautify_core::config::ConfigManager;
 use beautify_core::event::EventBus;
 use beautify_core::model::{FlyoutTab, TaskbarState};
 use beautify_core::{ModuleContext, Registry};
 use beautify_media::MediaModule;
-use beautify_agent::AgentModule;
-use beautify_airpods::AirPodsModule;
 use beautify_taskbar::TaskbarModule;
 use beautify_toast::Toast;
 use beautify_todo::TodoModule;

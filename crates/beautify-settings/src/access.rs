@@ -139,7 +139,9 @@ pub fn write(config: &mut Config, path: &str, value: Value) -> bool {
     let coerced = match (existing, value) {
         (toml::Value::Boolean(_), Value::Bool(value)) => toml::Value::Boolean(value),
         (toml::Value::Integer(_), Value::Integer(value)) => toml::Value::Integer(value),
-        (toml::Value::Integer(_), Value::Float(value)) => toml::Value::Integer(value.round() as i64),
+        (toml::Value::Integer(_), Value::Float(value)) => {
+            toml::Value::Integer(value.round() as i64)
+        }
         (toml::Value::Float(_), Value::Float(value)) => toml::Value::Float(value),
         (toml::Value::Float(_), Value::Integer(value)) => toml::Value::Float(value as f64),
         (toml::Value::String(_), Value::Text(value)) => toml::Value::String(value),
@@ -213,7 +215,10 @@ mod tests {
                 Kind::CheckboxList(_) => matches!(value, Value::List(_)),
                 Kind::Info(_) | Kind::Action(_) => false,
             };
-            assert!(matches, "{path} read back as {value:?}, which its control cannot use");
+            assert!(
+                matches,
+                "{path} read back as {value:?}, which its control cannot use"
+            );
         }
     }
 
@@ -240,7 +245,10 @@ mod tests {
                 Kind::Slider(slider) => {
                     // A slider always produces floats; the field may be an int.
                     let target = slider.max;
-                    assert!(write(&mut config, path, Value::Float(target)), "{path} refused");
+                    assert!(
+                        write(&mut config, path, Value::Float(target)),
+                        "{path} refused"
+                    );
                     let stored = read(&config, path).unwrap().as_number().unwrap();
                     assert!(
                         (stored - target).abs() < 1e-6,
@@ -248,9 +256,18 @@ mod tests {
                     );
                 }
                 Kind::Number { min, max, .. } => {
-                    assert!(write(&mut config, path, Value::Integer(max)), "{path} refused");
-                    assert_eq!(read(&config, path).unwrap().as_number().unwrap(), max as f64);
-                    assert!(write(&mut config, path, Value::Integer(min)), "{path} refused");
+                    assert!(
+                        write(&mut config, path, Value::Integer(max)),
+                        "{path} refused"
+                    );
+                    assert_eq!(
+                        read(&config, path).unwrap().as_number().unwrap(),
+                        max as f64
+                    );
+                    assert!(
+                        write(&mut config, path, Value::Integer(min)),
+                        "{path} refused"
+                    );
                 }
                 Kind::Color => {
                     assert!(
@@ -264,7 +281,10 @@ mod tests {
                         write(&mut config, path, Value::Text("Ctrl+Alt+Q".into())),
                         "{path} refused"
                     );
-                    assert_eq!(read(&config, path).unwrap().as_text().unwrap(), "Ctrl+Alt+Q");
+                    assert_eq!(
+                        read(&config, path).unwrap().as_text().unwrap(),
+                        "Ctrl+Alt+Q"
+                    );
                 }
                 Kind::Select(choices) => {
                     // Every option has to be storable, or picking it would snap
@@ -372,7 +392,11 @@ mod tests {
     fn a_type_mismatch_is_refused() {
         let mut config = Config::default();
         let before = config.widget.opacity;
-        assert!(!write(&mut config, "widget.opacity", Value::Text("nope".into())));
+        assert!(!write(
+            &mut config,
+            "widget.opacity",
+            Value::Text("nope".into())
+        ));
         // …and the config is untouched.
         assert_eq!(config.widget.opacity, before);
     }
@@ -392,7 +416,10 @@ mod tests {
         write(&mut config, "widget.offset_x", Value::Float(12.0));
         let root = to_table(&config).unwrap();
         assert!(
-            matches!(leaf(&root, "widget.offset_x"), Some(toml::Value::Integer(12))),
+            matches!(
+                leaf(&root, "widget.offset_x"),
+                Some(toml::Value::Integer(12))
+            ),
             "a slider feeding an integer field must not turn it into a float"
         );
     }
@@ -444,6 +471,9 @@ mod tests {
             schema::spectrum_style_from_id("bounce"),
             SpectrumStyle::Bounce
         );
-        assert_eq!(schema::spectrum_style_from_id("bars"), SpectrumStyle::Bounce);
+        assert_eq!(
+            schema::spectrum_style_from_id("bars"),
+            SpectrumStyle::Bounce
+        );
     }
 }

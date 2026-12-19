@@ -72,7 +72,9 @@ pub fn check(current_version: &str) -> Result<Option<Release>, String> {
 
     let setup_name = setup_asset_name(&version);
     Ok(Some(Release {
-        setup_url: format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/{setup_name}"),
+        setup_url: format!(
+            "https://github.com/{RELEASE_REPO}/releases/download/{tag}/{setup_name}"
+        ),
         sha256_url: format!(
             "https://github.com/{RELEASE_REPO}/releases/download/{tag}/{setup_name}.sha256"
         ),
@@ -112,7 +114,10 @@ mod tests {
 
     #[test]
     fn urls_that_are_not_tag_pages_are_rejected() {
-        let url = Url::parse(&format!("https://github.com/{RELEASE_REPO}/releases/latest")).unwrap();
+        let url = Url::parse(&format!(
+            "https://github.com/{RELEASE_REPO}/releases/latest"
+        ))
+        .unwrap();
         assert_eq!(tag_from_final_url(&url), None);
         let url = Url::parse("https://github.com/other/repo/releases/tag/v9.9.9").unwrap();
         assert_eq!(tag_from_final_url(&url), None);

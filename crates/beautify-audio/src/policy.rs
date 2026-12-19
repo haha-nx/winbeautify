@@ -29,10 +29,8 @@
 //! returning an error. The slot index is asserted by a test against the
 //! documented layout instead of being discovered at runtime.
 
-use windows::core::{GUID, HRESULT, Interface, PCWSTR};
-use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eMultimedia, ERole,
-};
+use windows::core::{Interface, GUID, HRESULT, PCWSTR};
+use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, ERole};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 use std::ffi::c_void;
@@ -124,7 +122,8 @@ impl PolicyConfig {
             out
         };
         if iface.is_null() {
-            return Err(windows::core::Error::from(HRESULT(0x8000_4006u32 as i32))); // E_POINTER
+            return Err(windows::core::Error::from(HRESULT(0x8000_4006u32 as i32)));
+            // E_POINTER
         }
         Ok(Self { owner, iface })
     }
@@ -142,7 +141,10 @@ impl PolicyConfig {
 
     /// Point `role` at the endpoint with `endpoint_id`.
     fn set_default_endpoint(&self, endpoint_id: &str, role: ERole) -> windows::core::Result<()> {
-        let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = endpoint_id
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let vtbl = self.vtbl();
         // SAFETY: `self.iface` is a live `IPolicyConfig`, `wide` is
         // NUL-terminated and outlives the call, and slot 13 is

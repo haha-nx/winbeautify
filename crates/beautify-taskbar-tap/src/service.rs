@@ -20,20 +20,19 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    FillRect, GetDCEx, GetStockObject, ReleaseDC, HBRUSH, BLACK_BRUSH, DCX_CACHE, DCX_WINDOW,
+    FillRect, GetDCEx, GetStockObject, ReleaseDC, BLACK_BRUSH, DCX_CACHE, DCX_WINDOW, HBRUSH,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
-    INFINITE,
+    OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW,
-    GetClientRect, GetWindowThreadProcessId, RegisterClassExW, CreateWindowExW,
-    PostMessageW, HMENU, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_COPYDATA, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowThreadProcessId, PostMessageW,
+    RegisterClassExW, HMENU, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COPYDATA,
+    WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW,
 };
 use windows_numerics::Vector2;
 
@@ -153,16 +152,13 @@ impl HairlineCarrier {
         }
     }
 
-
     fn write_for(kind: CarrierKind, target: SendPtr, brush: *mut core::ffi::c_void) -> bool {
         unsafe {
             match kind {
                 CarrierKind::RectangleFill => xaml::set_fill(target.0, brush),
                 CarrierKind::RectangleStroke => xaml::set_stroke(target.0, brush),
                 CarrierKind::BorderBrush => xaml::set_border_brush(target.0, brush),
-                CarrierKind::ControlBorderBrush => {
-                    xaml::set_control_border_brush(target.0, brush)
-                }
+                CarrierKind::ControlBorderBrush => xaml::set_control_border_brush(target.0, brush),
             }
         }
     }
@@ -395,7 +391,8 @@ pub fn register_frameless_hairline_border(border: IUnknown) {
         let mut combined: Option<HairlinePlan> = None;
         let bars = svc.bars.keys().copied().collect::<Vec<_>>();
         for frame_handle in bars {
-            if let Some(part) = register_carrier(svc, frame_handle, CarrierKind::BorderBrush, target)
+            if let Some(part) =
+                register_carrier(svc, frame_handle, CarrierKind::BorderBrush, target)
             {
                 combined
                     .get_or_insert_with(|| HairlinePlan {
@@ -583,7 +580,11 @@ fn set_appearance(cmd: &TapCommand) -> bool {
         _ => BrushKind::Blur,
     };
     let color = Color::from_argb(cmd.argb);
-    let blur_amount = if cmd.blur_amount > 0.0 { cmd.blur_amount } else { 10.0 };
+    let blur_amount = if cmd.blur_amount > 0.0 {
+        cmd.blur_amount
+    } else {
+        10.0
+    };
 
     // Lazy capture: wait for the shell to have initialised the fill, then
     // snapshot it as the restore target. The host retries on its own cycle,
@@ -598,8 +599,9 @@ fn set_appearance(cmd: &TapCommand) -> bool {
         }
         if !bar.background.captured {
             let shape_raw = bar.background.shape.as_ref().map(|s| s.0);
-            bar.background.original =
-                shape_raw.and_then(|raw| unsafe { xaml::fill_of(raw) }).map(SendPtr);
+            bar.background.original = shape_raw
+                .and_then(|raw| unsafe { xaml::fill_of(raw) })
+                .map(SendPtr);
             bar.background.captured = true;
             debug_log("appearance: captured the shell's own fill");
         }
@@ -665,7 +667,11 @@ fn set_appearance(cmd: &TapCommand) -> bool {
             }
         }
     };
-    debug_log(if ok { "appearance applied" } else { "appearance failed" });
+    debug_log(if ok {
+        "appearance applied"
+    } else {
+        "appearance failed"
+    });
     ok
 }
 
@@ -689,7 +695,10 @@ unsafe fn paint_fill_keep_visual(
 /// samples the backdrop deadlocks the UI thread against the render thread when
 /// it is torn down while still sampling.
 unsafe fn detach_blur_visual(shape: SendPtr) {
-    let sprite = blur_sprites().lock().unwrap_or_else(|p| p.into_inner()).remove(&(shape.0 as usize));
+    let sprite = blur_sprites()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(shape.0 as usize));
     if let Some(sprite) = sprite {
         if let Ok(unknown) = com::adopt(sprite.0) {
             if let Ok(visual) = unknown.cast::<windows::UI::Composition::SpriteVisual>() {
@@ -757,7 +766,10 @@ unsafe fn attach_blur(shape: SendPtr, blur_amount: f32) -> bool {
     );
     let blur = GaussianBlurEffect::new(blur_amount, source);
     let graph: windows::Graphics::Effects::IGraphicsEffect = blur.into();
-    let factory = fail!("CreateEffectFactory", compositor.CreateEffectFactory(&graph));
+    let factory = fail!(
+        "CreateEffectFactory",
+        compositor.CreateEffectFactory(&graph)
+    );
     let effect_brush = fail!("CreateBrush", factory.CreateBrush());
     let backdrop_brush = fail!("CreateBackdropBrush", compositor.CreateBackdropBrush());
     if let Err(error) =
@@ -789,9 +801,7 @@ unsafe fn attach_blur(shape: SendPtr, blur_amount: f32) -> bool {
         debug_log("blur: SetElementChildVisual failed");
         return false;
     }
-    debug_log_fmt(format_args!(
-        "blur: effect graph mounted (size {size:?})"
-    ));
+    debug_log_fmt(format_args!("blur: effect graph mounted (size {size:?})"));
     // Remember the sprite so a later detach can null its brush first (see
     // `detach_blur_visual`).
     if let Ok(unknown) = sprite.cast::<windows::core::IUnknown>() {
@@ -895,13 +905,16 @@ fn plan_hairline(bar: &mut Bar) -> HairlinePlan {
                 .original
                 .map(|original| original.0)
                 .unwrap_or(core::ptr::null_mut());
-            plan.writes.push((carrier.kind, carrier.target, SendPtr(original)));
+            plan.writes
+                .push((carrier.kind, carrier.target, SendPtr(original)));
         } else if carrier.captured {
-            plan.writes.push((carrier.kind, carrier.target, SendPtr(core::ptr::null_mut())));
+            plan.writes
+                .push((carrier.kind, carrier.target, SendPtr(core::ptr::null_mut())));
         } else if let Some(brush) = carrier.read() {
             carrier.original = Some(SendPtr(brush));
             carrier.captured = true;
-            plan.writes.push((carrier.kind, carrier.target, SendPtr(core::ptr::null_mut())));
+            plan.writes
+                .push((carrier.kind, carrier.target, SendPtr(core::ptr::null_mut())));
         } else {
             plan.retry = true;
         }
@@ -953,7 +966,8 @@ fn plan_restore(bar: &mut Bar, plan: &mut RestorePlan) {
             .original
             .map(|original| original.0)
             .unwrap_or(core::ptr::null_mut());
-        plan.carriers.push((carrier.kind, carrier.target, SendPtr(original)));
+        plan.carriers
+            .push((carrier.kind, carrier.target, SendPtr(original)));
     }
     // Only a fill this process actually read gets written back, for the same
     // reason as the carriers above.
@@ -1201,10 +1215,8 @@ unsafe extern "system" fn tap_wndproc(
         WM_APP_RESTORE_ALL => Some(LRESULT(restore_all() as isize)),
         WM_TIMER if wparam.0 == TIMER_REWALK => {
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(hwnd),
-                    TIMER_REWALK,
-                );
+                let _ =
+                    windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_REWALK);
             }
             let rewrote = crate::watcher::rewalk();
             let pending = retry_pending_hairline();
@@ -1290,7 +1302,12 @@ fn ensure_subclass(taskbar: isize) {
     let installed = with_service(|svc| svc.subclassed.insert(taskbar));
     if installed {
         let ok = unsafe {
-            SetWindowSubclass(HWND(taskbar as *mut _), Some(taskbar_subclass), SUBCLASS_ID, 0)
+            SetWindowSubclass(
+                HWND(taskbar as *mut _),
+                Some(taskbar_subclass),
+                SUBCLASS_ID,
+                0,
+            )
         };
         if !ok.as_bool() {
             with_service(|svc| {

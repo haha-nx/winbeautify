@@ -16,13 +16,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::host::AppContext;
+use crate::state::AppState;
 use beautify_flyout::{
     AirPodsToggle, AirPodsView, ClipFilter, ClipKind, ClipRow, Host, Panel, Tab, TodoRow,
 };
 use beautify_todo::{TaskFilter, TaskPatch};
 use parking_lot::Mutex;
-use crate::host::AppContext;
-use crate::state::AppState;
 
 /// Whether a given flyout tab is allowed under the current configuration.
 pub fn is_tab_enabled(
@@ -178,7 +178,9 @@ pub fn show_size_preview(app: &AppContext, config: &beautify_core::Config) {
         width,
         height,
         fill: palette.panel.with_alpha(if light { 0.72 } else { 0.60 }),
-        border: palette.control_border.with_alpha(if light { 0.28 } else { 0.22 }),
+        border: palette
+            .control_border
+            .with_alpha(if light { 0.28 } else { 0.22 }),
         radius: 8.0 * scale,
     });
 }
@@ -197,7 +199,10 @@ pub fn sync_with_config(app: &AppContext, config: &beautify_core::Config) {
             if next != current {
                 *state.flyout_tab.write() = next;
             }
-            if state.flyout_visible.load(std::sync::atomic::Ordering::Acquire) {
+            if state
+                .flyout_visible
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 let logical = (config.widget.flyout_width, config.widget.flyout_height);
                 let bar = crate::win::bar_rect(state, config);
                 let (width, height) = beautify_flyout::scaled_size(bar.left, bar.top, logical);
@@ -311,10 +316,17 @@ impl Host for FlyoutHost {
                 // The detail after the time is whatever a reader would use to
                 // tell two entries of this kind apart.
                 let meta = match entry.kind {
-                    Kind::Image => format!("{when} · {}", beautify_core::human_bytes(entry.bytes.max(0) as u64)),
+                    Kind::Image => format!(
+                        "{when} · {}",
+                        beautify_core::human_bytes(entry.bytes.max(0) as u64)
+                    ),
                     Kind::Files => format!(
                         "{when} · {} 个文件",
-                        entry.text.lines().filter(|line| !line.trim().is_empty()).count()
+                        entry
+                            .text
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .count()
                     ),
                     Kind::Link => format!("{when} · {}", link_host(&entry.text)),
                     Kind::Text => format!("{when} · {} 字符", entry.text.chars().count()),
@@ -362,7 +374,10 @@ impl Host for FlyoutHost {
         let Ok(Some(entry)) = store.get(id) else {
             return;
         };
-        if let Err(e) = state.clipboard.write(entry.kind, &entry.text, &entry.image_path) {
+        if let Err(e) = state
+            .clipboard
+            .write(entry.kind, &entry.text, &entry.image_path)
+        {
             tracing::warn!("could not put an entry back on the clipboard: {e}");
         }
     }
@@ -469,17 +484,23 @@ impl Host for FlyoutHost {
     }
 
     fn set_todo_done(&self, id: i64, done: bool) {
-        self.patch(id, TaskPatch {
-            done: Some(done),
-            ..Default::default()
-        });
+        self.patch(
+            id,
+            TaskPatch {
+                done: Some(done),
+                ..Default::default()
+            },
+        );
     }
 
     fn set_todo_title(&self, id: i64, title: &str) {
-        self.patch(id, TaskPatch {
-            title: Some(title.to_string()),
-            ..Default::default()
-        });
+        self.patch(
+            id,
+            TaskPatch {
+                title: Some(title.to_string()),
+                ..Default::default()
+            },
+        );
     }
 
     fn delete_todo(&self, id: i64) {
@@ -670,7 +691,7 @@ mod tests {
         assert_eq!(relative_time(0), "刚刚");
         assert_eq!(relative_time(30_000), "刚刚");
         assert_eq!(relative_time(60_000), "1 分钟前");
-        assert_eq!(relative_time(3 * 3600_000), "3 小时前");
+        assert_eq!(relative_time(3 * 3_600_000), "3 小时前");
         assert_eq!(relative_time(2 * 86_400_000), "2 天前");
         assert_eq!(relative_time(70 * 86_400_000), "2 个月前");
         // A clock that jumped backwards must not produce "-3 分钟前".
@@ -692,14 +713,20 @@ mod tests {
         cfg.todo.enabled = false;
         cfg.clipboard.enabled = true;
         cfg.airpods.enabled = true;
-        assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), Some(FlyoutTab::Clipboard));
+        assert_eq!(
+            resolve_tab(&cfg, FlyoutTab::Todo),
+            Some(FlyoutTab::Clipboard)
+        );
         assert!(!is_tab_enabled(&cfg, FlyoutTab::Todo));
         assert!(is_tab_enabled(&cfg, FlyoutTab::Clipboard));
         assert!(is_tab_enabled(&cfg, FlyoutTab::AirPods));
 
         cfg.todo.enabled = true;
         cfg.clipboard.enabled = false;
-        assert_eq!(resolve_tab(&cfg, FlyoutTab::Clipboard), Some(FlyoutTab::Todo));
+        assert_eq!(
+            resolve_tab(&cfg, FlyoutTab::Clipboard),
+            Some(FlyoutTab::Todo)
+        );
 
         cfg.todo.enabled = false;
         cfg.clipboard.enabled = false;

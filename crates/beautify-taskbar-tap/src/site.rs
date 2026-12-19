@@ -5,8 +5,8 @@
 
 use crate::com::{self, ComObj};
 use crate::watcher::{Watcher, WATCHER_VTABLE};
-use windows::core::{IUnknown, Interface};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use windows::core::{IUnknown, Interface};
 
 /// CLSID of this TAP, passed to `InitializeXamlDiagnosticsEx` and answered by
 /// `DllGetClassObject`. Private to WinBeautify.
@@ -85,7 +85,9 @@ static FACTORY: std::sync::OnceLock<ClassFactory> = std::sync::OnceLock::new();
 
 fn factory() -> &'static ClassFactory {
     FACTORY.get_or_init(|| ClassFactory {
-        vtable: com::VtblPtr(&FACTORY_VTABLE as *const com::FactoryVtbl as *const core::ffi::c_void),
+        vtable: com::VtblPtr(
+            &FACTORY_VTABLE as *const com::FactoryVtbl as *const core::ffi::c_void,
+        ),
         ref_count: AtomicU32::new(1),
     })
 }
@@ -109,7 +111,9 @@ impl ClassFactory {
             // `TapSite::set_site`, and agility is answered per object through
             // `ComObj::AGILE_CALLBACK`.
             let tap = com::new_com_object(TapSite {
-                vtable: com::VtblPtr(&SITE_VTABLE as *const com::SiteVtbl as *const core::ffi::c_void),
+                vtable: com::VtblPtr(
+                    &SITE_VTABLE as *const com::SiteVtbl as *const core::ffi::c_void,
+                ),
                 site: AtomicIsize::new(0),
                 ref_count: AtomicU32::new(1),
             });
@@ -168,10 +172,9 @@ impl TapSite {
                     return windows::core::HRESULT(1);
                 }
             };
-            let speaks_xaml_diagnostics =
-                com::qi_raw(&unknown, &com::IID_IXAML_DIAGNOSTICS)
-                    .map(|raw| com::release_raw(raw))
-                    .is_some();
+            let speaks_xaml_diagnostics = com::qi_raw(&unknown, &com::IID_IXAML_DIAGNOSTICS)
+                .map(|raw| com::release_raw(raw))
+                .is_some();
             crate::service::debug_log_fmt(format_args!(
                 "set_site: site speaks IXamlDiagnostics: {speaks_xaml_diagnostics}"
             ));
@@ -182,12 +185,8 @@ impl TapSite {
             // Keep an owned reference for `get_site`.
             let mut stored: *mut core::ffi::c_void = core::ptr::null_mut();
             let vtbl = unknown.vtable();
-            if (vtbl.QueryInterface)(
-                unknown.as_raw(),
-                &<IUnknown as Interface>::IID,
-                &mut stored,
-            )
-            .is_ok()
+            if (vtbl.QueryInterface)(unknown.as_raw(), &<IUnknown as Interface>::IID, &mut stored)
+                .is_ok()
             {
                 tap.site.store(stored as isize, Ordering::Release);
             }
@@ -369,9 +368,7 @@ fn install_inner(module: isize) -> bool {
             crate::service::debug_log("XAML diagnostics connected");
             return true;
         }
-        crate::service::debug_log_fmt(format_args!(
-            "connection attempt {attempt} failed: {hr:?}"
-        ));
+        crate::service::debug_log_fmt(format_args!("connection attempt {attempt} failed: {hr:?}"));
         attempt += 1;
         if attempt > 60 {
             // 60 × 500 ms, matching the reference implementation.
@@ -386,7 +383,9 @@ fn module_path(module: isize) -> Option<String> {
     unsafe {
         let mut buffer = [0u16; 512];
         let len = windows::Win32::System::LibraryLoader::GetModuleFileNameW(
-            Some(windows::Win32::Foundation::HMODULE(module as *mut core::ffi::c_void)),
+            Some(windows::Win32::Foundation::HMODULE(
+                module as *mut core::ffi::c_void,
+            )),
             &mut buffer,
         );
         (len > 0 && (len as usize) < buffer.len())

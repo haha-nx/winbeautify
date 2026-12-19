@@ -140,17 +140,23 @@ mod tests {
     #[test]
     fn the_default_options_actually_deliver_something() {
         let options = Options::default();
-        assert!(options.copy_to_clipboard, "a capture nobody can paste is a bug");
+        assert!(
+            options.copy_to_clipboard,
+            "a capture nobody can paste is a bug"
+        );
         assert!((0.0..0.9).contains(&options.dim));
     }
 
     #[test]
     fn the_outcome_distinguishes_cancel_from_delivery() {
-        assert_ne!(Outcome::Cancelled, Outcome::Captured {
-            width: 1,
-            height: 1,
-            copied: true,
-            pinned: false,
-        });
+        assert_ne!(
+            Outcome::Cancelled,
+            Outcome::Captured {
+                width: 1,
+                height: 1,
+                copied: true,
+                pinned: false,
+            }
+        );
     }
 }

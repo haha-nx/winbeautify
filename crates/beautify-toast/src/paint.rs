@@ -207,7 +207,9 @@ impl Painter {
             let detail_line = metrics.line_height(metrics.detail_size());
             let row = detail_line + metrics.px(layout::LINE_GAP);
             for (index, line) in detail.lines().take(panel.detail_lines).enumerate() {
-                let top = panel.text.top as f32 + panel.line_height + metrics.px(layout::LINE_GAP)
+                let top = panel.text.top as f32
+                    + panel.line_height
+                    + metrics.px(layout::LINE_GAP)
                     + index as f32 * row;
                 let rect = Rect::new(
                     panel.text.left as f32,

@@ -599,19 +599,19 @@ fn run_lyrics_fetch_thread(shared: Arc<Shared>) {
             continue;
         }
         let resolver = LyricsResolver::new(req.lyrics_dir, req.provider, req.online_api);
-        let fetched = resolver.fetch_online_uncached(
-            &req.artist,
-            &req.title,
-            &req.album,
-            req.duration_ms,
-        );
+        let fetched =
+            resolver.fetch_online_uncached(&req.artist, &req.title, &req.album, req.duration_ms);
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
         let cur_gen = shared.fetch_gen.load(Ordering::Acquire);
         let cur_track = shared.resolved_for.read().clone();
-        if !should_apply_fetch_result(cur_gen, req.generation, cur_track.as_deref(), &req.track_key)
-        {
+        if !should_apply_fetch_result(
+            cur_gen,
+            req.generation,
+            cur_track.as_deref(),
+            &req.track_key,
+        ) {
             tracing::debug!(track = %req.track_key, "discarded stale online lyrics fetch");
             continue;
         }
@@ -632,11 +632,7 @@ fn run_lyrics_fetch_thread(shared: Arc<Shared>) {
     }
 }
 
-fn update_spectrum_target(
-    shared: &Shared,
-    session: Option<&GsmtcSession>,
-    demo_mode: bool,
-) {
+fn update_spectrum_target(shared: &Shared, session: Option<&GsmtcSession>, demo_mode: bool) {
     if demo_mode {
         shared.spectrum_target.set_target(None);
         return;
@@ -669,7 +665,9 @@ fn next_wait_ms(shared: &Shared, options: &Options) -> i32 {
     let position = snapshot.position_ms + options.lyric_offset_ms as i64;
     match lyrics.next(position) {
         // Wake a hair after the boundary so the line is definitely due.
-        Some(line) => (line.time_ms - position).clamp(MIN_WAIT_MS as i64, MAX_WAIT_MS as i64) as i32,
+        Some(line) => {
+            (line.time_ms - position).clamp(MIN_WAIT_MS as i64, MAX_WAIT_MS as i64) as i32
+        }
         None => MAX_WAIT_MS,
     }
 }
@@ -712,14 +710,16 @@ fn advance_cursor(
         // A new track: resolve, and remember which track these lines belong
         // to so the next pass costs nothing.
         resolver.set_provider(options.provider, options.online_api.clone());
-        let local_or_memo = resolver.resolve_local_only(&snapshot.artist, &snapshot.title).or_else(|| {
-            shared
-                .online_memo
-                .read()
-                .as_ref()
-                .filter(|(k, _)| k == &key)
-                .map(|(_, l)| l.clone())
-        });
+        let local_or_memo = resolver
+            .resolve_local_only(&snapshot.artist, &snapshot.title)
+            .or_else(|| {
+                shared
+                    .online_memo
+                    .read()
+                    .as_ref()
+                    .filter(|(k, _)| k == &key)
+                    .map(|(_, l)| l.clone())
+            });
 
         *shared.resolved_for.write() = Some(key.clone());
         if let Some(lyrics) = local_or_memo {
@@ -853,10 +853,7 @@ mod tests {
 
     #[test]
     fn track_cache_key_uses_control_char_to_avoid_space_collisions() {
-        assert_ne!(
-            track_cache_key("A B", "C"),
-            track_cache_key("A", "B C")
-        );
+        assert_ne!(track_cache_key("A B", "C"), track_cache_key("A", "B C"));
     }
 
     #[test]
@@ -893,14 +890,22 @@ mod tests {
         };
         module.shared.set_lyrics(doc2, Some(0));
 
-        assert_eq!(&*received.lock(), &["local".to_string(), "local".to_string()]);
+        assert_eq!(
+            &*received.lock(),
+            &["local".to_string(), "local".to_string()]
+        );
     }
 
     #[test]
     fn stale_fetch_generation_is_discarded() {
         assert!(should_apply_fetch_result(2, 2, Some("A\u{1}B"), "A\u{1}B"));
         assert!(!should_apply_fetch_result(3, 2, Some("A\u{1}B"), "A\u{1}B"));
-        assert!(!should_apply_fetch_result(2, 2, Some("Other\u{1}Track"), "A\u{1}B"));
+        assert!(!should_apply_fetch_result(
+            2,
+            2,
+            Some("Other\u{1}Track"),
+            "A\u{1}B"
+        ));
     }
 
     #[test]

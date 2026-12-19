@@ -49,8 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::Shot;
@@ -141,7 +141,11 @@ pub fn is_pinned(fingerprint: u64) -> bool {
 pub fn close_fingerprint(fingerprint: u64) -> bool {
     let handle = {
         let mut registry = lock_registry();
-        match registry.live.iter().position(|pin| pin.fingerprint == fingerprint) {
+        match registry
+            .live
+            .iter()
+            .position(|pin| pin.fingerprint == fingerprint)
+        {
             Some(index) => registry.live.remove(index).hwnd,
             None => return false,
         }
@@ -460,15 +464,16 @@ impl Frame {
             ..Default::default()
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bitmap = match unsafe {
-            CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-        } {
-            Ok(bitmap) if !bits.is_null() => bitmap,
-            _ => {
-                unsafe { let _ = DeleteDC(dc); };
-                return None;
-            }
-        };
+        let bitmap =
+            match unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+                Ok(bitmap) if !bits.is_null() => bitmap,
+                _ => {
+                    unsafe {
+                        let _ = DeleteDC(dc);
+                    };
+                    return None;
+                }
+            };
         let previous = unsafe { SelectObject(dc, bitmap.into()) };
         Some(Self {
             dc,
@@ -570,7 +575,15 @@ impl Pin {
         let x = origin_x + focus_x - (image_x * next).round() as i32;
         let y = origin_y + focus_y - (image_y * next).round() as i32;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             // The resize invalidates the window, and that paint can run before
             // the window's surface has been resized — in which case the frame
             // that lands is the old one and nothing else asks for another, so the
@@ -637,9 +650,8 @@ fn paint(pin: &mut Pin, paint_struct: &PAINTSTRUCT) {
     // The picture is scaled into the frame's own pixels, which is the one way
     // to be sure of what lands on screen — see the module header.
     if !pin.image_drawn {
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(bits, (width as usize * height as usize) * 4)
-        };
+        let pixels =
+            unsafe { std::slice::from_raw_parts_mut(bits, (width as usize * height as usize) * 4) };
         pin.shot.scale_into(width, height, pixels);
         pin.image_drawn = true;
     }
@@ -707,7 +719,11 @@ fn draw_close_button(pin: &Pin, dc: HDC) {
         let _ = DeleteObject(wash.into());
     }
 
-    let ink = COLORREF(if pin.hover_close { 0x0060_8080FF } else { 0x00D0_D0D0 });
+    let ink = COLORREF(if pin.hover_close {
+        0x0060_8080FF
+    } else {
+        0x00D0_D0D0
+    });
     let pen = unsafe { CreatePen(PS_SOLID, 2, ink) };
     let previous = unsafe { SelectObject(dc, pen.into()) };
     let inset = 6;
@@ -740,7 +756,9 @@ unsafe extern "system" fn window_proc(
             let mut paint_struct = PAINTSTRUCT::default();
             unsafe { BeginPaint(hwnd, &mut paint_struct) };
             with_pin(hwnd, |pin| paint(pin, &paint_struct));
-            unsafe { let _ = EndPaint(hwnd, &paint_struct); };
+            unsafe {
+                let _ = EndPaint(hwnd, &paint_struct);
+            };
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -853,10 +871,9 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let (dragging, over_close) = with_pin(hwnd, |pin| {
-                (pin.dragging.is_some(), pin.hover_close)
-            })
-            .unwrap_or((false, false));
+            let (dragging, over_close) =
+                with_pin(hwnd, |pin| (pin.dragging.is_some(), pin.hover_close))
+                    .unwrap_or((false, false));
             unsafe {
                 let id = if over_close {
                     IDC_HAND
@@ -946,9 +963,9 @@ mod tests {
 
     #[test]
     fn the_zoom_limits_are_sane() {
-        assert!(MIN_SCALE > 0.0 && MIN_SCALE < 1.0);
-        assert!(MAX_SCALE > 1.0);
-        assert!(ZOOM_STEP > 1.0);
+        const _: () = assert!(MIN_SCALE > 0.0 && MIN_SCALE < 1.0);
+        const _: () = assert!(MAX_SCALE > 1.0);
+        const _: () = assert!(ZOOM_STEP > 1.0);
     }
 
     #[test]

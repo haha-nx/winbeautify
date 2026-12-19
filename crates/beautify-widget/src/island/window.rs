@@ -25,15 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, HC_ACTION, HHOOK, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, MA_ACTIVATE, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, SM_CMONITORS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
-    WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
-use beautify_core::model::{AgentSnapshot, AgentWorkState};
 use crate::island::layout::{self, IslandHit};
 use crate::island::paint::{IslandDrawParams, IslandEntrance, IslandPainter};
 use crate::layout::{screen_top_gap, Metrics, Transport};
@@ -41,6 +40,7 @@ use crate::state::{IslandNotice, IslandPresentation, WidgetState};
 use crate::surface::LayeredSurface;
 use crate::window::{easing_for, snap_bar_width, SpectrumMotion, WM_APP_DIRTY, WM_APP_SHUTDOWN};
 use crate::{Shared, TransportAction, WidgetAction};
+use beautify_core::model::{AgentSnapshot, AgentWorkState};
 
 const WINDOW_CLASS: PCWSTR = w!("WinBeautify.Island");
 pub(crate) const WM_APP_FOREGROUND: u32 = WM_APP + 51;
@@ -121,7 +121,10 @@ impl IslandGeometry {
     }
 }
 
-fn resolve_display(state: &WidgetState, pinned_monitor_id: Option<isize>) -> Option<shell::DisplayTarget> {
+fn resolve_display(
+    state: &WidgetState,
+    pinned_monitor_id: Option<isize>,
+) -> Option<shell::DisplayTarget> {
     if state.config.island.follow_cursor_monitor {
         if let Some(id) = pinned_monitor_id {
             if let Some(target) = shell::display_target_by_id(id) {
@@ -144,7 +147,8 @@ fn compute_geometry(
     } else {
         layout::collapsed_window_size(&state.config, &metrics)
     };
-    let x = target.work.left + (target.work.width() - width as i32) / 2 + state.config.widget.offset_x;
+    let x =
+        target.work.left + (target.work.width() - width as i32) / 2 + state.config.widget.offset_x;
     let y = target.work.top + screen_top_gap(target.dpi) + state.config.widget.offset_y;
     Some(IslandGeometry {
         monitor_id: target.monitor_id,
@@ -317,8 +321,11 @@ impl IslandPump {
                 let state = self.shared.snapshot();
                 let metrics = layout::island_metrics(&state.config, g.dpi);
                 let ef = layout::entrance_frame(started.elapsed().as_secs_f32(), &metrics);
-                self.pill_width =
-                    layout::lerp(layout::seed_pill_width(&metrics), self.target_pill_width, ef.stretch);
+                self.pill_width = layout::lerp(
+                    layout::seed_pill_width(&metrics),
+                    self.target_pill_width,
+                    ef.stretch,
+                );
                 self.split_width = self.target_split_width;
                 self.split_sep = if self.retained_split.is_some() {
                     ef.split_reveal
@@ -637,9 +644,8 @@ impl IslandPump {
         }
         let pin = self.effective_monitor_pin(&state);
         let now_ms_check = beautify_core::now_millis().max(0) as u64;
-        let will_auto_expand_airpods =
-            state.airpods.popup_seq != self.last_airpods_popup_seq
-                && state.has_airpods_island(now_ms_check);
+        let will_auto_expand_airpods = state.airpods.popup_seq != self.last_airpods_popup_seq
+            && state.has_airpods_island(now_ms_check);
         if self.expanded || self.card_t > 0.004 || will_auto_expand_airpods {
             self.expanded_surface = true;
             unsafe { KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok() };
@@ -663,7 +669,9 @@ impl IslandPump {
         self.geometry = Some(geometry);
 
         if size_changed || !had_surface {
-            match unsafe { LayeredSurface::new(self.hwnd, geometry.width as i32, geometry.height as i32) } {
+            match unsafe {
+                LayeredSurface::new(self.hwnd, geometry.width as i32, geometry.height as i32)
+            } {
                 Ok(surface) => {
                     self.surface = Some(surface);
                     let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
@@ -870,7 +878,8 @@ impl IslandPump {
             && (state.has_notice_split_at(now_ms)
                 || matches!(
                     state.island_presentation_at(now_ms),
-                    IslandPresentation::MediaWithAgentSplit | IslandPresentation::MediaWithAirPodsSplit
+                    IslandPresentation::MediaWithAgentSplit
+                        | IslandPresentation::MediaWithAirPodsSplit
                 ))
             && self.target_split_width > 0.0;
         let target_card = if self.expanded { 1.0 } else { 0.0 };
@@ -881,7 +890,8 @@ impl IslandPump {
         let needs_split_anim = (target_sep - self.split_sep).abs() > 0.004
             || self.split_vel.abs() > 0.02
             || (!want_split && self.retained_split.is_some());
-        let needs_width = (self.target_pill_width - self.pill_width).abs() > crate::layout::WIDTH_EPSILON
+        let needs_width = (self.target_pill_width - self.pill_width).abs()
+            > crate::layout::WIDTH_EPSILON
             || (self.target_split_width - self.split_width).abs() > crate::layout::WIDTH_EPSILON;
         let needs_spec = self.spectrum_motion.needs_step(&self.target_spectrum);
         if !needs_enter && !needs_morph && !needs_split_anim && !needs_width && !needs_spec {
@@ -1053,7 +1063,11 @@ impl IslandPump {
             (
                 anim_pill,
                 full_split,
-                if full_split > 0.0 { ef.split_reveal } else { 0.0 },
+                if full_split > 0.0 {
+                    ef.split_reveal
+                } else {
+                    0.0
+                },
                 IslandEntrance {
                     scale: ef.scale,
                     offset_y: ef.offset_y,
@@ -1272,7 +1286,8 @@ thread_local! {
 
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static ISLAND_OUTSIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
-static OUTSIDE_HOOK_HOST: parking_lot::RwLock<Option<(fn(isize), fn())>> =
+type OutsideHookHost = (fn(isize), fn());
+static OUTSIDE_HOOK_HOST: parking_lot::RwLock<Option<OutsideHookHost>> =
     parking_lot::RwLock::new(None);
 
 /// Host `WH_MOUSE_LL` on a non-rendering Win32 message thread (e.g. `app/src/host.rs`)
@@ -1289,11 +1304,7 @@ unsafe extern "system" fn island_outside_mouse_hook(
     if code == HC_ACTION as i32
         && matches!(
             wparam.0 as u32,
-            WM_LBUTTONDOWN
-                | WM_RBUTTONDOWN
-                | WM_MBUTTONDOWN
-                | WM_NCLBUTTONDOWN
-                | WM_NCRBUTTONDOWN
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
         )
     {
         let raw = ISLAND_HWND.load(Ordering::Acquire);
@@ -1466,7 +1477,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_OUTSIDE_CLICK => {
             let sx = wparam.0 as isize as i32;
-            let sy = lparam.0 as isize as i32;
+            let sy = lparam.0 as i32;
             with_pump(|pump| {
                 if !pump.visible || !pump.expanded || pump.dragging_seek {
                     return;
@@ -1531,7 +1542,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             })
             .unwrap_or(false);
             unsafe {
-                if let Ok(cursor) = LoadCursorW(None, if interactive { IDC_HAND } else { IDC_ARROW })
+                if let Ok(cursor) =
+                    LoadCursorW(None, if interactive { IDC_HAND } else { IDC_ARROW })
                 {
                     SetCursor(Some(cursor));
                 }
@@ -1827,7 +1839,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                             pump.split_width += dsw * pump.easing;
                                             active = true;
                                         }
-                                    } else if pump.split_sep > 0.004 || pump.retained_split.is_some()
+                                    } else if pump.split_sep > 0.004
+                                        || pump.retained_split.is_some()
                                     {
                                         let moving = step_spring(
                                             &mut pump.split_sep,

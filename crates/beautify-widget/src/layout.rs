@@ -284,10 +284,8 @@ impl Limits {
         // Keep `audio_max` large enough for `lyric_max` plus cover/gaps/spectrum
         // so raising "歌词最大宽度" in settings expands freely even when a
         // legacy `audio_max_width = 420` sits in `config.toml`.
-        let min_audio_for_lyric = lyric_max
-            + metrics.cover()
-            + metrics.audio_gap() * 2.0
-            + spectrum_width(metrics, true);
+        let min_audio_for_lyric =
+            lyric_max + metrics.cover() + metrics.audio_gap() * 2.0 + spectrum_width(metrics, true);
         Self {
             audio_max: (w.audio_max_width as f32 * s).max(min_audio_for_lyric),
             lyric_max,
@@ -553,8 +551,14 @@ pub fn bar_width(
     let mut width = 2.0 * h_pad;
 
     let spect = spectrum_width(metrics, content.audio && content.show_spectrum);
-    let natural =
-        natural_audio_width(content, limits, metrics, content_width, spect, reserve_controls);
+    let natural = natural_audio_width(
+        content,
+        limits,
+        metrics,
+        content_width,
+        spect,
+        reserve_controls,
+    );
     // Hug: the natural width already carries the one-character floor, so the
     // only bound left is the configured ceiling.
     let audio = if content.audio {
@@ -749,10 +753,7 @@ pub fn layout(
         } else {
             pill.right - h_pad
         };
-        (
-            pill.left + h_pad,
-            trailing_limit.max(pill.left + h_pad),
-        )
+        (pill.left + h_pad, trailing_limit.max(pill.left + h_pad))
     } else {
         let leading_limit = if let Some(ap) = airpods {
             ap.bounds.right + metrics.gap()
@@ -761,10 +762,7 @@ pub fn layout(
         } else {
             pill.left + h_pad
         };
-        (
-            leading_limit,
-            (pill.right - h_pad).max(leading_limit),
-        )
+        (leading_limit, (pill.right - h_pad).max(leading_limit))
     };
     let audio_width = (audio_right - audio_left).max(0.0);
 
@@ -820,7 +818,12 @@ pub fn layout(
             pill.center_y() + metrics.spectrum_height() * 0.5,
         )
     } else {
-        Rect::new(spectrum_left, pill.center_y(), spectrum_left, pill.center_y())
+        Rect::new(
+            spectrum_left,
+            pill.center_y(),
+            spectrum_left,
+            pill.center_y(),
+        )
     };
 
     Layout {
@@ -944,8 +947,13 @@ mod tests {
     fn clipping_bounds_a_rectangle_to_a_window() {
         let window = Rect::new(0.0, 0.0, 100.0, 100.0);
         let partly = Rect::new(-20.0, -10.0, 30.0, 40.0).clipped_to(window);
-        assert_eq!((partly.left, partly.top, partly.right, partly.bottom), (0.0, 0.0, 30.0, 40.0));
-        assert!(Rect::new(0.0, 200.0, 10.0, 300.0).clipped_to(window).is_empty());
+        assert_eq!(
+            (partly.left, partly.top, partly.right, partly.bottom),
+            (0.0, 0.0, 30.0, 40.0)
+        );
+        assert!(Rect::new(0.0, 200.0, 10.0, 300.0)
+            .clipped_to(window)
+            .is_empty());
         assert!(Rect::EMPTY.is_empty());
     }
 
@@ -1048,7 +1056,11 @@ mod tests {
             Some(Hit::Transport(Transport::Next))
         );
         assert_eq!(
-            layout.hit(&m, controls.previous.left + 1.0, controls.previous.center_y()),
+            layout.hit(
+                &m,
+                controls.previous.left + 1.0,
+                controls.previous.center_y()
+            ),
             Some(Hit::Transport(Transport::Previous))
         );
 
@@ -1122,7 +1134,10 @@ mod tests {
     #[test]
     fn an_end_anchor_grows_leftwards() {
         let (narrow, wide) = growth(Align::End, 200.0, 400.0);
-        assert_eq!(narrow.pill.right, wide.pill.right, "the right edge is pinned");
+        assert_eq!(
+            narrow.pill.right, wide.pill.right,
+            "the right edge is pinned"
+        );
         assert!(wide.pill.left < narrow.pill.left);
     }
 
@@ -1184,7 +1199,10 @@ mod tests {
         // not the one used between the component's own parts — the leading case
         // has always used the narrower of the two, and the reversed one has to
         // keep it or the two orders are not mirror images.
-        assert_eq!(LAUNCHER_GAP, 10.0, "the launcher gap stays compact and symmetric");
+        assert_eq!(
+            LAUNCHER_GAP, 10.0,
+            "the launcher gap stays compact and symmetric"
+        );
         assert!(
             (audio.cover.right - (trailing.launcher.left - LAUNCHER_GAP)).abs() < 0.51,
             "the cover belongs beside the button, got {}",
@@ -1287,19 +1305,19 @@ mod tests {
                 let audio = lay.audio.unwrap();
                 let controls = lay.controls(&m).unwrap();
 
-            assert!((lay.launcher.height() - expected_h).abs() < 0.01);
-            assert!((audio.cover.height() - expected_h).abs() < 0.01);
-            assert!((audio.slot.height() - expected_h).abs() < 0.01);
-            assert!((audio.spectrum.height() - m.spectrum_height()).abs() < 0.01);
-            assert!((controls.previous.height() - expected_h).abs() < 0.01);
-            assert!((controls.toggle.height() - expected_h).abs() < 0.01);
-            assert!((controls.next.height() - expected_h).abs() < 0.01);
+                assert!((lay.launcher.height() - expected_h).abs() < 0.01);
+                assert!((audio.cover.height() - expected_h).abs() < 0.01);
+                assert!((audio.slot.height() - expected_h).abs() < 0.01);
+                assert!((audio.spectrum.height() - m.spectrum_height()).abs() < 0.01);
+                assert!((controls.previous.height() - expected_h).abs() < 0.01);
+                assert!((controls.toggle.height() - expected_h).abs() < 0.01);
+                assert!((controls.next.height() - expected_h).abs() < 0.01);
 
-            // Elements share the horizontal centre line cleanly inside the pill.
-            assert!((lay.launcher.center_y() - audio.cover.center_y()).abs() < 0.01);
-            assert!((audio.slot.center_y() - audio.cover.center_y()).abs() < 0.01);
-            assert!((audio.spectrum.center_y() - audio.cover.center_y()).abs() < 0.01);
-            assert!((controls.toggle.center_y() - audio.cover.center_y()).abs() < 0.01);
+                // Elements share the horizontal centre line cleanly inside the pill.
+                assert!((lay.launcher.center_y() - audio.cover.center_y()).abs() < 0.01);
+                assert!((audio.slot.center_y() - audio.cover.center_y()).abs() < 0.01);
+                assert!((audio.spectrum.center_y() - audio.cover.center_y()).abs() < 0.01);
+                assert!((controls.toggle.center_y() - audio.cover.center_y()).abs() < 0.01);
             }
         }
     }
@@ -1322,7 +1340,13 @@ mod tests {
             w_without
         );
 
-        let lay = layout(Rect::new(0.0, 0.0, 600.0, 44.0), w_without, Align::End, &without_launcher, &m);
+        let lay = layout(
+            Rect::new(0.0, 0.0, 600.0, 44.0),
+            w_without,
+            Align::End,
+            &without_launcher,
+            &m,
+        );
         assert!(lay.launcher.is_empty());
         let audio = lay.audio.unwrap();
         assert!((audio.cover.left - (lay.pill.left + BAR_PAD)).abs() < 0.01);
@@ -1347,9 +1371,7 @@ mod tests {
             &m,
         );
         let ctrl_rects = controls_lay.controls(&m).expect("controls present");
-        assert!(
-            (controls_lay.audio.unwrap().slot.width() - controls_width(&m)).abs() < 0.01
-        );
+        assert!((controls_lay.audio.unwrap().slot.width() - controls_width(&m)).abs() < 0.01);
         assert!((ctrl_rects.previous.width() - BUTTON).abs() < 0.01);
         assert!((ctrl_rects.toggle.width() - BUTTON_PRIMARY).abs() < 0.01);
 

@@ -81,7 +81,10 @@ mod tests {
     #[test]
     fn the_xaml_taskbar_starts_at_22621() {
         let xaml = |build: u32| build >= 22_621;
-        assert!(!xaml(19_045), "Windows 10 2004 still honours the accent API");
+        assert!(
+            !xaml(19_045),
+            "Windows 10 2004 still honours the accent API"
+        );
         assert!(!xaml(22_620), "21H2 is the last build that does");
         assert!(xaml(22_621), "22H2 moved the taskbar into XAML");
         assert!(xaml(26_100), "and it has stayed there since");

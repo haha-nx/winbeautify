@@ -29,9 +29,9 @@
 //! ticked" are the two states a first-time double-click is most likely to land
 //! in, and silence would be indistinguishable from a broken gesture.
 
-use std::sync::{Arc, OnceLock};
 use beautify_audio::device::{self, DeviceKind, Flow};
 use beautify_audio::switch::{self, SwitchError, SwitchOutcome};
+use std::sync::{Arc, OnceLock};
 
 use crate::host::AppContext;
 use crate::tray::{TrayIconKind, BASE_TOOLTIP};

@@ -250,9 +250,7 @@ impl FileAgentWatcher {
             let Ok(mtime) = e.metadata().and_then(|m| m.modified()) else {
                 continue;
             };
-            let entry = grouped
-                .entry(cid)
-                .or_insert_with(|| (mtime, Vec::new()));
+            let entry = grouped.entry(cid).or_insert_with(|| (mtime, Vec::new()));
             if mtime > entry.0 {
                 entry.0 = mtime;
             }
@@ -262,7 +260,7 @@ impl FileAgentWatcher {
             .into_iter()
             .map(|(cid, (mtime, paths))| (mtime, cid, paths))
             .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
         ranked
             .into_iter()
             .take(6)
@@ -311,9 +309,8 @@ impl FileAgentWatcher {
     fn poll_dsh(&mut self, now: u64) -> Vec<AgentTask> {
         let mut updates = Vec::new();
         let mut cached_window: Option<(isize, u32)> = None;
-        let mut dsh_window = || {
-            *cached_window.get_or_insert_with(|| find_window_for_source(AgentSource::Dsh))
-        };
+        let mut dsh_window =
+            || *cached_window.get_or_insert_with(|| find_window_for_source(AgentSource::Dsh));
 
         // 1) Check structured `session_projcache/sessions/session-*.json` files first:
         //    they contain explicit `turnOpen`, `openTurnStartSeq`, and `userQuestions.active`.
@@ -326,17 +323,13 @@ impl FileAgentWatcher {
             if !changed {
                 if let Some(sid) = path.file_stem().and_then(|s| s.to_str()) {
                     if let Some(act) = self.dsh_sessions.get_mut(sid) {
-                        if act.active && now.saturating_sub(act.last_emit_ms) >= HEARTBEAT_REFRESH_MS
+                        if act.active
+                            && now.saturating_sub(act.last_emit_ms) >= HEARTBEAT_REFRESH_MS
                         {
                             act.last_emit_ms = now;
                             let (hwnd_raw, pid) = dsh_window();
                             updates.push(make_dsh_task(
-                                sid,
-                                &act.title,
-                                act.state,
-                                now,
-                                hwnd_raw,
-                                pid,
+                                sid, &act.title, act.state, now, hwnd_raw, pid,
                             ));
                         }
                     }
@@ -366,13 +359,17 @@ impl FileAgentWatcher {
                     },
                 );
                 let (hwnd_raw, pid) = dsh_window();
-                updates.push(make_dsh_task(&info.sid, &info.title, target_state, now, hwnd_raw, pid));
+                updates.push(make_dsh_task(
+                    &info.sid,
+                    &info.title,
+                    target_state,
+                    now,
+                    hwnd_raw,
+                    pid,
+                ));
             } else {
                 explicit_closed_sids.insert(info.sid.clone());
-                let was_active = self
-                    .dsh_sessions
-                    .get(&info.sid)
-                    .is_some_and(|a| a.active);
+                let was_active = self.dsh_sessions.get(&info.sid).is_some_and(|a| a.active);
                 if was_active || info.recent_finish {
                     self.dsh_sessions.insert(
                         info.sid.clone(),
@@ -744,7 +741,11 @@ impl FileAgentWatcher {
                         } else {
                             AgentWorkState::Completed
                         };
-                        let detail = if errored { "任务执行失败" } else { "整个任务已完成" };
+                        let detail = if errored {
+                            "任务执行失败"
+                        } else {
+                            "整个任务已完成"
+                        };
                         updates.push(make_agy_task(&cid, &title, st, detail, now, hwnd_raw, pid));
                     } else if act.last_emit_ms == 0 {
                         act.last_emit_ms = now;
@@ -789,7 +790,8 @@ impl FileAgentWatcher {
                             ));
                         }
                     } else if let Some(act) = self.agy_activity.get_mut(&cid) {
-                        if act.active && now.saturating_sub(act.last_change_ms) >= IDLE_SETTLE_FALLBACK_MS
+                        if act.active
+                            && now.saturating_sub(act.last_change_ms) >= IDLE_SETTLE_FALLBACK_MS
                         {
                             act.active = false;
                             act.last_emit_ms = now;
@@ -1221,7 +1223,7 @@ fn newest_n_files(dir: &Path, limit: usize, filter: impl Fn(&Path) -> bool) -> V
             Some((mtime, p))
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     ranked.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
@@ -1303,7 +1305,9 @@ pub fn find_window_for_source(source: AgentSource) -> (isize, u32) {
 }
 
 pub fn focus_agent_window(source: AgentSource, hwnd_raw: isize, _pid: u32) -> bool {
-    let target = if hwnd_raw != 0 && unsafe { IsWindow(Some(HWND(hwnd_raw as *mut core::ffi::c_void))).as_bool() } {
+    let target = if hwnd_raw != 0
+        && unsafe { IsWindow(Some(HWND(hwnd_raw as *mut core::ffi::c_void))).as_bool() }
+    {
         hwnd_raw
     } else {
         find_window_for_source(source).0
@@ -1376,7 +1380,8 @@ fn matches_agent_window(source: AgentSource, exe_stem: &str, title: &str) -> boo
         }
         AgentSource::ChatGpt => {
             exe_stem.contains("chatgpt")
-                || ((exe_stem == "chrome" || exe_stem == "msedge") && lower_title.contains("chatgpt"))
+                || ((exe_stem == "chrome" || exe_stem == "msedge")
+                    && lower_title.contains("chatgpt"))
         }
         AgentSource::Codex => exe_stem.contains("codex") || lower_title.contains("codex"),
         AgentSource::Claude => exe_stem.contains("claude") || lower_title.contains("claude"),
@@ -1395,9 +1400,14 @@ mod tests {
 
     #[test]
     fn clean_project_folder_extracts_tail_segment() {
-        assert_eq!(clean_project_folder("--E-backup-AAA_code-winbeautify--"), "winbeautify");
         assert_eq!(
-            clean_agy_window_title(Some("(1) Project Code Review And Optimization - Antigravity".into())),
+            clean_project_folder("--E-backup-AAA_code-winbeautify--"),
+            "winbeautify"
+        );
+        assert_eq!(
+            clean_agy_window_title(Some(
+                "(1) Project Code Review And Optimization - Antigravity".into()
+            )),
             "Project Code Review And Optimization"
         );
     }
@@ -1448,16 +1458,16 @@ mod tests {
         .unwrap();
         std::fs::write(&turn_file, r#"{"seq":11,"updatedAt":"t1"}"#).unwrap();
         let done = watcher.poll(&cfg);
-        assert!(
-            done.iter()
-                .any(|t| t.id == "dsh:session-abc" && t.state == AgentWorkState::Completed)
-        );
+        assert!(done
+            .iter()
+            .any(|t| t.id == "dsh:session-abc" && t.state == AgentWorkState::Completed));
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn antigravity_stays_working_across_intermediate_steps_and_completes_only_at_final_planner_reply() {
+    fn antigravity_stays_working_across_intermediate_steps_and_completes_only_at_final_planner_reply(
+    ) {
         let root = std::env::temp_dir().join(format!("wb-agy-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let conv_dir = root.join(".gemini/antigravity/conversations");
@@ -1477,8 +1487,10 @@ mod tests {
         )
         .unwrap();
         // Step 1: PLANNER_RESPONSE (DONE) with tool_calls; Step 2: GENERIC (RUNNING = 2).
-        conn.execute("INSERT INTO steps VALUES (1, 15, 3)", []).unwrap();
-        conn.execute("INSERT INTO steps VALUES (2, 132, 2)", []).unwrap();
+        conn.execute("INSERT INTO steps VALUES (1, 15, 3)", [])
+            .unwrap();
+        conn.execute("INSERT INTO steps VALUES (2, 132, 2)", [])
+            .unwrap();
         std::fs::write(
             &transcript,
             "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run\"}]}\n",
@@ -1490,7 +1502,8 @@ mod tests {
         );
 
         // Even when step 2 finishes (0 active rows) before step 3 starts, it MUST remain InterStepIdle (not Completed)!
-        conn.execute("UPDATE steps SET status = 3 WHERE idx = 2", []).unwrap();
+        conn.execute("UPDATE steps SET status = 3 WHERE idx = 2", [])
+            .unwrap();
         std::fs::write(
             &transcript,
             "{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\"}\n",
@@ -1503,7 +1516,8 @@ mod tests {
 
         // Force-stopping step 2 (`status = 6`) transitions immediately to Stopped even if
         // transcript still reads `RUNNING`.
-        conn.execute("UPDATE steps SET status = 6 WHERE idx = 2", []).unwrap();
+        conn.execute("UPDATE steps SET status = 6 WHERE idx = 2", [])
+            .unwrap();
         std::fs::write(
             &transcript,
             "{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n",
@@ -1515,7 +1529,8 @@ mod tests {
         );
 
         // Only final PLANNER_RESPONSE with DONE and NO tool_calls completes the whole task!
-        conn.execute("INSERT INTO steps VALUES (3, 15, 3)", []).unwrap();
+        conn.execute("INSERT INTO steps VALUES (3, 15, 3)", [])
+            .unwrap();
         std::fs::write(
             &transcript,
             "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"}\n",
@@ -1528,8 +1543,10 @@ mod tests {
 
         // An earlier daemon/background step still marked RUNNING (status = 2) before the latest
         // completed PLANNER_RESPONSE must NOT resurrect the finished conversation as Running.
-        conn.execute("INSERT INTO steps VALUES (4, 132, 2)", []).unwrap();
-        conn.execute("INSERT INTO steps VALUES (5, 15, 3)", []).unwrap();
+        conn.execute("INSERT INTO steps VALUES (4, 132, 2)", [])
+            .unwrap();
+        conn.execute("INSERT INTO steps VALUES (5, 15, 3)", [])
+            .unwrap();
         std::fs::write(
             &transcript,
             "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"}\n",

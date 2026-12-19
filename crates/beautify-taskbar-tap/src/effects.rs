@@ -10,14 +10,14 @@
 //! tint nodes are not, or not reliably, so tinting is done with the shell's
 //! own `AcrylicBrush` in Service instead of a composite graph.
 
-use windows::core::{implement, HSTRING, IInspectable, Interface, Result, PCWSTR};
+use windows::core::{implement, IInspectable, Interface, Result, HSTRING, PCWSTR};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffectSource};
-use windows::Graphics::Effects::{IGraphicsEffect_Impl, IGraphicsEffectSource_Impl};
+use windows::Graphics::Effects::{IGraphicsEffectSource_Impl, IGraphicsEffect_Impl};
 use windows::Win32::Graphics::Direct2D::CLSID_D2D1GaussianBlur;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
-    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
-    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
 
 /// `d2d1effects.h` property index.

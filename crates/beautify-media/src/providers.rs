@@ -88,7 +88,10 @@ pub fn fetch(primary: Provider, track: &Track<'_>) -> Option<Lyrics> {
     }
     for fallback in primary.fallbacks() {
         if let Some(lyrics) = fetch_one(*fallback, track) {
-            tracing::debug!(provider = fallback.id(), "lyrics found via fallback provider");
+            tracing::debug!(
+                provider = fallback.id(),
+                "lyrics found via fallback provider"
+            );
             return Some(lyrics);
         }
     }
@@ -175,8 +178,19 @@ fn clean_title(title: &str) -> String {
     // words is stripped, so a genuine two-part title survives; the raw-title
     // retry catches whatever this misses.
     const ASCII_ANNOTATIONS: [&str; 13] = [
-        "mv", "official", "live", "remaster", "remastered", "version", "lyrics", "lyric", "video",
-        "audio", "hd", "4k", "cover",
+        "mv",
+        "official",
+        "live",
+        "remaster",
+        "remastered",
+        "version",
+        "lyrics",
+        "lyric",
+        "video",
+        "audio",
+        "hd",
+        "4k",
+        "cover",
     ];
     const EXTRA_ASCII_ANNOTATIONS: [&str; 1] = ["instrumental"];
     const CJK_ANNOTATIONS: [&str; 3] = ["字幕", "伴奏", "翻唱"];
@@ -209,7 +223,11 @@ fn clean_title(title: &str) -> String {
 fn split_artists(artist: &str) -> Vec<String> {
     artist
         .split(['/', ';', ',', '&', '、', '，', '；', '&'])
-        .flat_map(|part| part.split_once(" feat.").map(|(head, _)| head).or(Some(part)))
+        .flat_map(|part| {
+            part.split_once(" feat.")
+                .map(|(head, _)| head)
+                .or(Some(part))
+        })
         .flat_map(|part| part.split_once(" ft.").map(|(head, _)| head).or(Some(part)))
         .map(|part| part.trim().to_string())
         .filter(|part| !part.is_empty())
@@ -222,19 +240,23 @@ fn split_artists(artist: &str) -> Vec<String> {
 /// and karaoke tracks in with the original. A positive score means at least
 /// one piece of evidence (title, artist or duration) agrees; the caller picks
 /// the best and only falls back to unscored results when nothing matched.
-fn score_candidate(candidate_title: &str, candidate_artists: &[String], duration_ms: i64, track: &Track<'_>) -> i32 {
+fn score_candidate(
+    candidate_title: &str,
+    candidate_artists: &[String],
+    duration_ms: i64,
+    track: &Track<'_>,
+) -> i32 {
     let mut score = 0;
-    if !track.title.trim().is_empty()
-        && names_match(candidate_title, &clean_title(track.title))
-    {
+    if !track.title.trim().is_empty() && names_match(candidate_title, &clean_title(track.title)) {
         score += 4;
     }
     if !track.artist.trim().is_empty() {
         let wanted = split_artists(track.artist);
-        if wanted
-            .iter()
-            .any(|name| candidate_artists.iter().any(|other| names_match(other, name)))
-        {
+        if wanted.iter().any(|name| {
+            candidate_artists
+                .iter()
+                .any(|other| names_match(other, name))
+        }) {
             score += 3;
         }
     }
@@ -344,15 +366,18 @@ fn netease_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
             .unwrap_or_default();
         let duration = song.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
         let score = score_candidate(title, &artists, duration, track);
-        if best.map(|(best_score, _)| score > best_score).unwrap_or(true) {
+        if best
+            .map(|(best_score, _)| score > best_score)
+            .unwrap_or(true)
+        {
             best = Some((score, index));
         }
     }
     let index = best?.1;
-    let song_id = songs
-        .get(index)?
-        .get("id")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+    let song_id = songs.get(index)?.get("id").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })?;
 
     let url = format!(
         "https://music.163.com/api/song/lyric?{}",
@@ -496,13 +521,19 @@ fn kugou_search_by_keyword(keyword: &str, duration_ms: i64) -> Option<Lyrics> {
     // closest one wins when the track duration is known.
     let mut best: Option<(i64, &Value)> = None;
     for candidate in &candidates {
-        let candidate_duration = candidate.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+        let candidate_duration = candidate
+            .get("duration")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         let delta = if duration_ms > 0 && candidate_duration > 0 {
             (candidate_duration - duration_ms).abs()
         } else {
             i64::MAX
         };
-        if best.map(|(best_delta, _)| delta < best_delta).unwrap_or(true) {
+        if best
+            .map(|(best_delta, _)| delta < best_delta)
+            .unwrap_or(true)
+        {
             best = Some((delta, candidate));
         }
     }
@@ -533,7 +564,10 @@ fn kugou_search_by_hash(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
             return None;
         }
     };
-    let lists = json.get("data").and_then(|d| d.get("lists")).and_then(|l| l.as_array())?;
+    let lists = json
+        .get("data")
+        .and_then(|d| d.get("lists"))
+        .and_then(|l| l.as_array())?;
     tracing::debug!(count = lists.len(), "kugou: song search hits");
 
     // Same shared scoring as the other providers: the song index also mixes
@@ -572,7 +606,8 @@ fn kugou_download(candidate: &Value) -> Option<Lyrics> {
     // Kugou is inconsistent about this: `id` arrives as a number in some
     // responses and as a numeric string in others.
     let id = candidate.get("id").and_then(|v| {
-        v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
     })?;
     let accesskey = candidate.get("accesskey").and_then(|v| v.as_str())?;
     let url = format!(
@@ -617,7 +652,11 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
         }
         let url = format!("https://lrclib.net/api/get?{}", query(&params));
         if let Some(lyrics) = get_json(&url, None)
-            .and_then(|json| json.get("syncedLyrics").and_then(|v| v.as_str()).map(str::to_string))
+            .and_then(|json| {
+                json.get("syncedLyrics")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
             .and_then(|text| from_lrc(&text))
         {
             return Some(lyrics);
@@ -627,7 +666,10 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
     // `/search` is fuzzy. Score what comes back — the list is unordered with
     // respect to covers, and entries carry the names and duration needed to
     // tell the original apart.
-    let url = format!("https://lrclib.net/api/search?{}", query(&[("q", search_term(track))]));
+    let url = format!(
+        "https://lrclib.net/api/search?{}",
+        query(&[("q", search_term(track))])
+    );
     let json = get_json(&url, None)?;
     let entries = json.as_array()?;
     let mut best: Option<(i32, String)> = None;
@@ -635,7 +677,10 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
         let Some(text) = entry.get("syncedLyrics").and_then(|v| v.as_str()) else {
             continue;
         };
-        let title = entry.get("track_name").and_then(|v| v.as_str()).unwrap_or("");
+        let title = entry
+            .get("track_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let artists: Vec<String> = entry
             .get("artist_name")
             .and_then(|v| v.as_str())
@@ -676,15 +721,15 @@ mod tests {
         assert_eq!(clean_title("(())"), "(())");
         // Annotation words embedded inside real words must not strip legitimate titles.
         assert_eq!(clean_title("Discovery - Recovery"), "Discovery - Recovery");
-        assert_eq!(clean_title("Night - Alive Forever"), "Night - Alive Forever");
+        assert_eq!(
+            clean_title("Night - Alive Forever"),
+            "Night - Alive Forever"
+        );
     }
 
     #[test]
     fn split_artists_covers_the_separators_gmtc_uses() {
-        assert_eq!(
-            split_artists("周杰伦 / 费玉清"),
-            vec!["周杰伦", "费玉清"]
-        );
+        assert_eq!(split_artists("周杰伦 / 费玉清"), vec!["周杰伦", "费玉清"]);
         assert_eq!(split_artists("A、B，C"), vec!["A", "B", "C"]);
         assert_eq!(split_artists("D feat. E"), vec!["D"]);
         assert_eq!(split_artists("Solo"), vec!["Solo"]);
@@ -701,7 +746,8 @@ mod tests {
 
         let original = score_candidate("海阔天空", &["Beyond".into()], 325_000, &track);
         let cover = score_candidate("海阔天空", &["Someone Else".into()], 325_000, &track);
-        let live_by_original = score_candidate("海阔天空 (Live)", &["Beyond".into()], 400_000, &track);
+        let live_by_original =
+            score_candidate("海阔天空 (Live)", &["Beyond".into()], 400_000, &track);
         assert!(original >= 6, "title + artist + duration: {original}");
         assert!(cover < original, "a cover must not outrank the original");
         assert!(

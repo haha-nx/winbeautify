@@ -162,10 +162,13 @@ impl NewClip {
     /// Stable content hash used for de-duplication. A repeated copy bumps the
     /// existing row to the top instead of adding a duplicate.
     pub fn hash(&self) -> String {
-        content_hash(self.kind, match &self.image_bmp {
-            Some(bytes) => bytes.as_slice(),
-            None => self.text.as_bytes(),
-        })
+        content_hash(
+            self.kind,
+            match &self.image_bmp {
+                Some(bytes) => bytes.as_slice(),
+                None => self.text.as_bytes(),
+            },
+        )
     }
 
     fn preview(&self) -> String {
@@ -363,10 +366,7 @@ impl ClipStore {
                     [],
                 )?;
             }
-            conn.execute(
-                "UPDATE clips SET ocr_done = 1 WHERE ocr_text <> ''",
-                [],
-            )?;
+            conn.execute("UPDATE clips SET ocr_done = 1 WHERE ocr_text <> ''", [])?;
         }
 
         if version < 5 {
@@ -511,9 +511,11 @@ impl ClipStore {
         {
             let conn = self.conn.lock();
             if let Some(id) = conn
-                .query_row("SELECT id FROM clips WHERE hash = ?1", params![&hash], |r| {
-                    r.get::<_, i64>(0)
-                })
+                .query_row(
+                    "SELECT id FROM clips WHERE hash = ?1",
+                    params![&hash],
+                    |r| r.get::<_, i64>(0),
+                )
                 .optional()?
             {
                 conn.execute(
@@ -543,9 +545,11 @@ impl ClipStore {
         // Re-check inside the write lock in case a concurrent thread inserted
         // the same hash while the image was encoding.
         if let Some(id) = conn
-            .query_row("SELECT id FROM clips WHERE hash = ?1", params![&hash], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT id FROM clips WHERE hash = ?1",
+                params![&hash],
+                |r| r.get::<_, i64>(0),
+            )
             .optional()?
         {
             conn.execute(
@@ -670,9 +674,11 @@ impl ClipStore {
     pub fn delete(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock();
         let path: Option<String> = conn
-            .query_row("SELECT blob_path FROM clips WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT blob_path FROM clips WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()?;
         conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
         drop(conn);
@@ -727,7 +733,11 @@ impl ClipStore {
                 return 0;
             };
             rows.filter_map(|r| r.ok())
-                .filter_map(|p| std::path::Path::new(&p).file_name().map(|n| n.to_os_string()))
+                .filter_map(|p| {
+                    std::path::Path::new(&p)
+                        .file_name()
+                        .map(|n| n.to_os_string())
+                })
                 .collect()
         };
         let now = std::time::SystemTime::now();
@@ -780,7 +790,11 @@ impl ClipStore {
                  ORDER BY created_at ASC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![protect_id, excess], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?;
             for row in rows {
                 to_delete.push(row?);
@@ -859,9 +873,12 @@ impl ClipStore {
         let conn = self.conn.lock();
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))?;
         let pinned: i64 =
-            conn.query_row("SELECT COUNT(*) FROM clips WHERE pinned = 1", [], |r| r.get(0))?;
-        let bytes: i64 =
-            conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM clips", [], |r| r.get(0))?;
+            conn.query_row("SELECT COUNT(*) FROM clips WHERE pinned = 1", [], |r| {
+                r.get(0)
+            })?;
+        let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM clips", [], |r| {
+            r.get(0)
+        })?;
         Ok((total, pinned, bytes))
     }
 }
@@ -904,7 +921,9 @@ pub fn content_hash(kind: ClipKind, payload: &[u8]) -> String {
 
 /// Escape the LIKE wildcards so a query containing `%` is literal.
 fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 pub fn now_millis() -> i64 {
@@ -937,8 +956,10 @@ mod tests {
         // No: these are text that merely mentions a link, and filing them under
         // "链接" would hide them from a text search.
         assert!(!is_link("see https://example.com for details"));
-        assert!(!is_link("https://example.com
-and more"));
+        assert!(!is_link(
+            "https://example.com
+and more"
+        ));
         assert!(!is_link("https://example.com and more"));
         assert!(!is_link("ftp:/short"));
         assert!(!is_link(""));
@@ -992,8 +1013,14 @@ and more"));
 
         // The filter runs in SQL alongside the search, so a term that only
         // appears outside the selected category must not leak in.
-        assert_eq!(store.list("alpha", ClipFilter::Text, 10, 0).unwrap().len(), 2);
-        assert_eq!(store.list("alpha", ClipFilter::Link, 10, 0).unwrap().len(), 0);
+        assert_eq!(
+            store.list("alpha", ClipFilter::Text, 10, 0).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            store.list("alpha", ClipFilter::Link, 10, 0).unwrap().len(),
+            0
+        );
     }
 
     #[test]
@@ -1072,7 +1099,9 @@ and more"));
         store.set_pinned(pinned_id, true).unwrap();
         for i in 0..5 {
             std::thread::sleep(std::time::Duration::from_millis(1));
-            store.insert(&text_clip(&format!("filler {i}")), 100).unwrap();
+            store
+                .insert(&text_clip(&format!("filler {i}")), 100)
+                .unwrap();
         }
         // 6 rows total, cap 3: the three oldest unpinned rows go.
         store.evict(3).unwrap();
@@ -1136,9 +1165,21 @@ and more"));
         store.insert(&text_clip("hello world"), 100).unwrap();
         store.insert(&text_clip("hello there"), 100).unwrap();
 
-        assert_eq!(store.list("world", ClipFilter::All, 10, 0).unwrap().len(), 1);
-        assert_eq!(store.list("hello", ClipFilter::All, 10, 0).unwrap().len(), 2);
-        assert_eq!(store.list("hello world", ClipFilter::All, 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            store.list("world", ClipFilter::All, 10, 0).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.list("hello", ClipFilter::All, 10, 0).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            store
+                .list("hello world", ClipFilter::All, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(store.list("nope", ClipFilter::All, 10, 0).unwrap().len(), 0);
     }
 
@@ -1217,16 +1258,40 @@ and more"));
     fn fts5_trigram_search_handles_cjk_short_terms_and_updates() {
         let store = ClipStore::open_in_memory().unwrap();
         let id = store
-            .insert_with_quota(&text_clip("WinBeautify 剪贴板全文索引测试项目"), 50, u64::MAX)
+            .insert_with_quota(
+                &text_clip("WinBeautify 剪贴板全文索引测试项目"),
+                50,
+                u64::MAX,
+            )
             .unwrap();
         // >= 3 chars hits FTS5 trigram
-        assert_eq!(store.list("剪贴板全文", ClipFilter::All, 10, 0).unwrap().len(), 1);
-        assert_eq!(store.list("WinBeautify", ClipFilter::All, 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list("剪贴板全文", ClipFilter::All, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list("WinBeautify", ClipFilter::All, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
         // < 3 chars falls back to LIKE
         assert_eq!(store.list("全文", ClipFilter::All, 10, 0).unwrap().len(), 1);
         // OCR update trigger syncs into clips_fts
-        store.mark_ocr_done(id, Some("屏幕截图识别结果ABC")).unwrap();
-        assert_eq!(store.list("截图识别", ClipFilter::All, 10, 0).unwrap().len(), 1);
+        store
+            .mark_ocr_done(id, Some("屏幕截图识别结果ABC"))
+            .unwrap();
+        assert_eq!(
+            store
+                .list("截图识别", ClipFilter::All, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

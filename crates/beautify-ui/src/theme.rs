@@ -53,7 +53,12 @@ impl Rgba {
             return Rgba::TRANSPARENT;
         }
         let mix = |f: f32, b: f32| (f * self.a + b * other.a * (1.0 - self.a)) / a;
-        Rgba::new(mix(self.r, other.r), mix(self.g, other.g), mix(self.b, other.b), a)
+        Rgba::new(
+            mix(self.r, other.r),
+            mix(self.g, other.g),
+            mix(self.b, other.b),
+            a,
+        )
     }
 
     /// Perceived luminance, 0..1.
@@ -86,9 +91,15 @@ pub fn follows_light_theme_with(_cfg: &Config, system_is_light: bool) -> bool {
 /// tone so interactive controls, badges, and text inside accent fills stay legible.
 pub fn accent_pair(light: bool) -> (Rgba, Rgba) {
     if light {
-        (Rgba::from_rgb(0x1B, 0x1F, 0x2A), Rgba::from_rgb(0xFF, 0xFF, 0xFF))
+        (
+            Rgba::from_rgb(0x1B, 0x1F, 0x2A),
+            Rgba::from_rgb(0xFF, 0xFF, 0xFF),
+        )
     } else {
-        (Rgba::from_rgb(0xF0, 0xF2, 0xF7), Rgba::from_rgb(0x16, 0x18, 0x1D))
+        (
+            Rgba::from_rgb(0xF0, 0xF2, 0xF7),
+            Rgba::from_rgb(0x16, 0x18, 0x1D),
+        )
     }
 }
 
@@ -215,8 +226,14 @@ mod tests {
     #[test]
     fn the_foreground_does_not_depend_on_an_opaque_pill_unless_unset() {
         let cfg = Config::default();
-        assert_eq!(Theme::resolve_with(&cfg, false).foreground, Rgba::from_rgb(0xFF, 0xFF, 0xFF));
-        assert_eq!(Theme::resolve_with(&cfg, true).foreground, Rgba::from_rgb(0x00, 0x00, 0x00));
+        assert_eq!(
+            Theme::resolve_with(&cfg, false).foreground,
+            Rgba::from_rgb(0xFF, 0xFF, 0xFF)
+        );
+        assert_eq!(
+            Theme::resolve_with(&cfg, true).foreground,
+            Rgba::from_rgb(0x00, 0x00, 0x00)
+        );
     }
 
     #[test]
@@ -226,14 +243,26 @@ mod tests {
         // System light overrides any legacy stored `ui.theme` field.
         let light = Theme::resolve_with(&cfg, true);
         assert_eq!(light.foreground, Rgba::from_rgb(0x00, 0x00, 0x00));
-        assert!(light.accent.luminance() < 0.2, "light theme uses dark accent");
-        assert!(light.on_accent.luminance() > 0.9, "dark accent uses white text");
+        assert!(
+            light.accent.luminance() < 0.2,
+            "light theme uses dark accent"
+        );
+        assert!(
+            light.on_accent.luminance() > 0.9,
+            "dark accent uses white text"
+        );
 
         cfg.ui.theme = beautify_core::config::Theme::Light;
         let dark = Theme::resolve_with(&cfg, false);
         assert_eq!(dark.foreground, Rgba::from_rgb(0xFF, 0xFF, 0xFF));
-        assert!(dark.accent.luminance() > 0.7, "dark theme uses light accent");
-        assert!(dark.on_accent.luminance() < 0.2, "light accent uses dark text");
+        assert!(
+            dark.accent.luminance() > 0.7,
+            "dark theme uses light accent"
+        );
+        assert!(
+            dark.on_accent.luminance() < 0.2,
+            "light accent uses dark text"
+        );
     }
 
     #[test]

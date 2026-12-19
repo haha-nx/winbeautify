@@ -12,8 +12,8 @@
 //! Foreign objects are carried as [`windows::core::IUnknown`]; the helpers at
 //! the bottom bridge between owned raw pointers and the refcounted wrapper.
 
-use windows::core::{GUID, IUnknown, Interface, Result as WResult, HRESULT};
 use std::sync::atomic::AtomicU32;
+use windows::core::{IUnknown, Interface, Result as WResult, GUID, HRESULT};
 use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, S_OK};
 
 // ---------------------------------------------------------------------------
@@ -56,8 +56,7 @@ pub const IID_IBORDER: GUID = GUID::from_u128(0x797c4539_45bd_4633_a044_bfb02ef5
 /// be default-activated (`IActivationFactory.ActivateInstance` answers
 /// E_NOTIMPL), so the only way to create an `AcrylicBrush` from inside the TAP
 /// is to parse it.
-pub const IID_IXAML_READER_STATICS: GUID =
-    GUID::from_u128(0x9891c6bd_534f_4955_b85a_8a8dc0dca602);
+pub const IID_IXAML_READER_STATICS: GUID = GUID::from_u128(0x9891c6bd_534f_4955_b85a_8a8dc0dca602);
 /// `Windows.UI.Xaml.Controls.IControl` — the interface `Taskbar.TaskbarFrame`
 /// itself implements. Its `BorderBrush` with a top-only `BorderThickness` is
 /// the strongest candidate for what paints the taskbar's top hairline.
@@ -66,8 +65,7 @@ pub const IID_IVISUAL_TREE_HELPER_STATICS: GUID =
     GUID::from_u128(0xe75758c4_d25d_4b1d_971f_596f17f12baa);
 pub const IID_IELEMENT_COMPOSITION_PREVIEW_STATICS: GUID =
     GUID::from_u128(0x08c92b38_ec99_4c55_bc85_a1c180b27646);
-pub const IID_ICOMPOSITION_OBJECT: GUID =
-    GUID::from_u128(0xbcb4ad45_7609_4550_934f_16002a68fded);
+pub const IID_ICOMPOSITION_OBJECT: GUID = GUID::from_u128(0xbcb4ad45_7609_4550_934f_16002a68fded);
 
 // ---------------------------------------------------------------------------
 // Foreign vtables
@@ -102,14 +100,22 @@ pub struct IXamlDiagnosticsVtbl {
     pub unknown: UnknownSlots, // 0-2
     /// `GetUiLayer` — the root of the XAML content, which is the only way into
     /// an island whose "added" events happened before we connected.
-    pub get_ui_layer:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 3
-    pub get_dispatcher: usize,  // 4
+    pub get_ui_layer: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 3
+    pub get_dispatcher: usize, // 4
     pub get_application: usize, // 5
-    pub get_iinspectable_from_handle:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, handle: u64, out: *mut *mut core::ffi::c_void) -> HRESULT, // 6
-    pub get_handle_from_iinspectable:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, instance: *mut core::ffi::c_void, out: *mut u64) -> HRESULT, // 7
+    pub get_iinspectable_from_handle: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        handle: u64,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 6
+    pub get_handle_from_iinspectable: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        instance: *mut core::ffi::c_void,
+        out: *mut u64,
+    ) -> HRESULT, // 7
 }
 
 /// The vtable of `IVisualTreeService3`, which inherits `IVisualTreeService2` →
@@ -119,8 +125,10 @@ pub struct IXamlDiagnosticsVtbl {
 #[repr(C)]
 pub struct IVisualTreeServiceVtbl {
     pub unknown: UnknownSlots, // 0-2
-    pub advise_visual_tree_change:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, callback: *mut core::ffi::c_void) -> HRESULT, // 3
+    pub advise_visual_tree_change: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        callback: *mut core::ffi::c_void,
+    ) -> HRESULT, // 3
 }
 
 /// `IDesktopWindowXamlSourceNative`
@@ -128,8 +136,8 @@ pub struct IVisualTreeServiceVtbl {
 /// interface: `AttachToWindow` at 3, `WindowHandle` at 4.
 #[repr(C)]
 pub struct IDesktopWindowXamlSourceNativeVtbl {
-    pub unknown: UnknownSlots,     // 0-2
-    pub attach_to_window: usize,   // 3
+    pub unknown: UnknownSlots,   // 0-2
+    pub attach_to_window: usize, // 3
     pub get_window_handle:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut isize) -> HRESULT, // 4
 }
@@ -138,8 +146,10 @@ pub struct IDesktopWindowXamlSourceNativeVtbl {
 #[repr(C)]
 pub struct IDesktopWindowXamlSourceVtbl {
     pub winrt: WinRtSlots, // 0-5
-    pub get_content:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 6
+    pub get_content: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 6
 }
 
 /// `IFrameworkElement`. `Size` comes before `Name` in the interface, so the
@@ -147,14 +157,15 @@ pub struct IDesktopWindowXamlSourceVtbl {
 /// 13/14 and `Name` at 33.
 #[repr(C)]
 pub struct IFrameworkElementVtbl {
-    pub winrt: WinRtSlots,        // 0-5
-    pub before_size: [usize; 7],  // 6-12  Triggers .. put_Language
+    pub winrt: WinRtSlots,       // 0-5
+    pub before_size: [usize; 7], // 6-12  Triggers .. put_Language
     pub get_actual_width:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut f64) -> HRESULT, // 13
     pub get_actual_height:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut f64) -> HRESULT, // 14
     pub before_name: [usize; 18], // 15-32 get_Width .. put_Margin
-    pub get_name: unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut u16) -> HRESULT, // 33
+    pub get_name:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut u16) -> HRESULT, // 33
 }
 
 /// Slots 6-11 of `IShape`: `Fill`/`Fill`, then `Stroke`. The hairline
@@ -163,14 +174,22 @@ pub struct IFrameworkElementVtbl {
 #[repr(C)]
 pub struct IShapeVtbl {
     pub winrt: WinRtSlots, // 0-5
-    pub get_fill:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 6
-    pub put_fill:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> HRESULT, // 7
-    pub get_stroke:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 8
-    pub put_stroke:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> HRESULT, // 9
+    pub get_fill: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 6
+    pub put_fill: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+    ) -> HRESULT, // 7
+    pub get_stroke: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 8
+    pub put_stroke: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+    ) -> HRESULT, // 9
     /// `StrokeMiterLimit` is get-only.
     pub get_stroke_miter_limit: usize, // 10
     pub get_stroke_thickness:
@@ -181,7 +200,8 @@ pub struct IShapeVtbl {
 #[repr(C)]
 pub struct ISolidColorBrushVtbl {
     pub winrt: WinRtSlots, // 0-5
-    pub get_color: unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut Color) -> HRESULT, // 6
+    pub get_color:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut Color) -> HRESULT, // 6
     pub put_color: unsafe extern "system" fn(this: *mut core::ffi::c_void, color: Color) -> HRESULT, // 7
 }
 
@@ -189,11 +209,13 @@ pub struct ISolidColorBrushVtbl {
 /// the ABI (`AcrylicBackgroundSource.Backdrop` == 0), not a boxed value.
 #[repr(C)]
 pub struct IAcrylicBrushVtbl {
-    pub winrt: WinRtSlots,                // 0-5
-    pub get_background_source: usize,     // 6
-    pub put_background_source: unsafe extern "system" fn(this: *mut core::ffi::c_void, value: i32) -> HRESULT, // 7
-    pub get_tint_color: usize,            // 8
-    pub put_tint_color: unsafe extern "system" fn(this: *mut core::ffi::c_void, color: Color) -> HRESULT, // 9
+    pub winrt: WinRtSlots,            // 0-5
+    pub get_background_source: usize, // 6
+    pub put_background_source:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, value: i32) -> HRESULT, // 7
+    pub get_tint_color: usize,        // 8
+    pub put_tint_color:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, color: Color) -> HRESULT, // 9
 }
 
 /// Slots 6-11 of `IBorder`. The hairline along the taskbar's top edge is the
@@ -202,20 +224,28 @@ pub struct IAcrylicBrushVtbl {
 #[repr(C)]
 pub struct IBorderVtbl {
     pub winrt: WinRtSlots, // 0-5
-    pub get_border_brush:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 6
-    pub put_border_brush:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> HRESULT, // 7
+    pub get_border_brush: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 6
+    pub put_border_brush: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+    ) -> HRESULT, // 7
     /// `Thickness` is 32 bytes, so the WinRT ABI passes and returns it through a
     /// hidden pointer rather than in registers.
     pub get_border_thickness:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut Thickness) -> HRESULT, // 8
     pub put_border_thickness:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, value: *const Thickness) -> HRESULT, // 9
-    pub get_background:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 10
-    pub put_background:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> HRESULT, // 11
+    pub get_background: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 10
+    pub put_background: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+    ) -> HRESULT, // 11
 }
 
 /// `IControl`: slots 6-29 are the font/tab properties (`FontSize` .. `TabNavigation`),
@@ -223,31 +253,42 @@ pub struct IBorderVtbl {
 /// background and border properties the taskbar frame's hairline comes through.
 #[repr(C)]
 pub struct IControlVtbl {
-    pub winrt: WinRtSlots,        // 0-5
-    pub before_padding: [usize; 24], // 6-29 FontSize .. TabNavigation, Template
-    pub get_padding: usize,       // 30
-    pub put_padding: usize,       // 31
+    pub winrt: WinRtSlots,             // 0-5
+    pub before_padding: [usize; 24],   // 6-29 FontSize .. TabNavigation, Template
+    pub get_padding: usize,            // 30
+    pub put_padding: usize,            // 31
     pub before_background: [usize; 4], // 32-35 Horizontal/VerticalContentAlignment
-    pub get_background:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 36
-    pub put_background:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> HRESULT, // 37
+    pub get_background: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 36
+    pub put_background: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+    ) -> HRESULT, // 37
     pub get_border_thickness:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut Thickness) -> HRESULT, // 38
     pub put_border_thickness:
         unsafe extern "system" fn(this: *mut core::ffi::c_void, value: *const Thickness) -> HRESULT, // 39
-    pub get_border_brush:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> HRESULT, // 40
-    pub put_border_brush:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> HRESULT, // 41
+    pub get_border_brush: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 40
+    pub put_border_brush: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+    ) -> HRESULT, // 41
 }
 
 /// `IXamlReaderStatics`: `Load` is the first method of the interface.
 #[repr(C)]
 pub struct IXamlReaderStaticsVtbl {
     pub winrt: WinRtSlots, // 0-5
-    pub load:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, xaml: *mut u16, out: *mut *mut core::ffi::c_void) -> HRESULT, // 6
+    pub load: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        xaml: *mut u16,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 6
     pub load_with_initial_template_validation: usize, // 7
 }
 
@@ -256,8 +297,8 @@ pub struct IXamlReaderStaticsVtbl {
 /// `DisconnectChildrenRecursive`.
 #[repr(C)]
 pub struct IVisualTreeHelperStaticsVtbl {
-    pub winrt: WinRtSlots,             // 0-5
-    pub before_child: [usize; 4],      // 6-9  FindElementsInHostCoordinates ×4
+    pub winrt: WinRtSlots,        // 0-5
+    pub before_child: [usize; 4], // 6-9  FindElementsInHostCoordinates ×4
     pub get_child: unsafe extern "system" fn(
         this: *mut core::ffi::c_void,
         element: *mut core::ffi::c_void,
@@ -314,8 +355,7 @@ pub type ComQueryInterface = unsafe extern "system" fn(
     iid: *const GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> HRESULT;
-pub type ComRefCount =
-    unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32;
+pub type ComRefCount = unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32;
 
 /// `IVisualTreeServiceCallback2` as we implement it.
 #[repr(C)]
@@ -323,10 +363,18 @@ pub struct CallbackVtbl {
     pub query_interface: ComQueryInterface,
     pub add_ref: ComRefCount,
     pub release: ComRefCount,
-    pub on_visual_tree_change:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, relation: *const ParentChildRelation, element: *const VisualElement, mutation: i32) -> HRESULT,
-    pub on_element_state_changed:
-        unsafe extern "system" fn(this: *mut core::ffi::c_void, handle: u64, state: i32, context: *const u16) -> HRESULT,
+    pub on_visual_tree_change: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        relation: *const ParentChildRelation,
+        element: *const VisualElement,
+        mutation: i32,
+    ) -> HRESULT,
+    pub on_element_state_changed: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        handle: u64,
+        state: i32,
+        context: *const u16,
+    ) -> HRESULT,
     /// Slots the interface does not declare, filled with a stub rather than
     /// left as zero.
     ///
@@ -336,7 +384,8 @@ pub struct CallbackVtbl {
     /// `FAST_FAIL_GUARD_ICALL_CHECK_FAILURE`, taking the shell down. What it
     /// would do with those slots is not documented; pointed at a stub that
     /// reports itself they are at worst a logged no-op.
-    pub reserved: [unsafe extern "system" fn(*mut core::ffi::c_void, usize, usize, usize) -> HRESULT; 7],
+    pub reserved:
+        [unsafe extern "system" fn(*mut core::ffi::c_void, usize, usize, usize) -> HRESULT; 7],
 }
 
 /// `IObjectWithSite` as we implement it.
@@ -345,8 +394,15 @@ pub struct SiteVtbl {
     pub query_interface: ComQueryInterface,
     pub add_ref: ComRefCount,
     pub release: ComRefCount,
-    pub set_site: unsafe extern "system" fn(this: *mut core::ffi::c_void, site: *mut core::ffi::c_void) -> HRESULT,
-    pub get_site: unsafe extern "system" fn(this: *mut core::ffi::c_void, iid: *const GUID, out: *mut *mut core::ffi::c_void) -> HRESULT,
+    pub set_site: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        site: *mut core::ffi::c_void,
+    ) -> HRESULT,
+    pub get_site: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        iid: *const GUID,
+        out: *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
 }
 
 /// `IClassFactory` as we implement it.
@@ -479,8 +535,8 @@ pub unsafe extern "system" fn com_query_interface<T: ComObj>(
         return E_FAIL;
     }
     let requested = unsafe { &*iid };
-    let known = *requested == <IUnknown as Interface>::IID
-        || T::SUPPORTED.iter().any(|g| g == requested);
+    let known =
+        *requested == <IUnknown as Interface>::IID || T::SUPPORTED.iter().any(|g| g == requested);
     // C++/WinRT objects are weak-reference sources; the framework's advise
     // machinery resolves callbacks through one instead of building a COM
     // proxy, and a missing source deadlocks the advise call. See the shim
@@ -499,7 +555,8 @@ pub unsafe extern "system" fn com_query_interface<T: ComObj>(
     const IID_IAGILE_OBJECT: GUID = GUID::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
     if *requested == IID_IAGILE_OBJECT && T::AGILE_CALLBACK {
         let cell = com_cell::<T>(this);
-        cell.ref_count().fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        cell.ref_count()
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         unsafe { *out = this };
         trace_query(requested, "agile object");
         return S_OK;
@@ -515,7 +572,8 @@ pub unsafe extern "system" fn com_query_interface<T: ComObj>(
     // non-agile callback (see `ComObj::AGILE_CALLBACK`).
     if *requested == IID_IVISUAL_TREE_SERVICE_CALLBACK2 {
         let cell = com_cell::<T>(this);
-        cell.ref_count().fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        cell.ref_count()
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         unsafe { *out = this };
         trace_query(requested, "multiple-window callback");
         return S_OK;
@@ -526,7 +584,8 @@ pub unsafe extern "system" fn com_query_interface<T: ComObj>(
         return E_NOINTERFACE;
     }
     let cell = com_cell::<T>(this);
-    cell.ref_count().fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    cell.ref_count()
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     unsafe { *out = this };
     trace_query(requested, "ok");
     S_OK
@@ -603,7 +662,9 @@ unsafe extern "system" fn shim_add_ref(this: *mut core::ffi::c_void) -> u32 {
             return 0;
         }
         let shim = &*(this as *const WeakSourceShim);
-        shim.ref_count.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+        shim.ref_count
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            + 1
     })
 }
 
@@ -971,8 +1032,14 @@ mod tests {
         // xamlOM.idl: GetDispatcher, GetUiLayer, GetApplication,
         // GetIInspectableFromHandle, GetHandleFromIInspectable, HitTest, ...
         assert_eq!(at(3), offset_of!(IXamlDiagnosticsVtbl, get_ui_layer));
-        assert_eq!(at(6), offset_of!(IXamlDiagnosticsVtbl, get_iinspectable_from_handle));
-        assert_eq!(at(7), offset_of!(IXamlDiagnosticsVtbl, get_handle_from_iinspectable));
+        assert_eq!(
+            at(6),
+            offset_of!(IXamlDiagnosticsVtbl, get_iinspectable_from_handle)
+        );
+        assert_eq!(
+            at(7),
+            offset_of!(IXamlDiagnosticsVtbl, get_handle_from_iinspectable)
+        );
         // Only the prefix we call is modelled; HitTest, RegisterInstance and
         // GetInitializationData follow.
         assert_eq!(at(8), size_of::<IXamlDiagnosticsVtbl>());
@@ -983,7 +1050,10 @@ mod tests {
         // IVisualTreeService3 : IVisualTreeService2 : IVisualTreeService :
         // IUnknown, and AdviseVisualTreeChange is IVisualTreeService's first
         // method.
-        assert_eq!(at(3), offset_of!(IVisualTreeServiceVtbl, advise_visual_tree_change));
+        assert_eq!(
+            at(3),
+            offset_of!(IVisualTreeServiceVtbl, advise_visual_tree_change)
+        );
         assert_eq!(at(4), size_of::<IVisualTreeServiceVtbl>());
     }
 
@@ -1040,10 +1110,7 @@ mod tests {
         // Media.ISolidColorBrush: get_Color, put_Color.
         assert_eq!(at(7), offset_of!(ISolidColorBrushVtbl, put_color));
         // Media.IAcrylicBrush: BackgroundSource, TintColor, ...
-        assert_eq!(
-            at(7),
-            offset_of!(IAcrylicBrushVtbl, put_background_source)
-        );
+        assert_eq!(at(7), offset_of!(IAcrylicBrushVtbl, put_background_source));
         assert_eq!(at(9), offset_of!(IAcrylicBrushVtbl, put_tint_color));
         assert_eq!(at(10), size_of::<IAcrylicBrushVtbl>());
     }
@@ -1083,7 +1150,13 @@ mod tests {
         // Markup.IXamlReaderStatics, from the OS winmd: Load, then
         // LoadWithInitialTemplateValidation.
         assert_eq!(at(6), offset_of!(IXamlReaderStaticsVtbl, load));
-        assert_eq!(at(7), offset_of!(IXamlReaderStaticsVtbl, load_with_initial_template_validation));
+        assert_eq!(
+            at(7),
+            offset_of!(
+                IXamlReaderStaticsVtbl,
+                load_with_initial_template_validation
+            )
+        );
         assert_eq!(at(8), size_of::<IXamlReaderStaticsVtbl>());
     }
 

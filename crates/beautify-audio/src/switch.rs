@@ -327,7 +327,11 @@ mod tests {
         assert_eq!(result, Err(SwitchError::NoUsableFlow));
 
         // Microphone mode ignores a well-stocked speaker list.
-        let result = switch(SwitchMode::Microphones, &ids(&["s1", "s2"]), &ids(&["only"]));
+        let result = switch(
+            SwitchMode::Microphones,
+            &ids(&["s1", "s2"]),
+            &ids(&["only"]),
+        );
         assert_eq!(result, Err(SwitchError::NoUsableFlow));
     }
 

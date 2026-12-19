@@ -529,11 +529,7 @@ const fn switch(path: &'static str, label: &'static str) -> Field {
 }
 
 /// Shorthand for a switch row that carries an inline status capsule beside its label.
-const fn switch_with_badge(
-    path: &'static str,
-    label: &'static str,
-    status: StatusKind,
-) -> Field {
+const fn switch_with_badge(path: &'static str, label: &'static str, status: StatusKind) -> Field {
     Field {
         path,
         label,
@@ -639,7 +635,10 @@ const TASKBAR: &[Card] = &[
             // would show a colour picker for 透明 and 模糊, which have no tint
             // and ignore the value — `the_tint_rows_follow_the_mode` pins it.
             when(color("taskbar.color", "主题色"), taskbar_tint),
-            when(switch("taskbar.show_hairline", "显示任务栏顶部细线"), taskbar_on),
+            when(
+                switch("taskbar.show_hairline", "显示任务栏顶部细线"),
+                taskbar_on,
+            ),
         ],
     },
     Card {
@@ -674,11 +673,25 @@ const WIDGET: &[Card] = &[
         fields: &[
             when(select("widget.anchor", "锚点", ANCHORS), widget_on),
             when(
-                slider("widget.offset_x", "水平偏移", -200.0, 200.0, 2.0, Format::Pixels),
+                slider(
+                    "widget.offset_x",
+                    "水平偏移",
+                    -200.0,
+                    200.0,
+                    2.0,
+                    Format::Pixels,
+                ),
                 widget_on,
             ),
             when(
-                slider("widget.offset_y", "垂直偏移", -30.0, 30.0, 1.0, Format::Pixels),
+                slider(
+                    "widget.offset_y",
+                    "垂直偏移",
+                    -30.0,
+                    30.0,
+                    1.0,
+                    Format::Pixels,
+                ),
                 widget_on,
             ),
         ],
@@ -712,11 +725,25 @@ const WIDGET: &[Card] = &[
         title: Some("展开面板"),
         fields: &[
             when(
-                slider("widget.flyout_width", "宽度", 300.0, 640.0, 10.0, Format::Pixels),
+                slider(
+                    "widget.flyout_width",
+                    "宽度",
+                    300.0,
+                    640.0,
+                    10.0,
+                    Format::Pixels,
+                ),
                 widget_on,
             ),
             when(
-                slider("widget.flyout_height", "高度", 320.0, 800.0, 10.0, Format::Pixels),
+                slider(
+                    "widget.flyout_height",
+                    "高度",
+                    320.0,
+                    800.0,
+                    10.0,
+                    Format::Pixels,
+                ),
                 widget_on,
             ),
         ],
@@ -729,7 +756,14 @@ const ISLAND: &[Card] = &[
         fields: &[
             switch("island.enabled", "启用灵动岛"),
             when(
-                slider("island.scale", "灵动岛缩放", 0.6, 1.8, 0.05, Format::Percent),
+                slider(
+                    "island.scale",
+                    "灵动岛缩放",
+                    0.6,
+                    1.8,
+                    0.05,
+                    Format::Percent,
+                ),
                 island_on,
             ),
         ],
@@ -767,7 +801,10 @@ const ISLAND: &[Card] = &[
                 island_on,
             ),
             when(
-                switch("island.agent_bg_follow_state", "Agent 灵动岛背景跟随状态变化"),
+                switch(
+                    "island.agent_bg_follow_state",
+                    "Agent 灵动岛背景跟随状态变化",
+                ),
                 island_agent_on,
             ),
             when(
@@ -779,7 +816,10 @@ const ISLAND: &[Card] = &[
                 island_agent_on,
             ),
             when(
-                switch("island.agent_other", "监控 ChatGPT / Codex / Claude / Cursor"),
+                switch(
+                    "island.agent_other",
+                    "监控 ChatGPT / Codex / Claude / Cursor",
+                ),
                 island_agent_on,
             ),
             when(
@@ -985,9 +1025,18 @@ const AIRPODS: &[Card] = &[
     Card {
         title: Some("显示与弹窗"),
         fields: &[
-            when(switch("airpods.show_in_widget", "任务栏小组件常驻显示电量"), airpods_on),
-            when(switch("airpods.show_in_island", "灵动岛显示开盖连接卡片"), airpods_on),
-            when(switch("airpods.lid_open_popup", "开盖时自动展开灵动岛"), airpods_island_on),
+            when(
+                switch("airpods.show_in_widget", "任务栏小组件常驻显示电量"),
+                airpods_on,
+            ),
+            when(
+                switch("airpods.show_in_island", "灵动岛显示开盖连接卡片"),
+                airpods_on,
+            ),
+            when(
+                switch("airpods.lid_open_popup", "开盖时自动展开灵动岛"),
+                airpods_island_on,
+            ),
             when(
                 slider(
                     "airpods.popup_seconds",
@@ -1004,7 +1053,10 @@ const AIRPODS: &[Card] = &[
     Card {
         title: Some("蓝牙与自动联动"),
         fields: &[
-            when(switch("airpods.paired_only", "仅显示系统已配对设备"), airpods_on),
+            when(
+                switch("airpods.paired_only", "仅显示系统已配对设备"),
+                airpods_on,
+            ),
             when(
                 slider(
                     "airpods.rssi_threshold",
@@ -1079,17 +1131,15 @@ const TODO: &[Card] = &[
     },
 ];
 
-const SYSTEM: &[Card] = &[
-    Card {
-        title: None,
-        fields: &[
-            switch("general.autostart", "开机自动启动"),
-            hotkey("clipboard.hotkey", "剪贴板快捷键"),
-            hotkey("clipboard.pin_hotkey", "贴图快捷键"),
-            hotkey("todo.hotkey", "任务清单快捷键"),
-        ],
-    },
-];
+const SYSTEM: &[Card] = &[Card {
+    title: None,
+    fields: &[
+        switch("general.autostart", "开机自动启动"),
+        hotkey("clipboard.hotkey", "剪贴板快捷键"),
+        hotkey("clipboard.pin_hotkey", "贴图快捷键"),
+        hotkey("todo.hotkey", "任务清单快捷键"),
+    ],
+}];
 
 const SNIP: &[Card] = &[
     Card {
@@ -1151,7 +1201,10 @@ const AUDIO: &[Card] = &[
         title: None,
         fields: &[
             switch("audio_switch.enabled", "双击托盘图标切换音频设备"),
-            when(select("audio_switch.mode", "切换方式", AUDIO_MODES), audio_on),
+            when(
+                select("audio_switch.mode", "切换方式", AUDIO_MODES),
+                audio_on,
+            ),
         ],
     },
     Card {
@@ -1521,7 +1574,10 @@ mod tests {
         config.widget.color_mode = WidgetColorMode::Custom;
         assert!(shows(&config));
         config.widget.enabled = false;
-        assert!(!shows(&config), "disabling widget hides its colour settings");
+        assert!(
+            !shows(&config),
+            "disabling widget hides its colour settings"
+        );
     }
 
     #[test]
@@ -1549,11 +1605,17 @@ mod tests {
         let island = section("island").unwrap();
         let mut config = Config::default();
         config.island.enabled = false;
-        let collapsed: Vec<&str> = island.visible_fields(&config).map(|(_, f)| f.path).collect();
+        let collapsed: Vec<&str> = island
+            .visible_fields(&config)
+            .map(|(_, f)| f.path)
+            .collect();
         assert_eq!(collapsed, vec!["island.enabled"]);
 
         config.island.enabled = true;
-        let expanded: Vec<&str> = island.visible_fields(&config).map(|(_, f)| f.path).collect();
+        let expanded: Vec<&str> = island
+            .visible_fields(&config)
+            .map(|(_, f)| f.path)
+            .collect();
         assert!(expanded.contains(&"island.scale"));
         assert!(expanded.contains(&"island.show_media"));
         assert!(expanded.contains(&"island.follow_cursor_monitor"));
@@ -1590,7 +1652,11 @@ mod tests {
         ] {
             let sec = section(id).unwrap();
             let visible: Vec<&str> = sec.visible_fields(&disabled).map(|(_, f)| f.path).collect();
-            assert_eq!(visible, vec![expected_path], "section {id} leaked rows when disabled");
+            assert_eq!(
+                visible,
+                vec![expected_path],
+                "section {id} leaked rows when disabled"
+            );
         }
     }
 

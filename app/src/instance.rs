@@ -160,7 +160,7 @@ pub fn watch(app: &AppContext) {
                 break;
             }
             tracing::info!("another launch asked for the settings window");
-            app.dispatch(|c| crate::settings::open(c));
+            app.dispatch(crate::settings::open);
         });
     if let Err(e) = spawned {
         tracing::warn!("could not watch for other launches: {e}");
@@ -227,8 +227,12 @@ mod tests {
     /// event, which is what a later launch signals.
     #[test]
     fn the_second_taker_of_a_name_is_the_one_that_loses() {
-        let mutex_name: Vec<u16> = "Local\\WinBeautify.TestClaimMutex\0".encode_utf16().collect();
-        let event_name: Vec<u16> = "Local\\WinBeautify.TestClaimEvent\0".encode_utf16().collect();
+        let mutex_name: Vec<u16> = "Local\\WinBeautify.TestClaimMutex\0"
+            .encode_utf16()
+            .collect();
+        let event_name: Vec<u16> = "Local\\WinBeautify.TestClaimEvent\0"
+            .encode_utf16()
+            .collect();
 
         let first = take(&mutex_name, &event_name).expect("the first copy should have won");
         assert!(first.event.is_some(), "the first copy owns the event");

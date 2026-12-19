@@ -140,8 +140,7 @@ impl Shot {
             let source_base = source_row * stride;
             let target_base = row * target_stride;
             for column in 0..width as usize {
-                let source_column =
-                    (column * source_width / width as usize).min(source_width - 1);
+                let source_column = (column * source_width / width as usize).min(source_width - 1);
                 let from = source_base + source_column * 4;
                 let to = target_base + column * 4;
                 bits[to..to + 4].copy_from_slice(&self.bgra[from..from + 4]);
@@ -159,7 +158,11 @@ impl Shot {
         let height = ((self.height as f32 * factor).round() as i32).max(1);
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
         self.scale_into(width, height, &mut bgra);
-        Shot { width, height, bgra }
+        Shot {
+            width,
+            height,
+            bgra,
+        }
     }
 
     /// Encode as a BMP: a `BITMAPFILEHEADER` in front of a `CF_DIB`.
@@ -226,7 +229,11 @@ impl Shot {
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
         for row in 0..height as usize {
             // A bottom-up bitmap stores its last row first.
-            let source_row = if top_down { row } else { height as usize - 1 - row };
+            let source_row = if top_down {
+                row
+            } else {
+                height as usize - 1 - row
+            };
             let source = start + source_row * source_stride;
             let destination = row * width as usize * 4;
             match header.bit_count {
@@ -272,7 +279,12 @@ impl Shot {
             hash ^= byte as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         };
-        for byte in self.width.to_le_bytes().iter().chain(self.height.to_le_bytes().iter()) {
+        for byte in self
+            .width
+            .to_le_bytes()
+            .iter()
+            .chain(self.height.to_le_bytes().iter())
+        {
             mix(*byte);
         }
         for byte in self.bgra.iter().step_by(4) {
@@ -368,11 +380,7 @@ pub fn grab(x: i32, y: i32, width: i32, height: i32) -> Option<Shot> {
 
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
         if copied {
-            std::ptr::copy_nonoverlapping(
-                bits as *const u8,
-                bgra.as_mut_ptr(),
-                bgra.len(),
-            );
+            std::ptr::copy_nonoverlapping(bits as *const u8, bgra.as_mut_ptr(), bgra.len());
         }
 
         SelectObject(memory, previous);
@@ -415,7 +423,12 @@ pub fn monitor_rect_at(x: i32, y: i32) -> Option<RECT> {
 /// The bounding box of every monitor, in virtual-screen coordinates.
 pub fn virtual_screen() -> Option<Shot> {
     let rect = virtual_screen_rect()?;
-    grab(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+    grab(
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    )
 }
 
 /// `(left, top, right, bottom)` of the whole desktop.
@@ -488,7 +501,11 @@ mod tests {
         // Colour and alpha both come down, so the composite is a darker pixel
         // rather than a bright ghost.
         assert_eq!(dimmed.bgra[3], 128);
-        assert!(dimmed.bgra[0] <= 101 && dimmed.bgra[0] >= 99, "got {}", dimmed.bgra[0]);
+        assert!(
+            dimmed.bgra[0] <= 101 && dimmed.bgra[0] >= 99,
+            "got {}",
+            dimmed.bgra[0]
+        );
     }
 
     #[test]
@@ -541,9 +558,17 @@ mod tests {
         source.scale_into(8, 20, &mut up);
         let at = |x: usize, y: usize| (up[(y * 8 + x) * 4], up[(y * 8 + x) * 4 + 1]);
         assert_eq!(at(0, 0), (0, 0));
-        assert_eq!(at(1, 1), (0, 0), "nearest neighbour repeats the source pixel");
+        assert_eq!(
+            at(1, 1),
+            (0, 0),
+            "nearest neighbour repeats the source pixel"
+        );
         assert_eq!(at(2, 2), (1, 1));
-        assert_eq!(at(7, 19), (3, 9), "the last destination pixel is the last source one");
+        assert_eq!(
+            at(7, 19),
+            (3, 9),
+            "the last destination pixel is the last source one"
+        );
 
         // Zoomed out: the rows are spread evenly rather than drifting with a
         // float factor, which is what keeps the bottom of the picture at the
@@ -559,7 +584,10 @@ mod tests {
         let source = shot(4, 4, 0xAA);
         let mut bits = vec![0u8; 16];
         source.scale_into(4, 4, &mut bits);
-        assert!(bits.iter().all(|byte| *byte == 0), "not even a partial frame");
+        assert!(
+            bits.iter().all(|byte| *byte == 0),
+            "not even a partial frame"
+        );
     }
 
     #[test]

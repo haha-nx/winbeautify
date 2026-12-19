@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use windows::core::{implement, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_SUCCESS, E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, ActivateAudioInterfaceAsync, AudioSessionStateActive,
@@ -313,7 +313,10 @@ fn detect_format(
     })
 }
 
-fn emit_silence(bus: &beautify_core::event::EventBus, options: &parking_lot::RwLock<SpectrumOptions>) {
+fn emit_silence(
+    bus: &beautify_core::event::EventBus,
+    options: &parking_lot::RwLock<SpectrumOptions>,
+) {
     let bars = options.read().bars.max(1);
     bus.publish(&Event::Spectrum(Arc::new(SpectrumFrame {
         bands: vec![0.0; bars],
@@ -403,8 +406,14 @@ pub(crate) fn source_app_matches_process(
     if src_base.eq_ignore_ascii_case(exe_base) {
         return true;
     }
-    let exe_stem = exe_base.strip_suffix(".exe").or_else(|| exe_base.strip_suffix(".EXE")).unwrap_or(exe_base);
-    let src_stem = src_base.strip_suffix(".exe").or_else(|| src_base.strip_suffix(".EXE")).unwrap_or(src_base);
+    let exe_stem = exe_base
+        .strip_suffix(".exe")
+        .or_else(|| exe_base.strip_suffix(".EXE"))
+        .unwrap_or(exe_base);
+    let src_stem = src_base
+        .strip_suffix(".exe")
+        .or_else(|| src_base.strip_suffix(".EXE"))
+        .unwrap_or(src_base);
     !exe_stem.is_empty() && exe_stem.eq_ignore_ascii_case(src_stem)
 }
 
@@ -434,15 +443,13 @@ fn inspect_process(pid: u32) -> Option<(String, Option<String>)> {
     let mut aumid_buf = [0u16; 256];
     let mut aumid_len = aumid_buf.len() as u32;
     let aumid = if unsafe {
-        GetApplicationUserModelId(
-            handle,
-            &mut aumid_len,
-            Some(PWSTR(aumid_buf.as_mut_ptr())),
-        )
+        GetApplicationUserModelId(handle, &mut aumid_len, Some(PWSTR(aumid_buf.as_mut_ptr())))
     } == ERROR_SUCCESS
         && aumid_len > 1
     {
-        Some(String::from_utf16_lossy(&aumid_buf[..(aumid_len as usize - 1)]))
+        Some(String::from_utf16_lossy(
+            &aumid_buf[..(aumid_len as usize - 1)],
+        ))
     } else {
         None
     };
@@ -578,8 +585,10 @@ pub(crate) fn build_activation_propvariant(pid: u32) -> windows::core::Result<PR
         std::ptr::write(raw, params);
     }
     let mut prop = PROPVARIANT::default();
-    let mut inner = PROPVARIANT_0_0::default();
-    inner.vt = VT_BLOB;
+    let mut inner = PROPVARIANT_0_0 {
+        vt: VT_BLOB,
+        ..Default::default()
+    };
     inner.Anonymous.blob = BLOB {
         cbSize: size as u32,
         pBlobData: raw.cast::<u8>(),
@@ -612,7 +621,8 @@ fn activate_process_loopback(pid: u32) -> windows::core::Result<IAudioClient> {
     let mut unk: Option<IUnknown> = None;
     unsafe { op.GetActivateResult(&mut hr, &mut unk)? };
     hr.ok()?;
-    unk.ok_or_else(|| windows::core::Error::from(E_FAIL))?.cast()
+    unk.ok_or_else(|| windows::core::Error::from(E_FAIL))?
+        .cast()
 }
 
 fn open_process_loopback(pid: u32) -> Result<(IAudioClient, StreamFormat), windows::core::Error> {
@@ -649,7 +659,8 @@ fn open_process_loopback(pid: u32) -> Result<(IAudioClient, StreamFormat), windo
     ))
 }
 
-fn open_system_loopback() -> Result<(IAudioClient, StreamFormat), Box<dyn std::error::Error + Send + Sync>> {
+fn open_system_loopback(
+) -> Result<(IAudioClient, StreamFormat), Box<dyn std::error::Error + Send + Sync>> {
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
@@ -764,7 +775,9 @@ fn capture_loop(
                     )
                 }
                 Err(e) if e.code() == E_NOTIMPL => {
-                    tracing::debug!("Process Loopback E_NOTIMPL; falling back to gated system loopback");
+                    tracing::debug!(
+                        "Process Loopback E_NOTIMPL; falling back to gated system loopback"
+                    );
                     legacy_forced = true;
                     continue;
                 }
@@ -777,7 +790,11 @@ fn capture_loop(
         } else {
             match open_system_loopback() {
                 Ok((client, stream)) => {
-                    tracing::info!(rate = stream.sample_rate as u32, channels = stream.channels, "legacy loopback capture opened");
+                    tracing::info!(
+                        rate = stream.sample_rate as u32,
+                        channels = stream.channels,
+                        "legacy loopback capture opened"
+                    );
                     (client, stream, CaptureMode::LegacySystemFallback)
                 }
                 Err(e) => {
@@ -964,7 +981,10 @@ fn pump(
                     match stream.format {
                         SampleFormat::F32 => {
                             let samples = unsafe {
-                                std::slice::from_raw_parts(data as *const f32, count * stream.channels)
+                                std::slice::from_raw_parts(
+                                    data as *const f32,
+                                    count * stream.channels,
+                                )
                             };
                             for frame in samples.chunks_exact(stream.channels) {
                                 let sum: f32 = frame.iter().sum();
@@ -973,7 +993,10 @@ fn pump(
                         }
                         SampleFormat::I16 => {
                             let samples = unsafe {
-                                std::slice::from_raw_parts(data as *const i16, count * stream.channels)
+                                std::slice::from_raw_parts(
+                                    data as *const i16,
+                                    count * stream.channels,
+                                )
                             };
                             for frame in samples.chunks_exact(stream.channels) {
                                 let sum: f32 = frame.iter().map(|s| *s as f32 / 32768.0).sum();
@@ -1167,9 +1190,7 @@ const CONTRAST_GAMMA: f32 = 1.6;
 
 impl Default for SpectrumDynamics {
     fn default() -> Self {
-        Self {
-            env_peak_db: -44.0,
-        }
+        Self { env_peak_db: -44.0 }
     }
 }
 
@@ -1201,7 +1222,9 @@ impl SpectrumDynamics {
         if clamped_peak > self.env_peak_db {
             self.env_peak_db = clamped_peak;
         } else {
-            self.env_peak_db = (self.env_peak_db - 0.14).max(clamped_peak).max(AGC_MIN_PEAK_DB);
+            self.env_peak_db = (self.env_peak_db - 0.14)
+                .max(clamped_peak)
+                .max(AGC_MIN_PEAK_DB);
         }
     }
 }
@@ -1617,9 +1640,9 @@ mod tests {
 
     #[test]
     fn frame_cadence_matches_60fps_target() {
-        assert!(
+        const _: () = assert!(
             FRAME_INTERVAL_MS <= 16,
-            "spectrum emission interval {FRAME_INTERVAL_MS}ms is too coarse for fluid motion"
+            "spectrum emission interval is too coarse for fluid motion"
         );
     }
 
@@ -1847,20 +1870,36 @@ mod process_match_tests {
 
     #[test]
     fn matches_exe_name_case_insensitively() {
-        assert!(source_app_matches_process("Spotify.exe", "spotify.exe", None));
-        assert!(source_app_matches_process("cloudmusic", "cloudmusic.exe", None));
+        assert!(source_app_matches_process(
+            "Spotify.exe",
+            "spotify.exe",
+            None
+        ));
+        assert!(source_app_matches_process(
+            "cloudmusic",
+            "cloudmusic.exe",
+            None
+        ));
         assert!(source_app_matches_process(
             r"C:\Program Files\Netease\CloudMusic\cloudmusic.exe",
             "cloudmusic.exe",
             None
         ));
-        assert!(!source_app_matches_process("msedge.exe", "cloudmusic.exe", None));
+        assert!(!source_app_matches_process(
+            "msedge.exe",
+            "cloudmusic.exe",
+            None
+        ));
     }
 
     #[test]
     fn matches_uwp_aumid_verbatim() {
         let aumid = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
-        assert!(source_app_matches_process(aumid, "AppleMusic.exe", Some(aumid)));
+        assert!(source_app_matches_process(
+            aumid,
+            "AppleMusic.exe",
+            Some(aumid)
+        ));
         assert!(!source_app_matches_process(
             aumid,
             "QQMusic.exe",

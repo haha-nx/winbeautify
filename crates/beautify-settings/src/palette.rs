@@ -118,14 +118,26 @@ mod tests {
         config.ui.theme = beautify_core::config::Theme::Dark;
         let light = Palette::resolve(&config, true);
         assert!(light.light, "always follows system light");
-        assert!(light.accent.luminance() < 0.2, "light theme uses dark accent");
-        assert!(light.on_accent.luminance() > 0.9, "dark accent uses white text");
+        assert!(
+            light.accent.luminance() < 0.2,
+            "light theme uses dark accent"
+        );
+        assert!(
+            light.on_accent.luminance() > 0.9,
+            "dark accent uses white text"
+        );
 
         config.ui.theme = beautify_core::config::Theme::Light;
         let dark = Palette::resolve(&config, false);
         assert!(!dark.light, "always follows system dark");
-        assert!(dark.accent.luminance() > 0.7, "dark theme uses light accent");
-        assert!(dark.on_accent.luminance() < 0.2, "light accent uses dark text");
+        assert!(
+            dark.accent.luminance() > 0.7,
+            "dark theme uses light accent"
+        );
+        assert!(
+            dark.on_accent.luminance() < 0.2,
+            "light accent uses dark text"
+        );
     }
 
     #[test]

@@ -35,9 +35,7 @@ use std::time::Duration;
 
 use crate::host::AppContext;
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
 /// Flag passed when relaunching after a self-update or installer completion
 /// so the newly started process launches silently to the tray.
@@ -69,7 +67,10 @@ impl UpdateCheckState {
             return (format!("{current_version}（正在检查…）"), has_update);
         }
         if let Some(release) = &self.available {
-            return (format!("{current_version}（发现新版本 {}）", release.tag), true);
+            return (
+                format!("{current_version}（发现新版本 {}）", release.tag),
+                true,
+            );
         }
         if self.last_error.is_some() {
             return (format!("{current_version}（检查失败）"), false);
@@ -198,7 +199,7 @@ fn run_check(app: AppContext, notify_user: bool) {
         }
     }
 
-    app.dispatch(|ctx| crate::settings::refresh(ctx));
+    app.dispatch(crate::settings::refresh);
     UPDATE_IN_PROGRESS.store(false, Ordering::Release);
 }
 
@@ -248,17 +249,17 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
     match resolved {
         Err(e) => {
             state.update_status.write().installing = false;
-            app.dispatch(|ctx| crate::settings::refresh(ctx));
+            app.dispatch(crate::settings::refresh);
             state.notify("检查更新失败", &e);
         }
         Ok(None) => {
             state.update_status.write().installing = false;
-            app.dispatch(|ctx| crate::settings::refresh(ctx));
+            app.dispatch(crate::settings::refresh);
             state.notify("已是最新版本", &format!("当前版本 v{current}"));
         }
         Ok(Some(release)) => {
             state.update_status.write().installing = true;
-            app.dispatch(|ctx| crate::settings::refresh(ctx));
+            app.dispatch(crate::settings::refresh);
 
             let staging = beautify_core::paths::data_dir().join("update");
             match beautify_update::stage(&release, &staging) {
@@ -267,19 +268,19 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
                     status.installing = false;
                     status.last_error = Some(e.clone());
                     drop(status);
-                    app.dispatch(|ctx| crate::settings::refresh(ctx));
+                    app.dispatch(crate::settings::refresh);
                     state.notify("下载更新失败", &e);
                 }
                 Ok(setup_exe) => match launch_installer(&setup_exe) {
                     Ok(()) => {
-                        app.dispatch(|ctx| crate::shutdown(ctx));
+                        app.dispatch(crate::shutdown);
                     }
                     Err(e) => {
                         let mut status = state.update_status.write();
                         status.installing = false;
                         status.last_error = Some(e.clone());
                         drop(status);
-                        app.dispatch(|ctx| crate::settings::refresh(ctx));
+                        app.dispatch(crate::settings::refresh);
                         state.notify("启动更新程序失败", &e);
                     }
                 },
@@ -306,9 +307,7 @@ fn nsis_dir_raw_arg(install_dir: &Path) -> String {
 fn launch_installer(setup_exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
-    let install_dir = exe
-        .parent()
-        .ok_or_else(|| "无法定位安装目录".to_string())?;
+    let install_dir = exe.parent().ok_or_else(|| "无法定位安装目录".to_string())?;
     let dir_arg = nsis_dir_raw_arg(install_dir);
     std::process::Command::new(setup_exe)
         .raw_arg("/S")
@@ -345,10 +344,7 @@ fn parse_helper_args<I: IntoIterator<Item = String>>(
                 i += 2;
             }
             "--parent" => {
-                parent = args
-                    .get(i + 1)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                parent = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 i += 2;
             }
             "--update-version" => {
@@ -429,7 +425,8 @@ fn run_helper(payload: &Path, parent: u32, version: Option<&str>) -> i32 {
 fn wait_parent_exit(pid: u32) -> Result<(), String> {
     match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
         Ok(handle) => {
-            let outcome = unsafe { WaitForSingleObject(handle, PARENT_EXIT_TIMEOUT.as_millis() as u32) };
+            let outcome =
+                unsafe { WaitForSingleObject(handle, PARENT_EXIT_TIMEOUT.as_millis() as u32) };
             unsafe {
                 let _ = CloseHandle(handle);
             }
@@ -498,7 +495,8 @@ mod tests {
             "--parent".to_string(),
             "1234".to_string(),
         ];
-        let (payload, parent, version) = parse_helper_args(argv).expect("the flags must be recognized");
+        let (payload, parent, version) =
+            parse_helper_args(argv).expect("the flags must be recognized");
         assert_eq!(payload, PathBuf::from(r"C:\staging\0.2.1\payload"));
         assert_eq!(parent, 1234);
         assert_eq!(version, None);

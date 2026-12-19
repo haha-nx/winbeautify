@@ -271,7 +271,13 @@ pub fn collapsed_width(
     text_width: f32,
     preview_width: bool,
 ) -> f32 {
-    collapsed_width_for(cfg, metrics, text_width, preview_width, cfg.media.show_spectrum)
+    collapsed_width_for(
+        cfg,
+        metrics,
+        text_width,
+        preview_width,
+        cfg.media.show_spectrum,
+    )
 }
 
 pub fn collapsed_width_for(
@@ -323,7 +329,8 @@ pub fn airpods_section_height(
     if has_media {
         (AIRPODS_STRIP_GAP + AIRPODS_STRIP_H) * s
     } else {
-        (CARD_PAD * 2.0 + AIRPODS_SOLO_HDR_H + 8.0 + AIRPODS_METERS_H + 10.0 + AIRPODS_ACTION_BAR_H) * s
+        (CARD_PAD * 2.0 + AIRPODS_SOLO_HDR_H + 8.0 + AIRPODS_METERS_H + 10.0 + AIRPODS_ACTION_BAR_H)
+            * s
     }
 }
 
@@ -423,7 +430,12 @@ pub fn notice_banner_box(
         let bottom = shell.bottom - 10.0 * s;
         Rect::new(left, (bottom - h).max(shell.top + pad), right, bottom)
     } else {
-        Rect::new(left, shell.top + pad, right, (shell.bottom - pad).max(shell.top + pad))
+        Rect::new(
+            left,
+            shell.top + pad,
+            right,
+            (shell.bottom - pad).max(shell.top + pad),
+        )
     }
 }
 
@@ -521,7 +533,13 @@ pub fn collapsed_agent_chips_layout(
     let badge_sum: f32 = specs
         .iter()
         .take(k)
-        .map(|sp| if sp.count_w > 0.0 { count_gap + sp.count_w } else { 0.0 })
+        .map(|sp| {
+            if sp.count_w > 0.0 {
+                count_gap + sp.count_w
+            } else {
+                0.0
+            }
+        })
         .sum();
     let fixed = left_pad
         + right_pad
@@ -596,7 +614,12 @@ pub fn window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
 }
 
 /// Interpolated outer capsule geometry anchored horizontally centered at `window` top.
-pub fn morphed_shell(window: Rect, pill_width: f32, expand_t: f32, metrics: &Metrics) -> (Rect, f32) {
+pub fn morphed_shell(
+    window: Rect,
+    pill_width: f32,
+    expand_t: f32,
+    metrics: &Metrics,
+) -> (Rect, f32) {
     let (shell, radius, _) = morphed_shell_with_split(
         window,
         pill_width,
@@ -631,7 +654,11 @@ pub fn morphed_shell_liquid(
     let pill_h = PILL_HEIGHT * s;
 
     let badge_w = if split_badge_w > 0.0 && sep > 0.002 && t < 0.08 {
-        lerp(pill_h, split_badge_w.max(pill_h), (sep * 1.18).clamp(0.0, 1.0))
+        lerp(
+            pill_h,
+            split_badge_w.max(pill_h),
+            (sep * 1.18).clamp(0.0, 1.0),
+        )
     } else {
         0.0
     };
@@ -656,7 +683,12 @@ pub fn morphed_shell_liquid(
         let b_left = shell.right + gap;
         let cy = shell.top + pill_h * 0.5;
         let d = SPLIT_BADGE_SIZE * s;
-        Some(Rect::new(b_left, cy - d * 0.5, b_left + badge_w, cy + d * 0.5))
+        Some(Rect::new(
+            b_left,
+            cy - d * 0.5,
+            b_left + badge_w,
+            cy + d * 0.5,
+        ))
     } else {
         None
     };
@@ -694,7 +726,15 @@ pub fn morphed_shell_with_split(
     } else {
         0.0
     };
-    morphed_shell_liquid(window, pill_width, split_badge_w, expand_t, sep, card_height, metrics)
+    morphed_shell_liquid(
+        window,
+        pill_width,
+        split_badge_w,
+        expand_t,
+        sep,
+        card_height,
+        metrics,
+    )
 }
 
 pub fn collapsed_layout(shell: Rect, show_spectrum: bool, metrics: &Metrics) -> CollapsedLayout {
@@ -780,18 +820,8 @@ pub fn expanded_layout(
     } else {
         (inner_right - 10.0 * s).max(meta_left)
     };
-    let line1 = Rect::new(
-        meta_left,
-        cover.top,
-        meta_right,
-        cover.top + cover_w * 0.54,
-    );
-    let line2 = Rect::new(
-        meta_left,
-        line1.bottom,
-        meta_right,
-        cover.bottom,
-    );
+    let line1 = Rect::new(meta_left, cover.top, meta_right, cover.top + cover_w * 0.54);
+    let line2 = Rect::new(meta_left, line1.bottom, meta_right, cover.bottom);
 
     let prog_top = cover.bottom + 12.0 * s;
     let prog_bottom = prog_top + CARD_PROGRESS_H * s;
@@ -935,7 +965,12 @@ pub fn airpods_card_layout(
     } else if model.has_case() {
         let cell_w = ((right - left - meter_gap * 2.0) / 3.0).max(24.0);
         [
-            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left,
+                meters_top,
+                left + cell_w,
+                meters_top + meters_h,
+            )),
             Some(Rect::new(
                 left + cell_w + meter_gap,
                 meters_top,
@@ -952,7 +987,12 @@ pub fn airpods_card_layout(
     } else {
         let cell_w = ((right - left - meter_gap) * 0.5).max(24.0);
         [
-            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left,
+                meters_top,
+                left + cell_w,
+                meters_top + meters_h,
+            )),
             Some(Rect::new(
                 left + cell_w + meter_gap,
                 meters_top,
@@ -1167,7 +1207,10 @@ pub fn hit_test_with_notice(
         }
     }
     if !has_media {
-        if airpods_model.is_none() && agent_count > 0 && solo_agent_header_rect(shell, metrics).contains(x, y) {
+        if airpods_model.is_none()
+            && agent_count > 0
+            && solo_agent_header_rect(shell, metrics).contains(x, y)
+        {
             return Some(IslandHit::Collapse);
         }
         if airpods_model.is_none() && agent_count == 0 && has_notice {
@@ -1238,7 +1281,10 @@ mod tests {
     fn island_album_cover_rounding_and_independent_80_percent_scale() {
         let mut cfg = Config::default();
         let m = island_metrics(&cfg, 96);
-        assert!((m.scale - 0.80).abs() < 1e-4, "default island shrinks to 80% baseline");
+        assert!(
+            (m.scale - 0.80).abs() < 1e-4,
+            "default island shrinks to 80% baseline"
+        );
         assert!(
             (PILL_LYRIC_PX - CARD_LINE1_PX).abs() < f32::EPSILON,
             "collapsed pill lyric font size must match expanded card line1 size"
@@ -1285,7 +1331,9 @@ mod tests {
         let badge = badge.expect("split badge present while collapsed");
         let chips = collapsed_agent_chips_layout(badge, &specs, &m);
         assert_eq!(chips.len(), 2);
-        let b0 = chips[0].count_badge.expect("count > 1 gets rounded square badge");
+        let b0 = chips[0]
+            .count_badge
+            .expect("count > 1 gets rounded square badge");
         assert!(b0.left > chips[0].text.right);
         assert!(chips[1].count_badge.is_none());
         assert!(chips[1].icon.left > b0.right);
@@ -1349,11 +1397,25 @@ mod tests {
         assert!(exp.toggle.top >= exp.progress_hit.bottom);
         assert!(exp.toggle.bottom <= shell.bottom);
         assert_eq!(
-            hit_test(shell, 1.0, true, exp.progress_hit.center_x(), exp.progress_hit.center_y(), &m),
+            hit_test(
+                shell,
+                1.0,
+                true,
+                exp.progress_hit.center_x(),
+                exp.progress_hit.center_y(),
+                &m
+            ),
             Some(IslandHit::Progress)
         );
         assert_eq!(
-            hit_test(shell, 1.0, true, exp.toggle.center_x(), exp.toggle.center_y(), &m),
+            hit_test(
+                shell,
+                1.0,
+                true,
+                exp.toggle.center_x(),
+                exp.toggle.center_y(),
+                &m
+            ),
             Some(IslandHit::Transport(Transport::Toggle))
         );
     }
@@ -1387,7 +1449,11 @@ mod tests {
         // Stage 2 mid-stretch (~310ms): capsule stretches with lively elastic overshoot past 1.0.
         let mid = entrance_frame(0.31, &m);
         assert!(!mid.settled);
-        assert!(mid.stretch > 1.01, "expected elastic stretch overshoot, got {}", mid.stretch);
+        assert!(
+            mid.stretch > 1.01,
+            "expected elastic stretch overshoot, got {}",
+            mid.stretch
+        );
         assert!(mid.content_reveal > 0.4);
 
         // End of entrance: cleanly settled to exact identity resting values.
@@ -1480,7 +1546,10 @@ mod tests {
         let metrics = island_metrics(&cfg, 144);
         let (cw, ch) = collapsed_window_size(&cfg, &metrics);
         let (ew, eh) = window_size(&cfg, &metrics);
-        assert_eq!(cw, ew, "horizontal animations must never need window resizes");
+        assert_eq!(
+            cw, ew,
+            "horizontal animations must never need window resizes"
+        );
         assert!(
             ch * 4 < eh,
             "collapsed backing height ({ch}) should be at least 4x smaller than expanded ({eh})"

@@ -14,13 +14,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 
@@ -367,7 +367,9 @@ impl Painter {
                 canvas.fill_rounded(
                     *rect,
                     metrics.px(6.0),
-                    palette.accent.with_alpha(if palette.light { 0.12 } else { 0.16 }),
+                    palette
+                        .accent
+                        .with_alpha(if palette.light { 0.12 } else { 0.16 }),
                 );
             } else if interaction.hover_tab == Some(*tab) {
                 canvas.fill_rounded(*rect, metrics.px(6.0), palette.hover);
@@ -477,7 +479,9 @@ impl Painter {
                 canvas.fill_rounded(
                     *rect,
                     metrics.px(12.0),
-                    palette.accent.with_alpha(if palette.light { 0.12 } else { 0.16 }),
+                    palette
+                        .accent
+                        .with_alpha(if palette.light { 0.12 } else { 0.16 }),
                 );
             } else if interaction.hover_segment == Some(*segment) {
                 canvas.fill_rounded(*rect, metrics.px(12.0), palette.hover);
@@ -1176,11 +1180,19 @@ impl Painter {
         let conn_bg = if snap.connecting {
             palette.accent.with_alpha(0.55)
         } else if snap.connected {
-            palette.danger.with_alpha(if conn_hover { 0.22 } else { 0.12 })
+            palette
+                .danger
+                .with_alpha(if conn_hover { 0.22 } else { 0.12 })
         } else {
-            palette.accent.with_alpha(if conn_hover { 0.96 } else { 0.86 })
+            palette
+                .accent
+                .with_alpha(if conn_hover { 0.96 } else { 0.86 })
         };
-        let conn_fg = if snap.connected { palette.danger } else { palette.on_accent };
+        let conn_fg = if snap.connected {
+            palette.danger
+        } else {
+            palette.on_accent
+        };
         let conn_label = if snap.connecting {
             "连接中…"
         } else if snap.connected {
@@ -1258,7 +1270,13 @@ impl Painter {
             };
             let val_str = pod
                 .battery
-                .map(|p| if pod.charging { format!("{p}% ⚡") } else { format!("{p}%") })
+                .map(|p| {
+                    if pod.charging {
+                        format!("{p}% ⚡")
+                    } else {
+                        format!("{p}%")
+                    }
+                })
                 .unwrap_or_else(|| "--".to_string());
             self.text_in(canvas, val_r, &val_str, &metric_val_fmt, val_color);
 
@@ -1274,7 +1292,8 @@ impl Painter {
                 palette.text.with_alpha(0.12),
             );
             if let Some(pct) = pod.battery {
-                let fw = (bar_track.width() * (pct.min(100) as f32 / 100.0)).max(bar_track.height());
+                let fw =
+                    (bar_track.width() * (pct.min(100) as f32 / 100.0)).max(bar_track.height());
                 let fill = Rect::new(
                     bar_track.left,
                     bar_track.top,
@@ -1324,7 +1343,11 @@ impl Painter {
             canvas.fill_rounded(
                 knob,
                 knob_d * 0.5,
-                if on { palette.on_accent } else { palette.panel.with_alpha(0.95) },
+                if on {
+                    palette.on_accent
+                } else {
+                    palette.panel.with_alpha(0.95)
+                },
             );
         }
 
@@ -1350,7 +1373,13 @@ impl Painter {
             metrics.px(5.0),
             palette.accent.with_alpha(if s_hover { 0.22 } else { 0.12 }),
         );
-        self.text_in(canvas, ap.settings_btn, "耳机设置", &btn_fmt, palette.accent);
+        self.text_in(
+            canvas,
+            ap.settings_btn,
+            "耳机设置",
+            &btn_fmt,
+            palette.accent,
+        );
         Ok(())
     }
 
@@ -1368,8 +1397,7 @@ impl Painter {
         }
         let target = self.target.clone()?;
         let bytes = std::fs::read(path).ok()?;
-        let bitmap =
-            unsafe { scaled_bitmap_from_bytes(&target, &self.wic, &bytes, max_w, max_h) }?;
+        let bitmap = unsafe { scaled_bitmap_from_bytes(&target, &self.wic, &bytes, max_w, max_h) }?;
         if self.thumbnails.len() >= THUMBNAIL_CACHE {
             self.thumbnails.remove(0);
         }
@@ -1414,6 +1442,7 @@ fn star_points(centre: (f32, f32), outer: f32, inner: f32) -> Vec<(f32, f32)> {
 /// the delete cross are measured to as well, so the three row buttons read
 /// as one size. The needle points to the bottom left, the way a pin leans
 /// when it is stuck into the page.
+#[allow(clippy::approx_constant)]
 const PIN_OUTER: [(f32, f32); 88] = [
     (0.9742, -0.3184),
     (0.3188, -0.9729),
@@ -1561,12 +1590,22 @@ fn draw_flyout_airpods_icon(canvas: &Canvas<'_>, bounds: Rect, color: Rgba, mode
         let cw = side * 0.22;
         let ch = side * 0.42;
         canvas.fill_rounded(
-            Rect::new(cx - side * 0.44, cy - side * 0.04, cx - side * 0.44 + cw, cy - side * 0.04 + ch),
+            Rect::new(
+                cx - side * 0.44,
+                cy - side * 0.04,
+                cx - side * 0.44 + cw,
+                cy - side * 0.04 + ch,
+            ),
             cw * 0.46,
             color,
         );
         canvas.fill_rounded(
-            Rect::new(cx + side * 0.44 - cw, cy - side * 0.04, cx + side * 0.44, cy - side * 0.04 + ch),
+            Rect::new(
+                cx + side * 0.44 - cw,
+                cy - side * 0.04,
+                cx + side * 0.44,
+                cy - side * 0.04 + ch,
+            ),
             cw * 0.46,
             color,
         );
@@ -1576,10 +1615,30 @@ fn draw_flyout_airpods_icon(canvas: &Canvas<'_>, bounds: Rect, color: Rgba, mode
         let sw = (side * 0.14).max(1.6);
         let sh = side * 0.46;
         let gap = side * 0.08;
-        let lh = Rect::new(cx - gap * 0.5 - hw, cy - side * 0.35, cx - gap * 0.5, cy - side * 0.35 + hh);
-        let ls = Rect::new(lh.right - sw, lh.top + hh * 0.5, lh.right, (lh.top + hh * 0.5 + sh).min(cy + side * 0.44));
-        let rh = Rect::new(cx + gap * 0.5, cy - side * 0.35, cx + gap * 0.5 + hw, cy - side * 0.35 + hh);
-        let rs = Rect::new(rh.left, rh.top + hh * 0.5, rh.left + sw, (rh.top + hh * 0.5 + sh).min(cy + side * 0.44));
+        let lh = Rect::new(
+            cx - gap * 0.5 - hw,
+            cy - side * 0.35,
+            cx - gap * 0.5,
+            cy - side * 0.35 + hh,
+        );
+        let ls = Rect::new(
+            lh.right - sw,
+            lh.top + hh * 0.5,
+            lh.right,
+            (lh.top + hh * 0.5 + sh).min(cy + side * 0.44),
+        );
+        let rh = Rect::new(
+            cx + gap * 0.5,
+            cy - side * 0.35,
+            cx + gap * 0.5 + hw,
+            cy - side * 0.35 + hh,
+        );
+        let rs = Rect::new(
+            rh.left,
+            rh.top + hh * 0.5,
+            rh.left + sw,
+            (rh.top + hh * 0.5 + sh).min(cy + side * 0.44),
+        );
         canvas.fill_rounded(lh, hh * 0.46, color);
         canvas.fill_rounded(ls, sw * 0.48, color);
         canvas.fill_rounded(rh, hh * 0.46, color);
@@ -1602,12 +1661,7 @@ fn bar_points(centre: (f32, f32), arm: f32, thickness: f32, tilt: f32) -> [(f32,
     ]
 }
 
-pub(crate) fn fit_thumbnail_size(
-    src_w: u32,
-    src_h: u32,
-    max_w: u32,
-    max_h: u32,
-) -> (u32, u32) {
+pub(crate) fn fit_thumbnail_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
         return (0, 0);
     }

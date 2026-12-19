@@ -16,7 +16,7 @@
 //!    on the XAML UI thread, one `WM_COPYDATA` command at a time.
 
 use beautify_taskbar_tap::protocol::{
-    COPYDATA_MAGIC, DLL_FILE_NAME, READY_EVENT_NAME, TapCommand, TAP_WINDOW_CLASS,
+    TapCommand, COPYDATA_MAGIC, DLL_FILE_NAME, READY_EVENT_NAME, TAP_WINDOW_CLASS,
 };
 
 use std::os::windows::ffi::OsStrExt;
@@ -29,8 +29,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetWindowThreadProcessId, IsWindow, SendMessageTimeoutW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, HOOKPROC, HWND_MESSAGE,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WH_CALLWNDPROC, WM_COPYDATA, WM_NULL,
+    UnhookWindowsHookEx, HHOOK, HOOKPROC, HWND_MESSAGE, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SMTO_ERRORONEXIT, WH_CALLWNDPROC, WM_COPYDATA, WM_NULL,
 };
 
 /// How long the host waits for the injected DLL to finish connecting before
@@ -112,7 +112,10 @@ pub fn inject(taskbar: HWND) -> Result<Hook, String> {
             .ok_or_else(|| "TAP DLL has no tap_hook_proc export".to_string())?
     };
     let hook_proc: HOOKPROC = Some(unsafe {
-        core::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>(proc)
+        core::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
+        >(proc)
     });
 
     let mut pid = 0u32;

@@ -30,4 +30,6 @@ pub mod switch;
 
 pub use device::{watch_default_device, AudioDevice, DeviceKind, DeviceWatcher, Flow};
 pub use policy::available as policy_available;
-pub use switch::{set_default_device, switch, Cycle, SwitchError, SwitchMode, SwitchOutcome, MIN_SELECTED};
+pub use switch::{
+    set_default_device, switch, Cycle, SwitchError, SwitchMode, SwitchOutcome, MIN_SELECTED,
+};

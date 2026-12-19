@@ -12,20 +12,17 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::{
-    SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
-};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetForegroundWindow, GetWindowLongPtrW, KillTimer, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, CHILDID_SELF, CREATESTRUCTW,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HC_ACTION, HHOOK, HMENU, MSG, MSLLHOOKSTRUCT,
-    OBJID_WINDOW, PM_REMOVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
-    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    GetForegroundWindow, GetWindowLongPtrW, KillTimer, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, CHILDID_SELF, CREATESTRUCTW, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA,
+    HC_ACTION, HHOOK, HMENU, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_REMOVE, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN,
+    WM_NCRBUTTONDOWN, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::state::AppState;
@@ -89,11 +86,7 @@ unsafe extern "system" fn host_outside_mouse_hook(
     if code == HC_ACTION as i32
         && matches!(
             wparam.0 as u32,
-            WM_LBUTTONDOWN
-                | WM_RBUTTONDOWN
-                | WM_MBUTTONDOWN
-                | WM_NCLBUTTONDOWN
-                | WM_NCRBUTTONDOWN
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
         )
     {
         let raw = ISLAND_OUTSIDE_TARGET.load(Ordering::Acquire);
@@ -299,7 +292,13 @@ impl AppContext {
         // Reclaim any undelivered dispatch closures queued right before quit.
         let mut leftover = MSG::default();
         while unsafe {
-            PeekMessageW(&mut leftover, Some(hwnd), WM_APP_DISPATCH, WM_APP_DISPATCH, PM_REMOVE)
+            PeekMessageW(
+                &mut leftover,
+                Some(hwnd),
+                WM_APP_DISPATCH,
+                WM_APP_DISPATCH,
+                PM_REMOVE,
+            )
         }
         .as_bool()
         {
@@ -337,12 +336,7 @@ impl AppContext {
     }
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         let ctx_ptr = cs.lpCreateParams as *mut AppContext;
@@ -382,7 +376,12 @@ unsafe extern "system" fn wndproc(
         }
         WM_DISPLAYCHANGE => {
             unsafe {
-                let _ = SetTimer(Some(hwnd), TIMER_DISPLAY_CHANGED, TOPOLOGY_DEBOUNCE_MS, None);
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_DISPLAY_CHANGED,
+                    TOPOLOGY_DEBOUNCE_MS,
+                    None,
+                );
             }
             LRESULT(0)
         }

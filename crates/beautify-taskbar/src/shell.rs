@@ -39,8 +39,14 @@ pub fn all_taskbars() -> Vec<HWND> {
     }
     let mut prev = HWND::default();
     loop {
-        let Ok(next) = (unsafe { FindWindowExW(None, Some(prev), w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) })
-        else {
+        let Ok(next) = (unsafe {
+            FindWindowExW(
+                None,
+                Some(prev),
+                w!("Shell_SecondaryTrayWnd"),
+                PCWSTR::null(),
+            )
+        }) else {
             break;
         };
         if next.is_invalid() {
@@ -78,7 +84,8 @@ pub fn is_autohide_enabled() -> bool {
 /// taskbar. Used to keep the widget bar from covering it.
 pub fn tray_rect() -> Option<Rect> {
     let parent = primary_taskbar()?;
-    let hwnd = unsafe { FindWindowExW(Some(parent), None, w!("TrayNotifyWnd"), PCWSTR::null()) }.ok()?;
+    let hwnd =
+        unsafe { FindWindowExW(Some(parent), None, w!("TrayNotifyWnd"), PCWSTR::null()) }.ok()?;
     if hwnd.is_invalid() {
         return None;
     }
@@ -181,8 +188,8 @@ pub fn any_maximized_on(monitor: Rect) -> bool {
         if !is_candidate_window(hwnd) {
             return windows::core::BOOL(1);
         }
-        let maximized = unsafe { IsZoomed(hwnd) }.as_bool()
-            || has_style(hwnd, GWL_STYLE, WS_MAXIMIZE.0 as i32);
+        let maximized =
+            unsafe { IsZoomed(hwnd) }.as_bool() || has_style(hwnd, GWL_STYLE, WS_MAXIMIZE.0 as i32);
         if !maximized {
             return windows::core::BOOL(1);
         }
@@ -203,10 +210,7 @@ pub fn any_maximized_on(monitor: Rect) -> bool {
         found: false,
     };
     unsafe {
-        let _ = EnumWindows(
-            Some(callback),
-            LPARAM(&mut ctx as *mut Ctx as isize),
-        );
+        let _ = EnumWindows(Some(callback), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.found
 }

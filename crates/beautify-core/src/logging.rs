@@ -11,10 +11,7 @@ use crate::paths;
 /// `beautify_settings` and `beautify_flyout` each lost their warnings and errors
 /// (including the one that would have explained why a window never appeared).
 /// Listing what to *silence* means a new crate is covered the day it is added.
-const QUIET: [&str; 2] = [
-    "muda",
-    "tray_icon",
-];
+const QUIET: [&str; 2] = ["muda", "tray_icon"];
 
 /// The default filter directives for `level`.
 pub fn directives(level: &str) -> String {
@@ -204,8 +201,14 @@ mod tests {
         assert!(dir.join("winbeautify.1.log").exists());
         assert!(dir.join("winbeautify.2.log").exists());
         assert_eq!(std::fs::read(&log).unwrap().len(), 40);
-        assert_eq!(std::fs::read(dir.join("winbeautify.1.log")).unwrap().len(), 40);
-        assert_eq!(std::fs::read(dir.join("winbeautify.2.log")).unwrap().len(), 40);
+        assert_eq!(
+            std::fs::read(dir.join("winbeautify.1.log")).unwrap().len(),
+            40
+        );
+        assert_eq!(
+            std::fs::read(dir.join("winbeautify.2.log")).unwrap().len(),
+            40
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -101,53 +101,56 @@ where
     S: Fn() -> bool + Send + 'static,
     F: FnMut() + Send + 'static,
 {
-    std::thread::Builder::new().name(name.into()).spawn(move || {
-        let mut recent_panics: Vec<Instant> = Vec::new();
-        while !should_stop() {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut body));
-            match result {
-                Ok(()) => break,
-                Err(payload) => {
-                    let message = format_panic_payload(&*payload);
-                    let now = Instant::now();
-                    recent_panics.retain(|t| now.saturating_duration_since(*t) <= policy.window);
-                    recent_panics.push(now);
-                    let count = recent_panics.len();
-                    tracing::error!(
-                        worker = name,
-                        panics_in_window = count,
-                        "supervised worker panicked: {message}"
-                    );
-                    if count >= policy.max_panics || should_stop() {
-                        if count >= policy.max_panics {
-                            tracing::error!(
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut recent_panics: Vec<Instant> = Vec::new();
+            while !should_stop() {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut body));
+                match result {
+                    Ok(()) => break,
+                    Err(payload) => {
+                        let message = format_panic_payload(&*payload);
+                        let now = Instant::now();
+                        recent_panics
+                            .retain(|t| now.saturating_duration_since(*t) <= policy.window);
+                        recent_panics.push(now);
+                        let count = recent_panics.len();
+                        tracing::error!(
+                            worker = name,
+                            panics_in_window = count,
+                            "supervised worker panicked: {message}"
+                        );
+                        if count >= policy.max_panics || should_stop() {
+                            if count >= policy.max_panics {
+                                tracing::error!(
                                 worker = name,
                                 "supervised worker circuit breaker tripped after {count} panics"
                             );
-                            if let Some(ref b) = bus {
-                                b.publish(&Event::ModuleFaulted {
-                                    module: name,
-                                    message,
-                                });
+                                if let Some(ref b) = bus {
+                                    b.publish(&Event::ModuleFaulted {
+                                        module: name,
+                                        message,
+                                    });
+                                }
                             }
+                            break;
                         }
-                        break;
-                    }
-                    let delay = policy
-                        .backoffs
-                        .get(count.saturating_sub(1))
-                        .copied()
-                        .or_else(|| policy.backoffs.last().copied())
-                        .unwrap_or(Duration::from_secs(1));
-                    let start = Instant::now();
-                    while !should_stop() && start.elapsed() < delay {
-                        let remaining = delay.saturating_sub(start.elapsed());
-                        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                        let delay = policy
+                            .backoffs
+                            .get(count.saturating_sub(1))
+                            .copied()
+                            .or_else(|| policy.backoffs.last().copied())
+                            .unwrap_or(Duration::from_secs(1));
+                        let start = Instant::now();
+                        while !should_stop() && start.elapsed() < delay {
+                            let remaining = delay.saturating_sub(start.elapsed());
+                            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                        }
                     }
                 }
             }
-        }
-    })
+        })
 }
 
 /// Everything a module needs from the host at startup.
@@ -228,8 +231,9 @@ impl Registry {
                 continue;
             }
             let started = std::time::Instant::now();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| module.start(ctx.clone())))
-            {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                module.start(ctx.clone())
+            })) {
                 Ok(Ok(())) => tracing::info!(
                     module = module.name(),
                     ms = started.elapsed().as_millis() as u64,
@@ -396,7 +400,13 @@ mod tests {
         let faulted = Arc::new(AtomicBool::new(false));
         let f = Arc::clone(&faulted);
         let _sub = bus.subscribe(move |ev| {
-            if matches!(ev, Event::ModuleFaulted { module: "test-loop", .. }) {
+            if matches!(
+                ev,
+                Event::ModuleFaulted {
+                    module: "test-loop",
+                    ..
+                }
+            ) {
                 f.store(true, Ordering::SeqCst);
             }
         });

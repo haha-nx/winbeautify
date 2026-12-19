@@ -50,6 +50,7 @@ struct TrackerEffects {
 }
 
 /// Pure-Rust state machine merging Classic Bluetooth and BLE Continuity telemetry.
+#[derive(Default)]
 struct AirPodsTracker {
     snapshot: AirPodsSnapshot,
     classic_address: Option<u64>,
@@ -58,20 +59,6 @@ struct AirPodsTracker {
     ignored_lid_count: Option<u8>,
     ignore_until_gap: bool,
     popup_seq: u64,
-}
-
-impl Default for AirPodsTracker {
-    fn default() -> Self {
-        Self {
-            snapshot: AirPodsSnapshot::default(),
-            classic_address: None,
-            last_ble_ms: 0,
-            last_lid_count: None,
-            ignored_lid_count: None,
-            ignore_until_gap: false,
-            popup_seq: 0,
-        }
-    }
 }
 
 impl AirPodsTracker {
@@ -115,7 +102,8 @@ impl AirPodsTracker {
         let lid_count_changed = self
             .last_lid_count
             .is_some_and(|prev_c| prev_c != pkt.lid_open_count);
-        let gap_since_last = self.last_ble_ms == 0 || now_ms.saturating_sub(self.last_ble_ms) > 8_000;
+        let gap_since_last =
+            self.last_ble_ms == 0 || now_ms.saturating_sub(self.last_ble_ms) > 8_000;
 
         self.last_ble_ms = now_ms;
         self.last_lid_count = Some(pkt.lid_open_count);
@@ -138,14 +126,19 @@ impl AirPodsTracker {
         }
 
         let merge_pod = |old: AirPodsPodState, fresh: AirPodsPodState| AirPodsPodState {
-            battery: fresh.battery.or(if self.snapshot.connected { old.battery } else { None }),
+            battery: fresh.battery.or(if self.snapshot.connected {
+                old.battery
+            } else {
+                None
+            }),
             charging: fresh.charging,
         };
         self.snapshot.left = merge_pod(self.snapshot.left, pkt.left);
         self.snapshot.right = merge_pod(self.snapshot.right, pkt.right);
         self.snapshot.case = merge_pod(self.snapshot.case, pkt.case);
 
-        if gap_since_last || (lid_count_changed && Some(pkt.lid_open_count) != self.ignored_lid_count)
+        if gap_since_last
+            || (lid_count_changed && Some(pkt.lid_open_count) != self.ignored_lid_count)
         {
             self.ignore_until_gap = false;
         }
@@ -366,10 +359,7 @@ impl AirPodsModule {
         }
 
         let classic = query_classic_airpods();
-        let paired_dev = classic
-            .iter()
-            .find(|d| d.connected || d.paired)
-            .cloned();
+        let paired_dev = classic.iter().find(|d| d.connected || d.paired).cloned();
 
         let (name, addr) = match paired_dev {
             Some(dev) => (dev.name, Some(dev.address)),
@@ -378,7 +368,10 @@ impl AirPodsModule {
                 self.dismiss_popup();
                 return Ok(ConnectOutcome::OpenedPairingSettings);
             }
-            None => (snap.display_name().to_string(), self.shared.tracker.lock().classic_address),
+            None => (
+                snap.display_name().to_string(),
+                self.shared.tracker.lock().classic_address,
+            ),
         };
 
         {

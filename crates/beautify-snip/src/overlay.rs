@@ -41,27 +41,28 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
     GetStockObject, IntersectClipRect, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode,
-    SetTextColor, BACKGROUND_MODE, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    SetTextColor, BACKGROUND_MODE, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_GUI_FONT,
+    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC,
+    HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, LoadCursorW,
-    PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetWindowLongPtrW, SetTimer, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
-    CS_DBLCLKS, GWLP_USERDATA, GW_HWNDPREV, HC_ACTION, HWND_TOPMOST, IDC_CROSS, KBDLLHOOKSTRUCT,
-    MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOREDRAW, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_TIMER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, CS_DBLCLKS,
+    GWLP_USERDATA, GW_HWNDPREV, HC_ACTION, HWND_TOPMOST, IDC_CROSS, KBDLLHOOKSTRUCT, MSG,
+    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::{self, Shot};
@@ -263,14 +264,16 @@ impl Frame {
             ..Default::default()
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bitmap = match unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-        {
-            Ok(bitmap) if !bits.is_null() => bitmap,
-            _ => {
-                unsafe { let _ = DeleteDC(dc); };
-                return None;
-            }
-        };
+        let bitmap =
+            match unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+                Ok(bitmap) if !bits.is_null() => bitmap,
+                _ => {
+                    unsafe {
+                        let _ = DeleteDC(dc);
+                    };
+                    return None;
+                }
+            };
         let previous = unsafe { SelectObject(dc, bitmap.into()) };
         Some(Self {
             dc,
@@ -664,7 +667,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     } else {
                         // Enter takes the selection as it stands, which the
                         // window procedure already knows how to do.
-                        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key as usize), LPARAM(0));
+                        let _ =
+                            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key as usize), LPARAM(0));
                     }
                 }
                 // Swallow it: while the overlay is up, these two are ours.
@@ -785,7 +789,9 @@ fn compose_inner(session: &mut Session, dc: HDC, area: Area) {
                 unsafe { FillRect(dc, &rect, brush) };
             }
         }
-        unsafe { let _ = DeleteObject(brush.into()); };
+        unsafe {
+            let _ = DeleteObject(brush.into());
+        };
     }
 
     // 3. The pointer furniture, on top of the picture: where the pointer is,
@@ -897,7 +903,9 @@ fn draw_crosshair(session: &Session, dc: HDC, area: Area, cursor: (i32, i32)) {
             unsafe { FillRect(dc, &rect, brush) };
         }
     }
-    unsafe { let _ = DeleteObject(brush.into()); };
+    unsafe {
+        let _ = DeleteObject(brush.into());
+    };
 }
 
 /// How much of the surrounding screen the magnifier shows.
@@ -912,7 +920,10 @@ fn magnifier_area(session: &Session, cursor: (i32, i32)) -> Area {
     let monitor = session.cursor_monitor();
     let (width, height) = (session.screen.width, session.screen.height);
     let gap = 18;
-    let plate = (MAGNIFIER_SOURCE * MAGNIFIER_ZOOM, MAGNIFIER_SOURCE * MAGNIFIER_ZOOM + 18);
+    let plate = (
+        MAGNIFIER_SOURCE * MAGNIFIER_ZOOM,
+        MAGNIFIER_SOURCE * MAGNIFIER_ZOOM + 18,
+    );
 
     // Prefer down-right of the pointer, which is where a right-handed user is
     // not about to drag a selection.
@@ -1119,8 +1130,7 @@ fn copy_rows(shot: &Shot, area: Area, bits: &mut [u8], width: i32, clip: Area) {
         let source = (row as usize * source_stride) + area.left as usize * 4;
         let target = (row as usize * target_stride) + area.left as usize * 4;
         let bytes = area.width() as usize * 4;
-        bits[target..target + bytes]
-            .copy_from_slice(&shot.bgra[source..source + bytes]);
+        bits[target..target + bytes].copy_from_slice(&shot.bgra[source..source + bytes]);
     }
 }
 
@@ -1130,21 +1140,11 @@ fn copy_rows(shot: &Shot, area: Area, bits: &mut [u8], width: i32, clip: Area) {
 /// Nearest-neighbour by hand rather than through `StretchDIBits`, for the same
 /// reason as [`copy_rows`] — and because a screenshot tool is expected to show
 /// the pixel grid rather than a smoothed guess at it.
-fn expand(
-    shot: &Shot,
-    source: Area,
-    destination: Area,
-    bits: &mut [u8],
-    width: i32,
-    clip: Area,
-) {
+fn expand(shot: &Shot, source: Area, destination: Area, bits: &mut [u8], width: i32, clip: Area) {
     if source.is_empty() || destination.is_empty() {
         return;
     }
-    if source.left < 0
-        || source.top < 0
-        || source.right > shot.width
-        || source.bottom > shot.height
+    if source.left < 0 || source.top < 0 || source.right > shot.width || source.bottom > shot.height
     {
         return;
     }
@@ -1157,13 +1157,13 @@ fn expand(
         // Sample positions come from the unclipped `destination`, so a clip at
         // the top or left edge shows the part of the picture that belongs
         // there rather than the top-left corner of the whole patch.
-        let source_row = source.top
-            + ((row - destination.top) * source.height()) / destination.height();
+        let source_row =
+            source.top + ((row - destination.top) * source.height()) / destination.height();
         let source_base = source_row as usize * source_stride;
         let target_base = row as usize * target_stride;
         for column in area.left..area.right {
-            let source_column = source.left
-                + ((column - destination.left) * source.width()) / destination.width();
+            let source_column =
+                source.left + ((column - destination.left) * source.width()) / destination.width();
             let from = source_base + source_column as usize * 4;
             let to = target_base + column as usize * 4;
             bits[to..to + 4].copy_from_slice(&shot.bgra[from..from + 4]);
@@ -1201,7 +1201,11 @@ fn badge_plate(session: &Session, selection: Area) -> (Area, String) {
     // cannot overflow the plate.
     let (text_width, text_height) = measure_text(session.frame.dc, session.font, &label);
     let plate = (text_width + 16, text_height + 10);
-    let origin = badge_origin(selection, plate, (session.screen.width, session.screen.height));
+    let origin = badge_origin(
+        selection,
+        plate,
+        (session.screen.width, session.screen.height),
+    );
     let area = Area {
         left: origin.0,
         top: origin.1,
@@ -1307,7 +1311,9 @@ unsafe extern "system" fn window_proc(
                     );
                 }
             });
-            unsafe { let _ = EndPaint(hwnd, &paint); };
+            unsafe {
+                let _ = EndPaint(hwnd, &paint);
+            };
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -1360,7 +1366,8 @@ unsafe extern "system" fn window_proc(
                     // the same bright screen it was a moment ago, and a big
                     // selection is a megapixel that would otherwise be composed
                     // again on every mouse event.
-                    let strips = changed_strips(previous.unwrap_or(Area::EMPTY), next, 8, width, height);
+                    let strips =
+                        changed_strips(previous.unwrap_or(Area::EMPTY), next, 8, width, height);
                     tracing::debug!(?previous, ?next, strips = strips.len(), "drag");
                     dirty.extend(strips);
                 }
@@ -1480,7 +1487,10 @@ fn measure_text(dc: HDC, font: HGDIOBJ, text: &str) -> (i32, i32) {
         );
         SelectObject(dc, previous);
     }
-    (bounds.right - bounds.left, (bounds.bottom - bounds.top).max(14))
+    (
+        bounds.right - bounds.left,
+        (bounds.bottom - bounds.top).max(14),
+    )
 }
 
 fn intersects(area: Area, target: RECT) -> bool {
@@ -1565,12 +1575,18 @@ mod tests {
             right: W,
             bottom: 12,
         };
-        copy_rows(&shot, area, &mut frame, W, Area {
-            left: 0,
-            top: 0,
-            right: W,
-            bottom: H,
-        });
+        copy_rows(
+            &shot,
+            area,
+            &mut frame,
+            W,
+            Area {
+                left: 0,
+                top: 0,
+                right: W,
+                bottom: H,
+            },
+        );
 
         let blue = |y: i32| frame[(y * W * 4) as usize];
         for y in area.top..area.bottom {
@@ -1662,7 +1678,12 @@ mod tests {
                 bottom: 8,
             },
         );
-        let at = |x: i32, y: i32| (frame[((y * 8 + x) * 4) as usize], frame[((y * 8 + x) * 4 + 1) as usize]);
+        let at = |x: i32, y: i32| {
+            (
+                frame[((y * 8 + x) * 4) as usize],
+                frame[((y * 8 + x) * 4 + 1) as usize],
+            )
+        };
         assert_eq!(at(0, 0), (1, 1), "top-left is the source's top-left");
         assert_eq!(at(7, 0), (1, 2), "top-right is the source's top-right");
         assert_eq!(at(0, 7), (2, 1), "bottom-left is the source's bottom-left");
@@ -1714,7 +1735,12 @@ mod tests {
                 bottom: 4,
             },
         );
-        let at = |x: i32, y: i32| (frame[((y * 4 + x) * 4) as usize], frame[((y * 4 + x) * 4 + 1) as usize]);
+        let at = |x: i32, y: i32| {
+            (
+                frame[((y * 4 + x) * 4) as usize],
+                frame[((y * 4 + x) * 4 + 1) as usize],
+            )
+        };
         assert_eq!(at(0, 2), (1, 0), "destination row 2 samples source row 1");
         assert_eq!(at(2, 3), (1, 1));
         assert_eq!(at(0, 0), (0, 0), "the clipped-off half stays untouched");
@@ -1822,7 +1848,10 @@ mod tests {
     #[test]
     fn a_drag_past_the_edge_is_clamped_not_inverted() {
         let area = Area::from_drag((10, 10), (-40, -40)).clamped(200, 100);
-        assert_eq!((area.left, area.top, area.right, area.bottom), (0, 0, 10, 10));
+        assert_eq!(
+            (area.left, area.top, area.right, area.bottom),
+            (0, 0, 10, 10)
+        );
         let area = Area::from_drag((190, 90), (900, 900)).clamped(200, 100);
         assert_eq!(
             (area.left, area.top, area.right, area.bottom),
@@ -1845,9 +1874,15 @@ mod tests {
         // …but every edge is: the frame is drawn outside the selection, so the
         // bright area equals what will be captured.
         assert!(bands.iter().any(|band| band.contains(8, 50)), "left band");
-        assert!(bands.iter().any(|band| band.contains(111, 50)), "right band");
+        assert!(
+            bands.iter().any(|band| band.contains(111, 50)),
+            "right band"
+        );
         assert!(bands.iter().any(|band| band.contains(60, 18)), "top band");
-        assert!(bands.iter().any(|band| band.contains(60, 91)), "bottom band");
+        assert!(
+            bands.iter().any(|band| band.contains(60, 91)),
+            "bottom band"
+        );
         assert!(
             bands.iter().all(|band| {
                 band.right <= selection.left
@@ -1889,8 +1924,10 @@ mod tests {
             bottom: 200,
         };
         let (left, _) = badge_origin(at_the_edge, (70, 24), (1920, 1080));
-        assert!(left + 70 <= 1920, "the badge must not run off the right edge");
+        assert!(
+            left + 70 <= 1920,
+            "the badge must not run off the right edge"
+        );
         assert!(left >= 0);
     }
-
 }

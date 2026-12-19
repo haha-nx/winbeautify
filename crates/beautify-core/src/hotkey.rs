@@ -220,7 +220,11 @@ pub fn parse(spec: &str) -> Option<Binding> {
     let mut modifiers = Modifiers::NONE;
     let mut key: Option<u32> = None;
 
-    for part in spec.split('+').map(str::trim).filter(|part| !part.is_empty()) {
+    for part in spec
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
         match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => modifiers = modifiers.with(Modifier::Control, true),
             "alt" => modifiers = modifiers.with(Modifier::Alt, true),
@@ -260,9 +264,8 @@ fn key_of(name: &str) -> Option<u32> {
     }
     // Anything else has to be a name this module itself prints, so the two
     // directions cannot drift.
-    (0x01..=0xFF).find(|vk| {
-        name_of(*vk).is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-    })
+    (0x01..=0xFF)
+        .find(|vk| name_of(*vk).is_some_and(|candidate| candidate.eq_ignore_ascii_case(name)))
 }
 
 #[cfg(test)]
@@ -315,7 +318,9 @@ mod tests {
     fn every_printed_binding_parses_back_to_itself() {
         // The round trip is the property that matters: the settings window
         // writes what it prints, and the hotkey thread reads it.
-        let keys = [0x70u32, 0x72, 0x87, 'V' as u32, '1' as u32, 0x20, 0x2E, 0x26];
+        let keys = [
+            0x70u32, 0x72, 0x87, 'V' as u32, '1' as u32, 0x20, 0x2E, 0x26,
+        ];
         for virtual_key in keys {
             for bits in [0u8, 1, 2, 4, 8, 3, 15] {
                 let binding = Binding::new(Modifiers::from_bits(bits), virtual_key);

@@ -15,7 +15,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom,
 };
 use windows::Win32::System::Threading::{
@@ -118,7 +118,9 @@ fn process_exe_path(pid: u32) -> Option<PathBuf> {
     if !ok || len == 0 {
         return None;
     }
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buf[..len as usize],
+    )))
 }
 
 unsafe fn load_icon_bitmap(
@@ -273,7 +275,10 @@ mod tests {
 
     #[test]
     fn chatgpt_uses_same_bundled_icon_as_codex() {
-        assert_eq!(effective_icon_source(AgentSource::ChatGpt), AgentSource::Codex);
+        assert_eq!(
+            effective_icon_source(AgentSource::ChatGpt),
+            AgentSource::Codex
+        );
         assert_eq!(
             bundled_icon_bytes(AgentSource::ChatGpt),
             bundled_icon_bytes(AgentSource::Codex)

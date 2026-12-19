@@ -397,7 +397,9 @@ impl Painter {
                 canvas.fill_rounded(
                     rect,
                     metrics.px(6.0),
-                    palette.accent.with_alpha(if palette.light { 0.12 } else { 0.16 }),
+                    palette
+                        .accent
+                        .with_alpha(if palette.light { 0.12 } else { 0.16 }),
                 );
             } else if interaction.hover_nav == Some(index) {
                 canvas.fill_rounded(rect, metrics.px(6.0), palette.hover);
@@ -583,7 +585,8 @@ impl Painter {
                     self.text_in(canvas, row.label, &label, &label_format, palette.text);
                     if let Some(StatusKind::Clipboard) = row.field.badge {
                         if config.clipboard.enabled && !status.clipboard.is_empty() {
-                            let label_w = self.text.measure(&label, &label_format, row.label.width());
+                            let label_w =
+                                self.text.measure(&label, &label_format, row.label.width());
                             let badge_left = row.label.left + label_w + metrics.px(10.0);
                             let avail = (row.label.right - badge_left).max(0.0);
                             if avail > metrics.px(28.0) {
@@ -597,10 +600,12 @@ impl Painter {
                                 let top = row.label.center_y() - pill_h * 0.5;
                                 let inner_max = (avail - metrics.px(16.0)).max(0.0);
                                 let text = self.fitted(&status.clipboard, &small_format, inner_max);
-                                let width = (self.text.measure(&text, &small_format, 4096.0).max(0.0)
-                                    + metrics.px(16.0))
-                                .min(avail);
-                                let pill = Rect::new(badge_left, top, badge_left + width, top + pill_h);
+                                let width =
+                                    (self.text.measure(&text, &small_format, 4096.0).max(0.0)
+                                        + metrics.px(16.0))
+                                    .min(avail);
+                                let pill =
+                                    Rect::new(badge_left, top, badge_left + width, top + pill_h);
                                 canvas.fill_rounded(pill, pill_h * 0.5, colour.with_alpha(0.16));
                                 self.text_in(canvas, pill, &text, &box_format, colour);
                             }
@@ -933,8 +938,7 @@ impl Painter {
                     let Some(tick) = parts.boxes.get(index).copied() else {
                         break;
                     };
-                    let hovered_box =
-                        hovered && interaction.hover_part == Some(Part::Box(index));
+                    let hovered_box = hovered && interaction.hover_part == Some(Part::Box(index));
 
                     // The tick: an outline box when off; when on, the accent
                     // fills the box and a checkmark in the on-accent colour
@@ -947,7 +951,12 @@ impl Painter {
                             // The box itself is already the accent colour, so
                             // the hover shows as a ring just outside it.
                             let ring = tick.inset_by(-metrics.px(2.0), -metrics.px(2.0));
-                            canvas.stroke_rounded(ring, radius + metrics.px(2.0), palette.accent, 1.0);
+                            canvas.stroke_rounded(
+                                ring,
+                                radius + metrics.px(2.0),
+                                palette.accent,
+                                1.0,
+                            );
                         }
                     } else {
                         canvas.fill_rounded(tick, radius, palette.control);
@@ -968,8 +977,7 @@ impl Painter {
                             // the same way.
                             if ticked_index > 0 {
                                 let lit = hovered
-                                    && interaction.hover_part
-                                        == Some(Part::Button(ticked_index));
+                                    && interaction.hover_part == Some(Part::Button(ticked_index));
                                 let colour = if lit {
                                     palette.accent
                                 } else {
@@ -1393,7 +1401,12 @@ fn current_section_description(layout: &Layout) -> &'static str {
 
 /// Bright green indicator dot beside the sidebar "关于" text when an update
 /// is available.
-fn nav_update_dot_rect(nav_rect: Rect, text_left: f32, title_width: f32, metrics: &Metrics) -> Rect {
+fn nav_update_dot_rect(
+    nav_rect: Rect,
+    text_left: f32,
+    title_width: f32,
+    metrics: &Metrics,
+) -> Rect {
     let diameter = metrics.px(7.5);
     let left = (text_left + title_width + metrics.px(7.0))
         .min((nav_rect.right - metrics.px(10.0) - diameter).max(text_left));

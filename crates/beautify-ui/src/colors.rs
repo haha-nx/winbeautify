@@ -2,16 +2,25 @@
 
 use crate::theme::Rgba;
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 
 /// Crisp cool-silver gradient used when no album art is loaded or when the cover
 /// is purely achromatic (black/white/greyscale).
 pub const FALLBACK_GRADIENT: (Rgba, Rgba) = (
-    Rgba::new(0xEA as f32 / 255.0, 0xEF as f32 / 255.0, 0xF8 as f32 / 255.0, 1.0),
-    Rgba::new(0xC8 as f32 / 255.0, 0xD6 as f32 / 255.0, 0xF0 as f32 / 255.0, 1.0),
+    Rgba::new(
+        0xEA as f32 / 255.0,
+        0xEF as f32 / 255.0,
+        0xF8 as f32 / 255.0,
+        1.0,
+    ),
+    Rgba::new(
+        0xC8 as f32 / 255.0,
+        0xD6 as f32 / 255.0,
+        0xF0 as f32 / 255.0,
+        1.0,
+    ),
 );
 
 /// Decode encoded artwork bytes into a compact 32x32 sample and extract a
@@ -44,8 +53,8 @@ unsafe fn extract_album_gradient_inner(
     if w == 0 || h == 0 {
         return None;
     }
-    let tw = w.min(32).max(1);
-    let th = h.min(32).max(1);
+    let tw = w.clamp(1, 32);
+    let th = h.clamp(1, 32);
 
     let scaler = unsafe { wic.CreateBitmapScaler() }.ok()?;
     unsafe { scaler.Initialize(&frame, tw, th, WICBitmapInterpolationModeLinear) }.ok()?;
@@ -248,8 +257,14 @@ mod tests {
         let mut buf = solid_bgra(180, 40, 60, 12);
         buf.extend_from_slice(&solid_bgra(60, 120, 220, 4));
         let (a, b) = extract_album_gradient(&buf, 4, 4);
-        assert!(a.luminance() > 0.25, "primary stop must stand out on pure black: {a:?}");
-        assert!(b.luminance() > 0.25, "secondary stop must stand out on pure black: {b:?}");
+        assert!(
+            a.luminance() > 0.25,
+            "primary stop must stand out on pure black: {a:?}"
+        );
+        assert!(
+            b.luminance() > 0.25,
+            "secondary stop must stand out on pure black: {b:?}"
+        );
         assert_ne!(a, b);
     }
 }

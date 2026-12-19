@@ -80,10 +80,9 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
 /// `sha256sum`/`Get-FileHash`-style tools emit — `<hex>` or `<hex>  <name>` —
 /// so the hash is found as *the* 64-hex-character token in the text.
 fn verify_hash(zip: &Path, sidecar: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(sidecar)
-        .map_err(|e| format!("无法读取校验文件: {e}"))?;
-    let expected = expected_hash(&text)
-        .ok_or_else(|| "校验文件里没有找到 SHA-256 值".to_string())?;
+    let text = std::fs::read_to_string(sidecar).map_err(|e| format!("无法读取校验文件: {e}"))?;
+    let expected =
+        expected_hash(&text).ok_or_else(|| "校验文件里没有找到 SHA-256 值".to_string())?;
     let actual = sha256_hex(zip)?;
     if !actual.eq_ignore_ascii_case(&expected) {
         return Err(format!(
@@ -97,7 +96,8 @@ fn verify_hash(zip: &Path, sidecar: &Path) -> Result<(), String> {
 /// Basic sanity check ensuring the downloaded artifact starts with the PE `MZ`
 /// magic before spawning it.
 fn verify_pe_header(path: &Path) -> Result<(), String> {
-    let mut file = File::open(path).map_err(|e| format!("无法打开安装包 {}: {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("无法打开安装包 {}: {e}", path.display()))?;
     let mut magic = [0u8; 2];
     file.read_exact(&mut magic)
         .map_err(|_| "下载的安装包文件不完整".to_string())?;
@@ -110,9 +110,9 @@ fn verify_pe_header(path: &Path) -> Result<(), String> {
 /// Pull the SHA-256 out of a sidecar text: the first whitespace-delimited
 /// token that is exactly 64 hex characters.
 fn expected_hash(text: &str) -> Option<String> {
-    text.split_whitespace().find(|token| {
-        token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())
-    }).map(str::to_string)
+    text.split_whitespace()
+        .find(|token| token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_string)
 }
 
 /// SHA-256 of a file, lowercase hex. Streaming: same reason as the download.
@@ -121,7 +121,9 @@ pub fn sha256_hex(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
         if n == 0 {
             break;
         }
@@ -199,11 +201,23 @@ mod tests {
         sweep_other_versions(&root, "0.3.0");
         assert!(!root.join("0.1.9").exists(), "older staging must be swept");
         assert!(!root.join("0.2.0").exists(), "older staging must be swept");
-        assert!(root.join("not-a-version").exists(), "non-version dirs are not ours to delete");
-        assert!(root.join("0.3.0").exists(), "the version being staged must survive");
+        assert!(
+            root.join("not-a-version").exists(),
+            "non-version dirs are not ours to delete"
+        );
+        assert!(
+            root.join("0.3.0").exists(),
+            "the version being staged must survive"
+        );
         sweep_staging(&root);
-        assert!(!root.join("0.3.0").exists(), "completed staging must be swept");
-        assert!(root.join("not-a-version").exists(), "non-version dirs must stay");
+        assert!(
+            !root.join("0.3.0").exists(),
+            "completed staging must be swept"
+        );
+        assert!(
+            root.join("not-a-version").exists(),
+            "non-version dirs must stay"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

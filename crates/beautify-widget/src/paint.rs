@@ -28,8 +28,8 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    IWICBitmap, IWICBitmapLock, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapLockRead,
-    GUID_WICPixelFormat32bppPBGRA,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapLock, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapLockRead,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -253,8 +253,7 @@ impl Painter {
                 self.generation,
             )
         };
-        let layout =
-            layout::layout(window, bar_width, align, &content, metrics);
+        let layout = layout::layout(window, bar_width, align, &content, metrics);
         let fit_slot_width = if (fit_bar_width - bar_width).abs() <= f32::EPSILON {
             layout.audio.map(|a| a.slot.width()).unwrap_or(0.0)
         } else {
@@ -284,7 +283,12 @@ impl Painter {
         let artwork = if layout.audio.is_some() {
             let frame = self.frame.as_ref().expect("just ensured");
             self.artwork
-                .get(&frame.target, &self.wic, generation, state.media.artwork.as_ref())
+                .get(
+                    &frame.target,
+                    &self.wic,
+                    generation,
+                    state.media.artwork.as_ref(),
+                )
                 .cloned()
         } else {
             None
@@ -324,8 +328,11 @@ impl Painter {
         }
 
         let frame = self.frame.as_ref().expect("just ensured");
-        let lock: IWICBitmapLock =
-            unsafe { frame.bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)? };
+        let lock: IWICBitmapLock = unsafe {
+            frame
+                .bitmap
+                .Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)?
+        };
         let stride = unsafe { lock.GetStride()? } as usize;
         let mut pointer = std::ptr::null_mut();
         let mut length = 0u32;
@@ -361,8 +368,12 @@ impl Painter {
         self.brush = None;
 
         let bitmap = unsafe {
-            self.wic
-                .CreateBitmap(width, height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?
+            self.wic.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?
         };
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -541,7 +552,6 @@ fn draw_scene(scene: &Scene<'_>) -> Result<()> {
     Ok(())
 }
 
-
 fn draw_pill(target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, scene: &Scene<'_>) {
     let theme = scene.theme;
     // A pill with no opacity is still a pill as far as the mouse is concerned.
@@ -620,11 +630,20 @@ fn draw_bento_glyph(
         // Top-left tall vertical pill (Todo / hub lead)
         (Rect::new(x0, y0, x0 + col_w, y0 + tall_h), 1.0f32),
         // Bottom-left compact squircle
-        (Rect::new(x0, y0 + tall_h + gap, x0 + col_w, y0 + side), if highlighted { 1.0 } else { 0.62 }),
+        (
+            Rect::new(x0, y0 + tall_h + gap, x0 + col_w, y0 + side),
+            if highlighted { 1.0 } else { 0.62 },
+        ),
         // Top-right compact squircle (subtle tonal offset at rest)
-        (Rect::new(x0 + col_w + gap, y0, x0 + side, y0 + short_h), if highlighted { 1.0 } else { 0.62 }),
+        (
+            Rect::new(x0 + col_w + gap, y0, x0 + side, y0 + short_h),
+            if highlighted { 1.0 } else { 0.62 },
+        ),
         // Bottom-right tall vertical pill
-        (Rect::new(x0 + col_w + gap, y0 + short_h + gap, x0 + side, y0 + side), if highlighted { 1.0 } else { 0.88 }),
+        (
+            Rect::new(x0 + col_w + gap, y0 + short_h + gap, x0 + side, y0 + side),
+            if highlighted { 1.0 } else { 0.88 },
+        ),
     ];
 
     for (tile, alpha) in tiles {
@@ -668,15 +687,11 @@ fn draw_airpods_widget(
 
     for unit in layout.units.into_iter().flatten() {
         let (pct, charging) = match unit.kind {
-            crate::layout::AirPodsSlotKind::Left => {
-                (airpods.left.battery, airpods.left.charging)
-            }
+            crate::layout::AirPodsSlotKind::Left => (airpods.left.battery, airpods.left.charging),
             crate::layout::AirPodsSlotKind::Right => {
                 (airpods.right.battery, airpods.right.charging)
             }
-            crate::layout::AirPodsSlotKind::Case => {
-                (airpods.case.battery, airpods.case.charging)
-            }
+            crate::layout::AirPodsSlotKind::Case => (airpods.case.battery, airpods.case.charging),
             crate::layout::AirPodsSlotKind::Headset => {
                 (airpods.primary_battery(), airpods.any_charging())
             }
@@ -702,8 +717,7 @@ fn draw_airpods_widget(
             None
         };
 
-        let stroke =
-            crate::layout::battery_ring_stroke(unit.ring.width(), scene.metrics.scale);
+        let stroke = crate::layout::battery_ring_stroke(unit.ring.width(), scene.metrics.scale);
         draw_battery_ring(
             target,
             scene.factory,
@@ -716,14 +730,7 @@ fn draw_airpods_widget(
             ring_color,
         );
 
-        draw_airpods_slot_icon(
-            target,
-            brush,
-            unit.icon,
-            fg,
-            airpods.model,
-            unit.kind,
-        );
+        draw_airpods_slot_icon(target, brush, unit.icon, fg, airpods.model, unit.kind);
     }
 }
 
@@ -800,16 +807,26 @@ fn draw_airpods_slot_icon(
             let seam_top = body.top + h * 0.34;
             let seam_bottom = (seam_top + seam_gap).min(body.bottom - 1.5);
             let lid_clip = Rect::new(body.left - 0.5, body.top - 0.5, body.right + 0.5, seam_top);
-            let base_clip =
-                Rect::new(body.left - 0.5, seam_bottom, body.right + 0.5, body.bottom + 0.5);
+            let base_clip = Rect::new(
+                body.left - 0.5,
+                seam_bottom,
+                body.right + 0.5,
+                body.bottom + 0.5,
+            );
 
             canvas::set_brush(brush, color);
             unsafe {
-                target.PushAxisAlignedClip(&canvas::rect_f(lid_clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.PushAxisAlignedClip(
+                    &canvas::rect_f(lid_clip),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
                 target.FillRoundedRectangle(&canvas::rounded(body, r), brush);
                 target.PopAxisAlignedClip();
 
-                target.PushAxisAlignedClip(&canvas::rect_f(base_clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.PushAxisAlignedClip(
+                    &canvas::rect_f(base_clip),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
                 target.FillRoundedRectangle(&canvas::rounded(body, r), brush);
                 target.PopAxisAlignedClip();
             }
@@ -1166,7 +1183,7 @@ fn draw_slot_line(
     );
     unsafe {
         target.PushAxisAlignedClip(&canvas::rect_f(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        let _ = target.DrawText(
+        target.DrawText(
             &line.encode_utf16().collect::<Vec<u16>>(),
             format,
             &canvas::rect_f(shifted),
@@ -1253,18 +1270,10 @@ fn draw_spectrum(
     metrics: &Metrics,
     style: beautify_core::config::SpectrumStyle,
 ) {
-    draw_spectrum_gradient(
-        target,
-        brush,
-        area,
-        bands,
-        color,
-        color,
-        metrics,
-        style,
-    );
+    draw_spectrum_gradient(target, brush, area, bands, color, color, metrics, style);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_spectrum_gradient(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -1374,7 +1383,10 @@ fn rounded_polygon_path(
             X: curr.0 + dx_out / len_out * trim,
             Y: curr.1 + dy_out / len_out * trim,
         };
-        let ctrl = Vector2 { X: curr.0, Y: curr.1 };
+        let ctrl = Vector2 {
+            X: curr.0,
+            Y: curr.1,
+        };
 
         unsafe {
             if i == 0 {
@@ -1395,7 +1407,13 @@ fn rounded_polygon_path(
     Ok(path)
 }
 
-fn pill_capsule(factory: &ID2D1Factory, left: f32, top: f32, width: f32, height: f32) -> Result<ID2D1Geometry> {
+fn pill_capsule(
+    factory: &ID2D1Factory,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+) -> Result<ID2D1Geometry> {
     let shape = canvas::rounded(
         Rect::new(left, top, left + width, top + height),
         width * 0.5,
@@ -1430,7 +1448,13 @@ impl Glyphs {
         let skip_left = cx - total_skip_w * 0.5;
         let skip_top = cy - skip_h * 0.5;
 
-        let previous_bar = pill_capsule(factory, s(skip_left), s(cy - bar_h * 0.5), s(bar_w), s(bar_h))?;
+        let previous_bar = pill_capsule(
+            factory,
+            s(skip_left),
+            s(cy - bar_h * 0.5),
+            s(bar_w),
+            s(bar_h),
+        )?;
         let prev_tri_left = skip_left + bar_w + gap;
         let previous_triangle: ID2D1Geometry = rounded_polygon_path(
             factory,
@@ -1484,7 +1508,13 @@ impl Glyphs {
         let pause_gap = 4.0;
         let pause_left_x = cpx - (pause_bar_w * 2.0 + pause_gap) * 0.5;
         let pause_top = cy - pause_h * 0.5;
-        let pause_left = pill_capsule(factory, s(pause_left_x), s(pause_top), s(pause_bar_w), s(pause_h))?;
+        let pause_left = pill_capsule(
+            factory,
+            s(pause_left_x),
+            s(pause_top),
+            s(pause_bar_w),
+            s(pause_h),
+        )?;
         let pause_right = pill_capsule(
             factory,
             s(pause_left_x + pause_bar_w + pause_gap),
@@ -1874,7 +1904,10 @@ mod tests {
                         "expected ~32% translucent foreground alpha, got {:?}",
                         px
                     );
-                    assert!(px[1] > px[0] && px[1] > px[2], "expected green foreground tint");
+                    assert!(
+                        px[1] > px[0] && px[1] > px[2],
+                        "expected green foreground tint"
+                    );
                     Ok(())
                 },
             )

@@ -26,10 +26,7 @@ pub const EXE_FILE_NAME: &str = "winbeautify.exe";
 
 /// Every file that a valid payload contains. Used by the release script and
 /// by [`cleanup_old_files`]'s callers to name the `.old` leftovers precisely.
-pub const PAYLOAD_FILES: &[&str] = &[
-    EXE_FILE_NAME,
-    "beautify_taskbar_tap.dll",
-];
+pub const PAYLOAD_FILES: &[&str] = &[EXE_FILE_NAME, "beautify_taskbar_tap.dll"];
 
 /// Does `payload` contain the files an apply needs? Call this *before* any
 /// file on the install side is touched: a half-valid payload must be rejected
@@ -65,8 +62,7 @@ pub fn apply_payload_with_version(
 /// Update `DisplayVersion` under the existing HKCU Uninstall key, if present.
 /// Does nothing for portable copies that were never installed with NSIS.
 pub fn sync_uninstall_display_version(version: &str) {
-    const UNINST_SUBKEY: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinBeautify";
+    const UNINST_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinBeautify";
     sync_uninstall_display_version_at(UNINST_SUBKEY, version);
 }
 
@@ -97,18 +93,10 @@ fn sync_uninstall_display_version_at(subkey: &str, version: &str) {
         .chain(std::iter::once(0))
         .collect();
     let val_wide: Vec<u16> = version.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = unsafe {
-        std::slice::from_raw_parts(val_wide.as_ptr() as *const u8, val_wide.len() * 2)
-    };
-    let set_status = unsafe {
-        RegSetValueExW(
-            hkey,
-            PCWSTR(name_wide.as_ptr()),
-            None,
-            REG_SZ,
-            Some(bytes),
-        )
-    };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(val_wide.as_ptr() as *const u8, val_wide.len() * 2) };
+    let set_status =
+        unsafe { RegSetValueExW(hkey, PCWSTR(name_wide.as_ptr()), None, REG_SZ, Some(bytes)) };
     unsafe {
         let _ = RegCloseKey(hkey);
     }
@@ -135,8 +123,7 @@ pub fn apply_payload(payload: &Path, install_dir: &Path) -> Result<(), String> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
         }
-        copy_with_rename_fallback(abs, &dest)
-            .map_err(|e| format!("安装 {rel:?} 失败: {e}"))?;
+        copy_with_rename_fallback(abs, &dest).map_err(|e| format!("安装 {rel:?} 失败: {e}"))?;
         tracing::debug!(file = %rel.display(), "applied");
     }
     Ok(())
@@ -149,7 +136,10 @@ fn files_identical(src: &Path, dest: &Path) -> bool {
     if !dest_meta.is_file() || src_meta.len() != dest_meta.len() {
         return false;
     }
-    match (crate::stage::sha256_hex(src), crate::stage::sha256_hex(dest)) {
+    match (
+        crate::stage::sha256_hex(src),
+        crate::stage::sha256_hex(dest),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -186,7 +176,9 @@ fn copy_with_rename_fallback(src: &Path, dest: &Path) -> Result<(), String> {
             return Err(format!("{} 正被占用，且无法腾挪", dest.display()));
         }
     }
-    std::fs::copy(src, dest).map_err(|e| e.to_string()).map(|_| ())
+    std::fs::copy(src, dest)
+        .map_err(|e| e.to_string())
+        .map(|_| ())
 }
 
 /// `<name>.old` for the first try, `<name>.old.1`… for the retries — a fresh
@@ -216,9 +208,10 @@ pub fn cleanup_old_files(install_dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_leftover = PAYLOAD_FILES
-            .iter()
-            .any(|base| name.strip_prefix(base).is_some_and(|rest| rest.starts_with(".old")));
+        let is_leftover = PAYLOAD_FILES.iter().any(|base| {
+            name.strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with(".old"))
+        });
         if !is_leftover {
             continue;
         }
@@ -276,12 +269,18 @@ mod tests {
 
         apply_payload(&payload, &install).expect("apply must succeed");
 
-        assert_eq!(std::fs::read(install.join(EXE_FILE_NAME)).unwrap(), b"new exe");
+        assert_eq!(
+            std::fs::read(install.join(EXE_FILE_NAME)).unwrap(),
+            b"new exe"
+        );
         assert_eq!(
             std::fs::read(install.join("beautify_taskbar_tap.dll")).unwrap(),
             b"new dll"
         );
-        assert!(!install.join("winbeautify.exe.old").exists(), "nothing was in use");
+        assert!(
+            !install.join("winbeautify.exe.old").exists(),
+            "nothing was in use"
+        );
     }
 
     /// The whole point of the fallback: a dest held the way a mapped image
@@ -461,7 +460,10 @@ mod tests {
 
         apply_payload_with_version(&payload, &install, None).unwrap();
         assert!(!install.join("beautify_taskbar_tap.dll.old").exists());
-        assert_eq!(std::fs::read(install.join(EXE_FILE_NAME)).unwrap(), b"new exe");
+        assert_eq!(
+            std::fs::read(install.join(EXE_FILE_NAME)).unwrap(),
+            b"new exe"
+        );
     }
 
     #[test]
@@ -499,7 +501,10 @@ mod tests {
 
         sync_uninstall_display_version_at(&subkey, "0.2.2");
 
-        let wide_val: Vec<u16> = "DisplayVersion".encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_val: Vec<u16> = "DisplayVersion"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let mut buf = [0u16; 32];
         let mut sz = std::mem::size_of_val(&buf) as u32;
         let qst = unsafe {

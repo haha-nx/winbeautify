@@ -51,7 +51,11 @@ impl Shared {
         };
         let id = format!("{}:{session}", source.id());
         let (hwnd_raw, found_pid) = find_window_for_source(source);
-        let pid = if payload.pid != 0 { payload.pid } else { found_pid };
+        let pid = if payload.pid != 0 {
+            payload.pid
+        } else {
+            found_pid
+        };
         let title = if payload.title.trim().is_empty() {
             source.display_name().to_string()
         } else {
@@ -157,16 +161,18 @@ impl AgentModule {
     pub fn activate_task(&self, id: &str) -> bool {
         let task = {
             let cfg = self.shared.config.read().clone();
-            self.snapshot().tasks.into_iter().find(|t| t.id == id).map(|t| (t, cfg))
+            self.snapshot()
+                .tasks
+                .into_iter()
+                .find(|t| t.id == id)
+                .map(|t| (t, cfg))
         };
         let Some((task, cfg)) = task else {
             return false;
         };
         let focused = focus_agent_window(task.source, task.hwnd_raw, task.pid);
-        if task.state != AgentWorkState::Working {
-            if self.shared.tracker.lock().dismiss(id) {
-                self.shared.publish(&cfg);
-            }
+        if task.state != AgentWorkState::Working && self.shared.tracker.lock().dismiss(id) {
+            self.shared.publish(&cfg);
         }
         focused
     }
@@ -238,7 +244,11 @@ impl Module for AgentModule {
         }
         self.shared.stop.store(true, Ordering::Release);
         {
-            let _guard = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self
+                .shared
+                .wake_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
         pipe::poke_pipe_for_shutdown();

@@ -102,7 +102,9 @@ fn encode_wic_source_to_png(
 
 /// Encode top-down 32bpp `BGRA` pixels as lossless PNG bytes.
 pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     if width == 0 || height == 0 || bgra.len() < expected {
         return None;
     }

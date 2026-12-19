@@ -21,7 +21,10 @@ mod tests {
         let rect = Rect::new(10.0, 10.0, 20.0, 20.0);
         assert!(rect.contains(10.0, 10.0));
         assert!(rect.contains(19.9, 19.9));
-        assert!(!rect.contains(20.0, 15.0), "the right edge belongs to the next cell");
+        assert!(
+            !rect.contains(20.0, 15.0),
+            "the right edge belongs to the next cell"
+        );
         assert!(!rect.contains(15.0, 20.0));
         assert!(!rect.contains(9.9, 15.0));
     }
@@ -63,7 +66,9 @@ mod tests {
         assert_eq!(visible.top, 0.0);
         assert_eq!(visible.bottom, 30.0);
         // A row entirely above the viewport has no visible area.
-        assert!(Rect::new(0.0, -50.0, 100.0, -10.0).clipped_to(viewport).is_empty());
+        assert!(Rect::new(0.0, -50.0, 100.0, -10.0)
+            .clipped_to(viewport)
+            .is_empty());
     }
 
     #[test]

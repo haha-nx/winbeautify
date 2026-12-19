@@ -30,9 +30,7 @@ pub enum Event {
     LyricsChanged(Arc<Lyrics>),
     /// The highlighted lyric line changed. Carries only the index; the UI
     /// already holds the lyric document.
-    LyricLineChanged {
-        index: Option<usize>,
-    },
+    LyricLineChanged { index: Option<usize> },
     /// A new spectrum frame is ready (~30 fps while audio plays).
     Spectrum(Arc<SpectrumFrame>),
     /// The taskbar module's visual state changed.

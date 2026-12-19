@@ -378,7 +378,10 @@ pub enum Hit {
     /// A row.
     Row(RowTarget),
     /// A button on a row.
-    RowButton { target: RowTarget, icon: Icon },
+    RowButton {
+        target: RowTarget,
+        icon: Icon,
+    },
     /// The check box of a task row, by index into the task list.
     Checkbox(usize),
     Tab(Tab),
@@ -390,7 +393,10 @@ pub enum Hit {
     /// A press on the scrollbar. `on_thumb` says whether it landed on the
     /// thumb, which grabs and drags, or on the track, which jumps the thumb
     /// to the press and then grabs it there.
-    Scrollbar { y: f32, on_thumb: bool },
+    Scrollbar {
+        y: f32,
+        on_thumb: bool,
+    },
     /// Empty space: commits an edit and nothing else.
     Nothing,
     /// Interactive control on the AirPods flyout page.
@@ -699,7 +705,8 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
         let measure_body = Rect::new(
             window.left + metrics.padding(),
             list.top,
-            (window.right - metrics.padding()).max(window.left + metrics.padding() + metrics.px(120.0)),
+            (window.right - metrics.padding())
+                .max(window.left + metrics.padding() + metrics.px(120.0)),
             list.bottom,
         );
         let (measured, content_height) =
@@ -888,7 +895,12 @@ fn layout_airpods_page(
     } else if model.has_case() {
         let cell_w = ((right - left - gap * 2.0) / 3.0).max(metrics.px(32.0));
         [
-            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left,
+                meters_top,
+                left + cell_w,
+                meters_top + meters_h,
+            )),
             Some(Rect::new(
                 left + cell_w + gap,
                 meters_top,
@@ -905,7 +917,12 @@ fn layout_airpods_page(
     } else {
         let cell_w = ((right - left - gap) * 0.5).max(metrics.px(32.0));
         [
-            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left,
+                meters_top,
+                left + cell_w,
+                meters_top + meters_h,
+            )),
             Some(Rect::new(
                 left + cell_w + gap,
                 meters_top,
@@ -1079,12 +1096,7 @@ fn build_row(metrics: &Metrics, rows: &Rows<'_>, target: RowTarget, rect: Rect) 
 
             let ocr = (!entry.ocr.is_empty()).then(|| {
                 cursor += metrics.ocr_gap();
-                let height = rows.block(
-                    &entry.ocr,
-                    text_width,
-                    metrics.ocr_size(),
-                    CLIP_OCR_LINES,
-                );
+                let height = rows.block(&entry.ocr, text_width, metrics.ocr_size(), CLIP_OCR_LINES);
                 let rect = Rect::new(text_left, cursor, text_right, cursor + height);
                 cursor += height;
                 rect
@@ -1185,7 +1197,15 @@ mod tests {
         layout(
             window(),
             &metrics(),
-            &Rows::new(tab, clips, todos, filter, page, (clips.len() as i64, 1), &flat),
+            &Rows::new(
+                tab,
+                clips,
+                todos,
+                filter,
+                page,
+                (clips.len() as i64, 1),
+                &flat,
+            ),
             scroll,
         )
     }
@@ -1261,7 +1281,8 @@ mod tests {
         // more than the preview for the floor not to swallow the difference.
         short.ocr = "识别出来的两行字，第一行而已，第二行在这里。".into();
         let mut long = short.clone();
-        long.title = "这一段话足够长，长到需要折成两三行才放得下，于是这一行会比上面那一行高出一截。".into();
+        long.title =
+            "这一段话足够长，长到需要折成两三行才放得下，于是这一行会比上面那一行高出一截。".into();
 
         let m = metrics();
         let height = |entry: &ClipRow| {
@@ -1280,8 +1301,8 @@ mod tests {
                 0.0,
             )
             .rows[0]
-            .rect
-            .height()
+                .rect
+                .height()
         };
         assert!(
             height(&long) > height(&short),
@@ -1325,7 +1346,8 @@ mod tests {
             .fold(f32::MIN, f32::max);
         assert!(
             lowest <= row.rect.bottom,
-            "a button ends {lowest} past the row's {}", row.rect.bottom
+            "a button ends {lowest} past the row's {}",
+            row.rect.bottom
         );
     }
 
@@ -1461,7 +1483,14 @@ mod tests {
                 done: false,
             })
             .collect();
-        let done = scene_of(Tab::Todo, &[], &all_open, 0.0, ClipFilter::All, TodoPage::Done);
+        let done = scene_of(
+            Tab::Todo,
+            &[],
+            &all_open,
+            0.0,
+            ClipFilter::All,
+            TodoPage::Done,
+        );
         assert!(done.rows.is_empty(), "nothing has been finished yet");
         assert_eq!(done.content_height, 0.0);
     }
@@ -1548,8 +1577,14 @@ mod tests {
             matches!(first, RowTarget::Clip(index) if index > 0),
             "the entries above the fold are gone, got {first:?}"
         );
-        assert!(scene.rows.iter().all(|row| row.rect.bottom > scene.list.top));
-        assert!(scene.rows.iter().all(|row| row.rect.top < scene.list.bottom));
+        assert!(scene
+            .rows
+            .iter()
+            .all(|row| row.rect.bottom > scene.list.top));
+        assert!(scene
+            .rows
+            .iter()
+            .all(|row| row.rect.top < scene.list.bottom));
     }
 
     #[test]
@@ -1564,7 +1599,10 @@ mod tests {
         );
 
         let star = row.buttons.iter().find(|b| b.icon == Icon::Star).unwrap();
-        let star_centre = ((star.rect.left + star.rect.right) * 0.5, star.rect.center_y());
+        let star_centre = (
+            (star.rect.left + star.rect.right) * 0.5,
+            star.rect.center_y(),
+        );
         assert!(star.rect.contains(star_centre.0, star_centre.1));
         assert_eq!(scene.row(row.target).map(|row| row.rect), Some(row.rect));
         // A point over the footer is not a row.
@@ -1617,7 +1655,15 @@ mod tests {
         let normal = layout(
             window(),
             &m,
-            &Rows::new(Tab::Clipboard, &clips, &[], ClipFilter::All, TodoPage::Open, (2, 0), &flat),
+            &Rows::new(
+                Tab::Clipboard,
+                &clips,
+                &[],
+                ClipFilter::All,
+                TodoPage::Open,
+                (2, 0),
+                &flat,
+            ),
             0.0,
         );
         let big = Metrics::new(192);
@@ -1625,7 +1671,15 @@ mod tests {
         let scaled = layout(
             big_window,
             &big,
-            &Rows::new(Tab::Clipboard, &clips, &[], ClipFilter::All, TodoPage::Open, (2, 0), &flat),
+            &Rows::new(
+                Tab::Clipboard,
+                &clips,
+                &[],
+                ClipFilter::All,
+                TodoPage::Open,
+                (2, 0),
+                &flat,
+            ),
             0.0,
         );
         let ratio = scaled.rows[0].rect.height() / normal.rows[0].rect.height();

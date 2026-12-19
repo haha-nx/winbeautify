@@ -165,8 +165,7 @@ pub fn clipboard_owner_exe_name() -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let proc_handle =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
     let ok = unsafe {

@@ -285,7 +285,8 @@ impl TaskStore {
         }
 
         /// Shared column list; every variant returns the same shape.
-        const COLUMNS: &str = "id, title, note, done, priority, due_at, list, position, created_at, completed_at";
+        const COLUMNS: &str =
+            "id, title, note, done, priority, due_at, list, position, created_at, completed_at";
 
         let conn = self.conn.lock();
         // "Today" is "open, and due before the end of today" — the boundary is
@@ -347,7 +348,11 @@ impl TaskStore {
     /// Open task count, for the launcher badge.
     pub fn open_count(&self) -> Result<i64> {
         let conn = self.conn.lock();
-        Ok(conn.query_row("SELECT COUNT(*) FROM tasks WHERE done = 0", [], |r| r.get(0))?)
+        Ok(
+            conn.query_row("SELECT COUNT(*) FROM tasks WHERE done = 0", [], |r| {
+                r.get(0)
+            })?,
+        )
     }
 
     pub fn update(&self, id: i64, patch: &TaskPatch) -> Result<Task> {
@@ -368,7 +373,10 @@ impl TaskStore {
             )?;
         }
         if let Some(note) = &patch.note {
-            conn.execute("UPDATE tasks SET note = ?1 WHERE id = ?2", params![note, id])?;
+            conn.execute(
+                "UPDATE tasks SET note = ?1 WHERE id = ?2",
+                params![note, id],
+            )?;
         }
         if let Some(priority) = patch.priority {
             conn.execute(
@@ -377,10 +385,16 @@ impl TaskStore {
             )?;
         }
         if let Some(list) = &patch.list {
-            conn.execute("UPDATE tasks SET list = ?1 WHERE id = ?2", params![list, id])?;
+            conn.execute(
+                "UPDATE tasks SET list = ?1 WHERE id = ?2",
+                params![list, id],
+            )?;
         }
         if let Some(due) = patch.due_at {
-            conn.execute("UPDATE tasks SET due_at = ?1 WHERE id = ?2", params![due, id])?;
+            conn.execute(
+                "UPDATE tasks SET due_at = ?1 WHERE id = ?2",
+                params![due, id],
+            )?;
         }
         if let Some(done) = patch.done {
             // Completing a task moves it out of the ordering race: park it at
@@ -633,7 +647,8 @@ impl Module for TodoModule {
         let cfg = ctx.config.get();
         *self.bus.write() = Some(ctx.bus.clone());
         self.enabled.store(cfg.todo.enabled, Ordering::Release);
-        self.carry_over.store(cfg.todo.carry_over, Ordering::Release);
+        self.carry_over
+            .store(cfg.todo.carry_over, Ordering::Release);
         let mut guard = self.store.write();
         if let Some(existing) = guard.as_ref() {
             existing.configure_rollover(cfg.todo.carry_over, Some(ctx.bus.clone()));

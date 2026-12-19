@@ -138,13 +138,7 @@ impl LyricsResolver {
     }
 
     /// Resolve for a track. Results are memoised per track.
-    pub fn resolve(
-        &self,
-        artist: &str,
-        title: &str,
-        album: &str,
-        duration_ms: i64,
-    ) -> Lyrics {
+    pub fn resolve(&self, artist: &str, title: &str, album: &str, duration_ms: i64) -> Lyrics {
         if title.trim().is_empty() {
             return Lyrics::default();
         }
@@ -241,13 +235,7 @@ impl LyricsResolver {
     }
 
     /// Resolve without consulting the memoised result.
-    pub fn lookup_now(
-        &self,
-        artist: &str,
-        title: &str,
-        album: &str,
-        duration_ms: i64,
-    ) -> Lyrics {
+    pub fn lookup_now(&self, artist: &str, title: &str, album: &str, duration_ms: i64) -> Lyrics {
         if title.trim().is_empty() {
             return Lyrics::default();
         }
@@ -338,7 +326,11 @@ mod tests {
         assert_eq!(resolver.resolve("Artist", "Song", "", 0).lines.len(), 1);
 
         // A different track re-resolves.
-        std::fs::write(dir.join(format!("{}.lrc", cache_key("A", "T2"))), "[00:01.00]x\n").unwrap();
+        std::fs::write(
+            dir.join(format!("{}.lrc", cache_key("A", "T2"))),
+            "[00:01.00]x\n",
+        )
+        .unwrap();
         assert_eq!(resolver.resolve("A", "T2", "", 0).lines.len(), 1);
     }
 
@@ -375,7 +367,10 @@ mod tests {
 
         // The same track is still answered from the in-process memo, so the
         // position tick that fires several times a second costs no network.
-        assert_eq!(resolver.resolve("Beyond", "海阔天空", "", 0).lines, first.lines);
+        assert_eq!(
+            resolver.resolve("Beyond", "海阔天空", "", 0).lines,
+            first.lines
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -454,10 +449,7 @@ mod tests {
             extract_json_lyric(r#"{"lyric":"[00:01.00]x"}"#).unwrap(),
             "[00:01.00]x"
         );
-        assert_eq!(
-            extract_json_lyric(r#"{"data":{"lrc":"L"}}"#).unwrap(),
-            "L"
-        );
+        assert_eq!(extract_json_lyric(r#"{"data":{"lrc":"L"}}"#).unwrap(), "L");
         assert!(extract_json_lyric(r#"{"other":1}"#).is_none());
         assert!(extract_json_lyric("not json").is_none());
     }

@@ -62,9 +62,9 @@ impl Drop for ReadyEvent {
     fn drop(&mut self) {
         if self.0 != 0 {
             unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-                    self.0 as *mut core::ffi::c_void,
-                ));
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.0 as *mut core::ffi::c_void),
+                );
             }
         }
     }
@@ -224,14 +224,17 @@ pub fn rewalk() -> bool {
     let Some(&raw) = DIAGNOSTICS.get() else {
         return false;
     };
-    let Ok(vtbl) = (unsafe { com::vtbl_of::<com::IXamlDiagnosticsVtbl>(raw as *mut core::ffi::c_void) })
+    let Ok(vtbl) =
+        (unsafe { com::vtbl_of::<com::IXamlDiagnosticsVtbl>(raw as *mut core::ffi::c_void) })
     else {
         return false;
     };
     let inspectable_at = |handle: u64| -> Option<IUnknown> {
         let mut out: *mut core::ffi::c_void = core::ptr::null_mut();
-        if unsafe { (vtbl.get_iinspectable_from_handle)(raw as *mut core::ffi::c_void, handle, &mut out) }
-            .is_ok()
+        if unsafe {
+            (vtbl.get_iinspectable_from_handle)(raw as *mut core::ffi::c_void, handle, &mut out)
+        }
+        .is_ok()
             && !out.is_null()
         {
             unsafe { com::adopt(out).ok() }
@@ -253,8 +256,7 @@ pub fn rewalk() -> bool {
                 crate::service::debug_log("rewalk: tree larger than expected");
                 break;
             }
-            let class =
-                unsafe { xaml::runtime_class_name(element.as_raw()) }.unwrap_or_default();
+            let class = unsafe { xaml::runtime_class_name(element.as_raw()) }.unwrap_or_default();
             let (width, height) =
                 unsafe { xaml::actual_size_of(element.as_raw()) }.unwrap_or((0.0, 0.0));
             if width >= FRAME_WIDE_MIN_DIP {
@@ -283,8 +285,7 @@ pub fn rewalk() -> bool {
                     }
                     detail = format!(" fill {fill_color:?} stroke {stroke_color:?}");
                 } else if unsafe { xaml::supports(element.as_raw(), &com::IID_ICONTROL) } {
-                    let thickness =
-                        unsafe { xaml::control_border_thickness_of(element.as_raw()) };
+                    let thickness = unsafe { xaml::control_border_thickness_of(element.as_raw()) };
                     let brush = unsafe { xaml::control_border_brush_of(element.as_raw()) };
                     let brush_color =
                         brush.and_then(|brush| unsafe { xaml::solid_color_of(brush) });
@@ -415,7 +416,9 @@ impl Watcher {
             raw as usize
         });
         let watcher = com::new_com_object(Self {
-            vtable: com::VtblPtr(&WATCHER_VTABLE as *const com::CallbackVtbl as *const core::ffi::c_void),
+            vtable: com::VtblPtr(
+                &WATCHER_VTABLE as *const com::CallbackVtbl as *const core::ffi::c_void,
+            ),
             xaml_diagnostics: site,
             ready_event: ReadyEvent(ready_event),
             pending_sources: Mutex::new(HashSet::new()),
@@ -451,7 +454,6 @@ impl Watcher {
         }
         watcher
     }
-
 
     fn handle_tree_change(
         &self,
@@ -749,9 +751,7 @@ impl Watcher {
             // behaviour that painted the primary, and it is what keeps a
             // taskbar working when the island's own window cannot be read —
             // refusing here would leave every monitor unpainted.
-            crate::service::debug_log(
-                "claim: two taskbars are the same size; taking the first",
-            );
+            crate::service::debug_log("claim: two taskbars are the same size; taking the first");
             return matched.first().copied();
         }
         None
@@ -811,7 +811,8 @@ impl Watcher {
                         if best.map(|(best_area, _)| area > best_area).unwrap_or(true) {
                             if let Some(handle) = self.handle_of(&child) {
                                 let fill = unsafe { xaml::fill_of(child.as_raw()) };
-                                let color = fill.and_then(|fill| unsafe { xaml::solid_color_of(fill) });
+                                let color =
+                                    fill.and_then(|fill| unsafe { xaml::solid_color_of(fill) });
                                 if let Some(fill) = fill {
                                     unsafe { com::release_raw(fill) };
                                 }
@@ -835,13 +836,14 @@ impl Watcher {
                         {
                             if let Some(handle) = self.handle_of(&child) {
                                 let stroke = unsafe { xaml::stroke_of(child.as_raw()) };
-                                let stroke_color =
-                                    stroke.and_then(|stroke| unsafe { xaml::solid_color_of(stroke) });
+                                let stroke_color = stroke
+                                    .and_then(|stroke| unsafe { xaml::solid_color_of(stroke) });
                                 if let Some(stroke) = stroke {
                                     unsafe { com::release_raw(stroke) };
                                 }
                                 let fill = unsafe { xaml::fill_of(child.as_raw()) };
-                                let fill_color = fill.and_then(|fill| unsafe { xaml::solid_color_of(fill) });
+                                let fill_color =
+                                    fill.and_then(|fill| unsafe { xaml::solid_color_of(fill) });
                                 if let Some(fill) = fill {
                                     unsafe { com::release_raw(fill) };
                                 }
@@ -1072,7 +1074,11 @@ impl Watcher {
             unsafe { com::vtbl_of(self.xaml_diagnostics.as_raw()).ok()? };
         let mut out: u64 = 0;
         let ok = unsafe {
-            (vtbl.get_handle_from_iinspectable)(self.xaml_diagnostics.as_raw(), element.as_raw(), &mut out)
+            (vtbl.get_handle_from_iinspectable)(
+                self.xaml_diagnostics.as_raw(),
+                element.as_raw(),
+                &mut out,
+            )
         };
         ok.is_ok().then_some(out)
     }

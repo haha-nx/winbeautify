@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    IWICBitmap, IWICBitmapLock, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapLockRead,
-    GUID_WICPixelFormat32bppPBGRA,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapLock, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapLockRead,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -37,6 +37,8 @@ const AGENT_CHIP_PX: f32 = 13.5;
 const ISLAND_BG: Rgba = Rgba::new(0.0, 0.0, 0.0, 1.0);
 const ISLAND_RIM: Rgba = Rgba::new(1.0, 1.0, 1.0, 0.09);
 
+type GradientCacheEntry = (Option<Arc<[u8]>>, (Rgba, Rgba));
+
 pub struct IslandPainter {
     d2d: ID2D1Factory,
     wic: IWICImagingFactory,
@@ -44,7 +46,7 @@ pub struct IslandPainter {
     generation: u64,
     artwork: ArtworkCache,
     agent_icons: AgentIconCache,
-    gradient_cache: Option<(Option<Arc<[u8]>>, (Rgba, Rgba))>,
+    gradient_cache: Option<GradientCacheEntry>,
     glyphs: Option<Glyphs>,
     glyphs_scale: f32,
     text: TextEngine,
@@ -124,7 +126,12 @@ impl IslandPainter {
     }
 
     pub fn measure_pill_line(&self, text: &str, scale: f32) -> f32 {
-        self.measure_sized(text, layout::PILL_LYRIC_PX, DWRITE_FONT_WEIGHT_NORMAL, scale)
+        self.measure_sized(
+            text,
+            layout::PILL_LYRIC_PX,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            scale,
+        )
     }
 
     pub fn measure_chip_line(&self, text: &str, scale: f32) -> f32 {
@@ -159,7 +166,9 @@ impl IslandPainter {
             for line in wrapped {
                 if out.len() == layout::NOTICE_MAX_DETAIL_LINES {
                     if let Some(last) = out.last_mut() {
-                        *last = self.text.fit(&format!("{last}…"), &fmt, max_w.max(24.0 * scale));
+                        *last = self
+                            .text
+                            .fit(&format!("{last}…"), &fmt, max_w.max(24.0 * scale));
                     }
                     return out;
                 }
@@ -195,19 +204,13 @@ impl IslandPainter {
             .collect()
     }
 
-    fn measure_sized(
-        &self,
-        text: &str,
-        px: f32,
-        weight: DWRITE_FONT_WEIGHT,
-        scale: f32,
-    ) -> f32 {
+    fn measure_sized(&self, text: &str, px: f32, weight: DWRITE_FONT_WEIGHT, scale: f32) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let Ok(fmt) = self
-            .text
-            .format_aligned((px * scale).max(1.0), weight, DWRITE_TEXT_ALIGNMENT_LEADING)
+        let Ok(fmt) =
+            self.text
+                .format_aligned((px * scale).max(1.0), weight, DWRITE_TEXT_ALIGNMENT_LEADING)
         else {
             return 0.0;
         };
@@ -281,7 +284,8 @@ impl IslandPainter {
                 | IslandPresentation::NoticeBanner
         ) && state.config.media.enabled
             && state.config.media.show_spectrum;
-        let show_card_spectrum = has_media && state.config.media.enabled && state.config.media.show_spectrum;
+        let show_card_spectrum =
+            has_media && state.config.media.enabled && state.config.media.show_spectrum;
         let collapsed = layout::collapsed_layout(shell, show_pill_spectrum, &metrics);
         let duration_ms = state.media.duration_ms;
         let ratio = if duration_ms > 0 {
@@ -394,7 +398,12 @@ impl IslandPainter {
         let artwork = if has_media {
             let frame = self.frame.as_ref().expect("just ensured");
             self.artwork
-                .get(&frame.target, &self.wic, self.generation, state.media.artwork.as_ref())
+                .get(
+                    &frame.target,
+                    &self.wic,
+                    self.generation,
+                    state.media.artwork.as_ref(),
+                )
                 .cloned()
         } else {
             None
@@ -542,9 +551,12 @@ impl IslandPainter {
                 let sep_t = params.split_sep.clamp(0.0, 1.0);
                 let fill_alpha = sep_t * (1.0 - t * 2.5).clamp(0.0, 1.0);
                 if follow_bg && fill_alpha > 0.01 && split_notice.is_none() {
-                    let layer_params = OwnedLayerParams::new(window, Some(unified_geom.clone()), 1.0);
+                    let layer_params =
+                        OwnedLayerParams::new(window, Some(unified_geom.clone()), 1.0);
                     unsafe {
-                        frame.target.PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
+                        frame
+                            .target
+                            .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
                     }
                     canvas::set_brush(&brush, badge_bg.with_alpha(fill_alpha));
                     unsafe { frame.target.FillGeometry(badge_geom, &brush, None) };
@@ -568,19 +580,27 @@ impl IslandPainter {
                 if gap >= layout::BRIDGE_MAX_GAP * scale && follow_bg {
                     let rim_w = (1.0 * scale).max(1.0);
                     canvas::set_brush(&brush, shell_rim);
-                    unsafe { frame.target.DrawGeometry(&primary_geom, &brush, rim_w, None) };
+                    unsafe {
+                        frame
+                            .target
+                            .DrawGeometry(&primary_geom, &brush, rim_w, None)
+                    };
                     canvas::set_brush(&brush, badge_rim.with_alpha(badge_rim.a * fill_alpha));
                     unsafe { frame.target.DrawGeometry(badge_geom, &brush, rim_w, None) };
                 } else {
                     canvas::set_brush(&brush, shell_rim);
                     unsafe {
-                        frame
-                            .target
-                            .DrawGeometry(&unified_geom, &brush, (1.0 * scale).max(1.0), None);
+                        frame.target.DrawGeometry(
+                            &unified_geom,
+                            &brush,
+                            (1.0 * scale).max(1.0),
+                            None,
+                        );
                     }
                 }
 
-                let chip_alpha = layout::smoothstep(0.32, 0.92, sep_t) * (1.0 - t * 2.5).clamp(0.0, 1.0);
+                let chip_alpha =
+                    layout::smoothstep(0.32, 0.92, sep_t) * (1.0 - t * 2.5).clamp(0.0, 1.0);
                 let show_airpods_split = chip_alpha > 0.01
                     && split_notice.is_none()
                     && split_chips.is_empty()
@@ -588,9 +608,12 @@ impl IslandPainter {
                         || state.airpods.is_active());
                 if chip_alpha > 0.01 {
                     if let Some(notice) = split_notice {
-                        let clip_params = OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
+                        let clip_params =
+                            OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
                         unsafe {
-                            frame.target.PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
+                            frame
+                                .target
+                                .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
                         }
                         draw_notice_pill(
                             &frame.target,
@@ -607,26 +630,29 @@ impl IslandPainter {
                         );
                         unsafe { frame.target.PopLayer() };
                     } else if !split_chips.is_empty() {
-                    let clip_params = OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
-                    unsafe {
-                        frame.target.PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
-                    }
-                    let chip_res = draw_agent_chip_strip(
-                        &canvas,
-                        &self.text,
-                        &agent_chip_fmt,
-                        &chip_count_fmt,
-                        badge,
-                        &split_chips,
-                        &split_chip_specs,
-                        &split_chip_bitmaps,
-                        &metrics,
-                        chip_alpha,
-                        ent.content_reveal,
-                        split_text_override,
-                    );
-                    unsafe { frame.target.PopLayer() };
-                    chip_res?;
+                        let clip_params =
+                            OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
+                        unsafe {
+                            frame
+                                .target
+                                .PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
+                        }
+                        let chip_res = draw_agent_chip_strip(
+                            &canvas,
+                            &self.text,
+                            &agent_chip_fmt,
+                            &chip_count_fmt,
+                            badge,
+                            &split_chips,
+                            &split_chip_specs,
+                            &split_chip_bitmaps,
+                            &metrics,
+                            chip_alpha,
+                            ent.content_reveal,
+                            split_text_override,
+                        );
+                        unsafe { frame.target.PopLayer() };
+                        chip_res?;
                     } else if show_airpods_split {
                         draw_airpods_split_pill(
                             &frame.target,
@@ -656,7 +682,9 @@ impl IslandPainter {
                 let pill_alpha = (1.0 - t / 0.38).clamp(0.0, 1.0);
                 let layer_params = OwnedLayerParams::new(shell, Some(mask_d2d.clone()), pill_alpha);
                 unsafe {
-                    frame.target.PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
+                    frame
+                        .target
+                        .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
                 }
 
                 let mut cover_res = Ok(());
@@ -749,9 +777,7 @@ impl IslandPainter {
                                 grad.0.with_alpha(0.32 * text_alpha),
                             );
                         }
-                    } else if !pill_text.is_empty()
-                        && text_slot.width() > 2.0
-                        && text_alpha > 0.01
+                    } else if !pill_text.is_empty() && text_slot.width() > 2.0 && text_alpha > 0.01
                     {
                         let off = self.text.vertical_correction(&pill_fmt);
                         let text_box = Rect::new(
@@ -771,9 +797,7 @@ impl IslandPainter {
                     }
 
                     let spec_alpha = layout::smoothstep(0.18, 0.92, reveal);
-                    if show_pill_spectrum
-                        && collapsed.spectrum.width() >= 2.0
-                        && spec_alpha > 0.01
+                    if show_pill_spectrum && collapsed.spectrum.width() >= 2.0 && spec_alpha > 0.01
                     {
                         let spec_scale = 0.25 + 0.75 * layout::ease_out_cubic(spec_alpha);
                         let anim_bars: Vec<f32> = params
@@ -797,265 +821,287 @@ impl IslandPainter {
                 cover_res?;
             }
 
-        if t > 0.22 {
-            let card_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
-            let layer_params = OwnedLayerParams::new(shell, Some(mask_d2d), card_alpha);
-            unsafe {
-                frame.target.PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
-            }
-
-            let mut cover_res = Ok(());
-            if has_media {
-                cover_res = draw_cover_art(
-                    &canvas,
-                    &brush,
-                    artwork.as_ref(),
-                    expanded.cover,
-                    expanded.cover_radius,
-                    grad.0,
-                );
-
-                if !line1_fitted.is_empty() {
-                    let off = self.text.vertical_correction(&line1_fmt);
-                    let l1_box = Rect::new(
-                        expanded.line1.left,
-                        expanded.line1.top - 2.0 * scale,
-                        expanded.line1.right,
-                        expanded.line1.bottom + 2.0 * scale,
-                    );
-                    canvas.text_gradient(&line1_fitted, &line1_fmt, l1_box, grad.0, grad.1, off);
+            if t > 0.22 {
+                let card_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
+                let layer_params = OwnedLayerParams::new(shell, Some(mask_d2d), card_alpha);
+                unsafe {
+                    frame
+                        .target
+                        .PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
                 }
-                if !line2_fitted.is_empty() {
-                    let off = self.text.vertical_correction(&line2_fmt);
-                    let l2_box = Rect::new(
-                        expanded.line2.left,
-                        expanded.line2.top - 2.0 * scale,
-                        expanded.line2.right,
-                        expanded.line2.bottom + 2.0 * scale,
-                    );
-                    canvas.text(
-                        &line2_fitted,
-                        &line2_fmt,
-                        l2_box,
-                        Rgba::new(1.0, 1.0, 1.0, 0.72),
-                        off,
-                    );
-                }
-                if show_card_spectrum && expanded.spectrum.width() >= 2.0 {
-                    let spec_metrics = Metrics {
-                        scale: metrics.scale * 1.12,
-                    };
-                    draw_spectrum_gradient(
-                        &frame.target,
+
+                let mut cover_res = Ok(());
+                if has_media {
+                    cover_res = draw_cover_art(
+                        &canvas,
                         &brush,
-                        expanded.spectrum,
-                        params.spectrum_bars,
+                        artwork.as_ref(),
+                        expanded.cover,
+                        expanded.cover_radius,
                         grad.0,
-                        grad.1,
-                        &spec_metrics,
-                        state.config.media.spectrum_style,
                     );
-                }
 
-                // Seekable progress row.
-                let time_off = self.text.vertical_correction(&elapsed_fmt);
-                let time_color = Rgba::new(1.0, 1.0, 1.0, 0.62);
-                canvas.text(&elapsed_str, &elapsed_fmt, expanded.elapsed, time_color, time_off);
-                canvas.text(&duration_str, &duration_fmt, expanded.duration, time_color, time_off);
+                    if !line1_fitted.is_empty() {
+                        let off = self.text.vertical_correction(&line1_fmt);
+                        let l1_box = Rect::new(
+                            expanded.line1.left,
+                            expanded.line1.top - 2.0 * scale,
+                            expanded.line1.right,
+                            expanded.line1.bottom + 2.0 * scale,
+                        );
+                        canvas.text_gradient(
+                            &line1_fitted,
+                            &line1_fmt,
+                            l1_box,
+                            grad.0,
+                            grad.1,
+                            off,
+                        );
+                    }
+                    if !line2_fitted.is_empty() {
+                        let off = self.text.vertical_correction(&line2_fmt);
+                        let l2_box = Rect::new(
+                            expanded.line2.left,
+                            expanded.line2.top - 2.0 * scale,
+                            expanded.line2.right,
+                            expanded.line2.bottom + 2.0 * scale,
+                        );
+                        canvas.text(
+                            &line2_fitted,
+                            &line2_fmt,
+                            l2_box,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            off,
+                        );
+                    }
+                    if show_card_spectrum && expanded.spectrum.width() >= 2.0 {
+                        let spec_metrics = Metrics {
+                            scale: metrics.scale * 1.12,
+                        };
+                        draw_spectrum_gradient(
+                            &frame.target,
+                            &brush,
+                            expanded.spectrum,
+                            params.spectrum_bars,
+                            grad.0,
+                            grad.1,
+                            &spec_metrics,
+                            state.config.media.spectrum_style,
+                        );
+                    }
 
-                let track_r = expanded.progress_track.height() * 0.5;
-                canvas.fill_rounded(
-                    expanded.progress_track,
-                    track_r,
-                    Rgba::new(1.0, 1.0, 1.0, 0.18),
-                );
-                if expanded.progress_fill.width() >= track_r * 2.0 {
-                    canvas.fill_rounded_gradient(expanded.progress_fill, track_r, grad.0, grad.1);
-                } else if expanded.progress_fill.width() > 0.5 {
-                    canvas.fill_rounded(expanded.progress_fill, track_r, grad.0);
-                }
-
-                if state.media.can_seek && duration_ms > 0 {
-                    let knob_active =
-                        params.dragging_seek || params.hover == Some(IslandHit::Progress);
-                    let knob_r = if knob_active { 5.5 * scale } else { 4.0 * scale };
-                    let knob_cx = expanded.progress_knob_x.clamp(
-                        expanded.progress_track.left + knob_r,
-                        expanded.progress_track.right - knob_r,
-                    );
-                    let knob_cy = expanded.progress_track.center_y();
-                    canvas.fill_rounded(
-                        Rect::new(
-                            knob_cx - knob_r,
-                            knob_cy - knob_r,
-                            knob_cx + knob_r,
-                            knob_cy + knob_r,
-                        ),
-                        knob_r,
-                        Rgba::new(1.0, 1.0, 1.0, 0.98),
-                    );
-                } else if params.hover == Some(IslandHit::Progress) {
-                    let tip_w = (128.0 * scale).min(expanded.progress_hit.width());
-                    let tip_h = (17.0 * scale).min(expanded.progress_hit.height());
-                    let tip = Rect::new(
-                        expanded.progress_hit.center_x() - tip_w * 0.5,
-                        expanded.progress_hit.center_y() - tip_h * 0.5,
-                        expanded.progress_hit.center_x() + tip_w * 0.5,
-                        expanded.progress_hit.center_y() + tip_h * 0.5,
-                    );
-                    canvas.fill_rounded(tip, tip_h * 0.5, Rgba::new(0.18, 0.19, 0.23, 0.96));
-                    let tip_off = self.text.vertical_correction(&agent_tag_fmt);
+                    // Seekable progress row.
+                    let time_off = self.text.vertical_correction(&elapsed_fmt);
+                    let time_color = Rgba::new(1.0, 1.0, 1.0, 0.62);
                     canvas.text(
-                        "不支持调节进度",
-                        &agent_tag_fmt,
-                        tip,
-                        Rgba::new(1.0, 1.0, 1.0, 0.88),
-                        tip_off,
+                        &elapsed_str,
+                        &elapsed_fmt,
+                        expanded.elapsed,
+                        time_color,
+                        time_off,
                     );
-                }
-
-                // Transport controls row.
-                draw_expanded_controls(
-                    &canvas,
-                    &brush,
-                    &glyphs,
-                    state,
-                    &expanded,
-                    params.hover,
-                    card_glyph_scale,
-                );
-
-                if has_airpods {
-                    let ap_layout = layout::airpods_card_layout(
-                        shell,
-                        true,
-                        state.airpods.model,
-                        &metrics,
+                    canvas.text(
+                        &duration_str,
+                        &duration_fmt,
+                        expanded.duration,
+                        time_color,
+                        time_off,
                     );
+
+                    let track_r = expanded.progress_track.height() * 0.5;
+                    canvas.fill_rounded(
+                        expanded.progress_track,
+                        track_r,
+                        Rgba::new(1.0, 1.0, 1.0, 0.18),
+                    );
+                    if expanded.progress_fill.width() >= track_r * 2.0 {
+                        canvas.fill_rounded_gradient(
+                            expanded.progress_fill,
+                            track_r,
+                            grad.0,
+                            grad.1,
+                        );
+                    } else if expanded.progress_fill.width() > 0.5 {
+                        canvas.fill_rounded(expanded.progress_fill, track_r, grad.0);
+                    }
+
+                    if state.media.can_seek && duration_ms > 0 {
+                        let knob_active =
+                            params.dragging_seek || params.hover == Some(IslandHit::Progress);
+                        let knob_r = if knob_active {
+                            5.5 * scale
+                        } else {
+                            4.0 * scale
+                        };
+                        let knob_cx = expanded.progress_knob_x.clamp(
+                            expanded.progress_track.left + knob_r,
+                            expanded.progress_track.right - knob_r,
+                        );
+                        let knob_cy = expanded.progress_track.center_y();
+                        canvas.fill_rounded(
+                            Rect::new(
+                                knob_cx - knob_r,
+                                knob_cy - knob_r,
+                                knob_cx + knob_r,
+                                knob_cy + knob_r,
+                            ),
+                            knob_r,
+                            Rgba::new(1.0, 1.0, 1.0, 0.98),
+                        );
+                    } else if params.hover == Some(IslandHit::Progress) {
+                        let tip_w = (128.0 * scale).min(expanded.progress_hit.width());
+                        let tip_h = (17.0 * scale).min(expanded.progress_hit.height());
+                        let tip = Rect::new(
+                            expanded.progress_hit.center_x() - tip_w * 0.5,
+                            expanded.progress_hit.center_y() - tip_h * 0.5,
+                            expanded.progress_hit.center_x() + tip_w * 0.5,
+                            expanded.progress_hit.center_y() + tip_h * 0.5,
+                        );
+                        canvas.fill_rounded(tip, tip_h * 0.5, Rgba::new(0.18, 0.19, 0.23, 0.96));
+                        let tip_off = self.text.vertical_correction(&agent_tag_fmt);
+                        canvas.text(
+                            "不支持调节进度",
+                            &agent_tag_fmt,
+                            tip,
+                            Rgba::new(1.0, 1.0, 1.0, 0.88),
+                            tip_off,
+                        );
+                    }
+
+                    // Transport controls row.
+                    draw_expanded_controls(
+                        &canvas,
+                        &brush,
+                        &glyphs,
+                        state,
+                        &expanded,
+                        params.hover,
+                        card_glyph_scale,
+                    );
+
+                    if has_airpods {
+                        let ap_layout =
+                            layout::airpods_card_layout(shell, true, state.airpods.model, &metrics);
+                        draw_airpods_card(
+                            &frame.target,
+                            &canvas,
+                            &brush,
+                            &self.text,
+                            &agent_title_fmt,
+                            &agent_tag_fmt,
+                            &solo_hint_fmt,
+                            &state.airpods,
+                            &ap_layout,
+                            true,
+                            params.hover,
+                            scale,
+                        );
+                    }
+
+                    if agent_count > 0 {
+                        let div_y = shell.top + (layout::CARD_HEIGHT - 8.0) * scale + airpods_h;
+                        canvas.fill_rounded(
+                            Rect::new(
+                                shell.left + layout::CARD_PAD * scale,
+                                div_y,
+                                shell.right - layout::CARD_PAD * scale,
+                                div_y + (1.0 * scale).max(1.0),
+                            ),
+                            0.5,
+                            Rgba::new(1.0, 1.0, 1.0, 0.08),
+                        );
+                    }
+                } else if has_airpods {
+                    let ap_layout =
+                        layout::airpods_card_layout(shell, false, state.airpods.model, &metrics);
                     draw_airpods_card(
                         &frame.target,
                         &canvas,
                         &brush,
                         &self.text,
-                        &agent_title_fmt,
+                        &solo_hdr_fmt,
                         &agent_tag_fmt,
                         &solo_hint_fmt,
                         &state.airpods,
                         &ap_layout,
-                        true,
+                        false,
+                        params.hover,
+                        scale,
+                    );
+                } else if agent_count > 0 {
+                    let hdr = layout::solo_agent_header_rect(shell, &metrics);
+                    let title_rect = Rect::new(
+                        hdr.left,
+                        hdr.top,
+                        (hdr.right - 90.0 * scale).max(hdr.left),
+                        hdr.bottom,
+                    );
+                    let hdr_off = self.text.vertical_correction(&solo_hdr_fmt);
+                    canvas.text(
+                        "AI Agent 状态",
+                        &solo_hdr_fmt,
+                        title_rect,
+                        Rgba::new(1.0, 1.0, 1.0, 0.94),
+                        hdr_off,
+                    );
+                    let hint_off = self.text.vertical_correction(&solo_hint_fmt);
+                    canvas.text(
+                        "点击跳转窗口",
+                        &solo_hint_fmt,
+                        hdr,
+                        Rgba::new(1.0, 1.0, 1.0, 0.45),
+                        hint_off,
+                    );
+                }
+
+                if agent_count > 0 {
+                    let rows = layout::agent_rows_in_card_with_airpods(
+                        shell,
+                        has_media,
+                        airpods_h,
+                        agent_count,
+                        &metrics,
+                    );
+                    draw_agent_rows(
+                        &canvas,
+                        &self.text,
+                        &agent_title_fmt,
+                        &agent_tag_fmt,
+                        &state.agents.tasks,
+                        &agent_bitmaps,
+                        &rows,
                         params.hover,
                         scale,
                     );
                 }
 
-                if agent_count > 0 {
-                    let div_y = shell.top + (layout::CARD_HEIGHT - 8.0) * scale + airpods_h;
-                    canvas.fill_rounded(
-                        Rect::new(
-                            shell.left + layout::CARD_PAD * scale,
-                            div_y,
-                            shell.right - layout::CARD_PAD * scale,
-                            div_y + (1.0 * scale).max(1.0),
-                        ),
-                        0.5,
-                        Rgba::new(1.0, 1.0, 1.0, 0.08),
+                if let Some(notice) = active_notice {
+                    let box_rect = layout::notice_banner_box(
+                        shell,
+                        has_other_content,
+                        notice_detail_wrapped.len(),
+                        &metrics,
+                    );
+                    draw_notice_card(
+                        &frame.target,
+                        &self.d2d,
+                        &canvas,
+                        &brush,
+                        &self.text,
+                        &notice_title_fmt,
+                        &notice_detail_fmt,
+                        box_rect,
+                        notice,
+                        &notice_detail_wrapped,
+                        has_other_content,
+                        scale,
                     );
                 }
-            } else if has_airpods {
-                let ap_layout = layout::airpods_card_layout(
-                    shell,
-                    false,
-                    state.airpods.model,
-                    &metrics,
-                );
-                draw_airpods_card(
-                    &frame.target,
-                    &canvas,
-                    &brush,
-                    &self.text,
-                    &solo_hdr_fmt,
-                    &agent_tag_fmt,
-                    &solo_hint_fmt,
-                    &state.airpods,
-                    &ap_layout,
-                    false,
-                    params.hover,
-                    scale,
-                );
-            } else if agent_count > 0 {
-                let hdr = layout::solo_agent_header_rect(shell, &metrics);
-                let title_rect = Rect::new(
-                    hdr.left,
-                    hdr.top,
-                    (hdr.right - 90.0 * scale).max(hdr.left),
-                    hdr.bottom,
-                );
-                let hdr_off = self.text.vertical_correction(&solo_hdr_fmt);
-                canvas.text(
-                    "AI Agent 状态",
-                    &solo_hdr_fmt,
-                    title_rect,
-                    Rgba::new(1.0, 1.0, 1.0, 0.94),
-                    hdr_off,
-                );
-                let hint_off = self.text.vertical_correction(&solo_hint_fmt);
-                canvas.text(
-                    "点击跳转窗口",
-                    &solo_hint_fmt,
-                    hdr,
-                    Rgba::new(1.0, 1.0, 1.0, 0.45),
-                    hint_off,
-                );
-            }
 
-            if agent_count > 0 {
-                let rows = layout::agent_rows_in_card_with_airpods(
-                    shell,
-                    has_media,
-                    airpods_h,
-                    agent_count,
-                    &metrics,
-                );
-                draw_agent_rows(
-                    &canvas,
-                    &self.text,
-                    &agent_title_fmt,
-                    &agent_tag_fmt,
-                    &state.agents.tasks,
-                    &agent_bitmaps,
-                    &rows,
-                    params.hover,
-                    scale,
-                );
+                unsafe { frame.target.PopLayer() };
+                cover_res?;
             }
-
-            if let Some(notice) = active_notice {
-                let box_rect = layout::notice_banner_box(
-                    shell,
-                    has_other_content,
-                    notice_detail_wrapped.len(),
-                    &metrics,
-                );
-                draw_notice_card(
-                    &frame.target,
-                    &self.d2d,
-                    &canvas,
-                    &brush,
-                    &self.text,
-                    &notice_title_fmt,
-                    &notice_detail_fmt,
-                    box_rect,
-                    notice,
-                    &notice_detail_wrapped,
-                    has_other_content,
-                    scale,
-                );
-            }
-
-            unsafe { frame.target.PopLayer() };
-            cover_res?;
-        }
-        Ok(())
+            Ok(())
         })();
 
         if let Some(_guard) = ent_layer_guard {
@@ -1069,8 +1115,11 @@ impl IslandPainter {
         draw_res?;
 
         let frame = self.frame.as_ref().expect("just ensured");
-        let lock: IWICBitmapLock =
-            unsafe { frame.bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)? };
+        let lock: IWICBitmapLock = unsafe {
+            frame
+                .bitmap
+                .Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)?
+        };
         let stride = unsafe { lock.GetStride()? } as usize;
         let mut ptr = std::ptr::null_mut();
         let mut len = 0u32;
@@ -1116,8 +1165,12 @@ impl IslandPainter {
         self.brush = None;
 
         let bitmap = unsafe {
-            self.wic
-                .CreateBitmap(width, height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?
+            self.wic.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?
         };
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -1392,7 +1445,13 @@ fn draw_airpods_card(
 
             let val_str = pod
                 .battery
-                .map(|b| if pod.charging { format!("{b}% ⚡") } else { format!("{b}%") })
+                .map(|b| {
+                    if pod.charging {
+                        format!("{b}% ⚡")
+                    } else {
+                        format!("{b}%")
+                    }
+                })
                 .unwrap_or_else(|| "--".to_string());
             let val_r = Rect::new(
                 cell.left + 8.0 * scale,
@@ -1422,7 +1481,8 @@ fn draw_airpods_card(
                 Rgba::new(1.0, 1.0, 1.0, 0.14),
             );
             if let Some(pct) = pod.battery {
-                let fw = (bar_track.width() * (pct.min(100) as f32 / 100.0)).max(bar_track.height());
+                let fw =
+                    (bar_track.width() * (pct.min(100) as f32 / 100.0)).max(bar_track.height());
                 let fill = Rect::new(
                     bar_track.left,
                     bar_track.top,
@@ -1631,10 +1691,7 @@ fn build_liquid_bridge(
                 X: cx_b - half_dx * 0.42,
                 Y: cy - r,
             },
-            point3: Vector2 {
-                X: cx_b,
-                Y: cy - r,
-            },
+            point3: Vector2 { X: cx_b, Y: cy - r },
         });
         sink.AddLine(Vector2 { X: cx_b, Y: cy + r });
         sink.AddBezier(&D2D1_BEZIER_SEGMENT {
@@ -1660,10 +1717,7 @@ fn build_liquid_bridge(
                 X: cx_a + half_dx * 0.42,
                 Y: cy + r,
             },
-            point3: Vector2 {
-                X: cx_a,
-                Y: cy + r,
-            },
+            point3: Vector2 { X: cx_a, Y: cy + r },
         });
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
@@ -1819,6 +1873,7 @@ fn draw_notice_accent(kind: NoticeIconKind) -> Rgba {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_notice_icon(
     target: &ID2D1RenderTarget,
     d2d: &ID2D1Factory,
@@ -1873,29 +1928,53 @@ fn draw_notice_icon(
             let _ = canvas.fill_polygon(d2d, &cone, (0.0, 0.0), fg);
             unsafe {
                 target.DrawLine(
-                    Vector2 { X: cx + side * 0.14, Y: cy - side * 0.13 },
-                    Vector2 { X: cx + side * 0.17, Y: cy },
+                    Vector2 {
+                        X: cx + side * 0.14,
+                        Y: cy - side * 0.13,
+                    },
+                    Vector2 {
+                        X: cx + side * 0.17,
+                        Y: cy,
+                    },
                     brush,
                     sw,
                     None,
                 );
                 target.DrawLine(
-                    Vector2 { X: cx + side * 0.17, Y: cy },
-                    Vector2 { X: cx + side * 0.14, Y: cy + side * 0.13 },
+                    Vector2 {
+                        X: cx + side * 0.17,
+                        Y: cy,
+                    },
+                    Vector2 {
+                        X: cx + side * 0.14,
+                        Y: cy + side * 0.13,
+                    },
                     brush,
                     sw,
                     None,
                 );
                 target.DrawLine(
-                    Vector2 { X: cx + side * 0.24, Y: cy - side * 0.22 },
-                    Vector2 { X: cx + side * 0.29, Y: cy },
+                    Vector2 {
+                        X: cx + side * 0.24,
+                        Y: cy - side * 0.22,
+                    },
+                    Vector2 {
+                        X: cx + side * 0.29,
+                        Y: cy,
+                    },
                     brush,
                     sw,
                     None,
                 );
                 target.DrawLine(
-                    Vector2 { X: cx + side * 0.29, Y: cy },
-                    Vector2 { X: cx + side * 0.24, Y: cy + side * 0.22 },
+                    Vector2 {
+                        X: cx + side * 0.29,
+                        Y: cy,
+                    },
+                    Vector2 {
+                        X: cx + side * 0.24,
+                        Y: cy + side * 0.22,
+                    },
                     brush,
                     sw,
                     None,
@@ -1906,29 +1985,53 @@ fn draw_notice_icon(
             canvas::set_brush(brush, fg);
             unsafe {
                 target.DrawLine(
-                    Vector2 { X: cx, Y: cy - side * 0.26 },
-                    Vector2 { X: cx, Y: cy + side * 0.12 },
+                    Vector2 {
+                        X: cx,
+                        Y: cy - side * 0.26,
+                    },
+                    Vector2 {
+                        X: cx,
+                        Y: cy + side * 0.12,
+                    },
                     brush,
                     sw,
                     None,
                 );
                 target.DrawLine(
-                    Vector2 { X: cx - side * 0.18, Y: cy - side * 0.04 },
-                    Vector2 { X: cx, Y: cy + side * 0.14 },
+                    Vector2 {
+                        X: cx - side * 0.18,
+                        Y: cy - side * 0.04,
+                    },
+                    Vector2 {
+                        X: cx,
+                        Y: cy + side * 0.14,
+                    },
                     brush,
                     sw,
                     None,
                 );
                 target.DrawLine(
-                    Vector2 { X: cx + side * 0.18, Y: cy - side * 0.04 },
-                    Vector2 { X: cx, Y: cy + side * 0.14 },
+                    Vector2 {
+                        X: cx + side * 0.18,
+                        Y: cy - side * 0.04,
+                    },
+                    Vector2 {
+                        X: cx,
+                        Y: cy + side * 0.14,
+                    },
                     brush,
                     sw,
                     None,
                 );
                 target.DrawLine(
-                    Vector2 { X: cx - side * 0.22, Y: cy + side * 0.24 },
-                    Vector2 { X: cx + side * 0.22, Y: cy + side * 0.24 },
+                    Vector2 {
+                        X: cx - side * 0.22,
+                        Y: cy + side * 0.24,
+                    },
+                    Vector2 {
+                        X: cx + side * 0.22,
+                        Y: cy + side * 0.24,
+                    },
                     brush,
                     sw,
                     None,
@@ -1945,7 +2048,12 @@ fn draw_notice_icon(
             canvas.fill_rounded(bar, bar.width() * 0.5, fg);
             let dot_r = side * 0.085;
             canvas.fill_rounded(
-                Rect::new(cx - dot_r, cy + side * 0.14, cx + dot_r, cy + side * 0.14 + dot_r * 2.0),
+                Rect::new(
+                    cx - dot_r,
+                    cy + side * 0.14,
+                    cx + dot_r,
+                    cy + side * 0.14 + dot_r * 2.0,
+                ),
                 dot_r,
                 fg,
             );
@@ -1953,7 +2061,12 @@ fn draw_notice_icon(
         NoticeIconKind::Info => {
             let dot_r = side * 0.08;
             canvas.fill_rounded(
-                Rect::new(cx - dot_r, cy - side * 0.27, cx + dot_r, cy - side * 0.27 + dot_r * 2.0),
+                Rect::new(
+                    cx - dot_r,
+                    cy - side * 0.27,
+                    cx + dot_r,
+                    cy - side * 0.27 + dot_r * 2.0,
+                ),
                 dot_r,
                 fg,
             );
@@ -1983,7 +2096,9 @@ fn draw_notice_pill(
     metrics: &Metrics,
 ) {
     let s = metrics.scale;
-    let icon_d = (layout::PILL_COVER_SIZE * s).min(rect.height() - 6.0 * s).max(8.0);
+    let icon_d = (layout::PILL_COVER_SIZE * s)
+        .min(rect.height() - 6.0 * s)
+        .max(8.0);
     let cy = rect.center_y();
     let icon_rect = Rect::new(
         rect.left + 7.0 * s,
@@ -2043,13 +2158,31 @@ fn draw_notice_card(
     } else {
         bounds.right
     };
-    let top_pad = if embedded { layout::NOTICE_EMBED_PAD_Y * scale } else { 0.0 };
+    let top_pad = if embedded {
+        layout::NOTICE_EMBED_PAD_Y * scale
+    } else {
+        0.0
+    };
     let hdr_h = layout::NOTICE_HEADER_H * scale;
     let icon_d = (18.0 * scale).min(hdr_h).max(10.0);
     let hdr_top = bounds.top + top_pad;
     let hdr_cy = hdr_top + hdr_h * 0.5;
-    let icon_rect = Rect::new(inner_l, hdr_cy - icon_d * 0.5, inner_l + icon_d, hdr_cy + icon_d * 0.5);
-    draw_notice_icon(target, d2d, canvas, brush, icon_rect, notice.icon, scale, 1.0);
+    let icon_rect = Rect::new(
+        inner_l,
+        hdr_cy - icon_d * 0.5,
+        inner_l + icon_d,
+        hdr_cy + icon_d * 0.5,
+    );
+    draw_notice_icon(
+        target,
+        d2d,
+        canvas,
+        brush,
+        icon_rect,
+        notice.icon,
+        scale,
+        1.0,
+    );
 
     let title_l = icon_rect.right + 7.0 * scale;
     let title_w = (inner_r - title_l).max(8.0);
@@ -2232,8 +2365,18 @@ fn draw_expanded_controls(
     canvas.fill_rounded(exp.toggle, exp.toggle.height() * 0.5, toggle_bg);
 
     for (t, rect, geom, box_w) in [
-        (Transport::Previous, exp.previous, &glyphs.previous, BUTTON * glyph_scale),
-        (Transport::Next, exp.next, &glyphs.next, BUTTON * glyph_scale),
+        (
+            Transport::Previous,
+            exp.previous,
+            &glyphs.previous,
+            BUTTON * glyph_scale,
+        ),
+        (
+            Transport::Next,
+            exp.next,
+            &glyphs.next,
+            BUTTON * glyph_scale,
+        ),
     ] {
         let hovered = hover == Some(IslandHit::Transport(t));
         if hovered {
@@ -2380,13 +2523,18 @@ mod tests {
                             for x in x0..x1 {
                                 let idx = y * stride + x * 4;
                                 // Non-black pixel belongs to foreground lyric/spectrum.
-                                if pixels[idx] > 40 || pixels[idx + 1] > 40 || pixels[idx + 2] > 40 {
+                                if pixels[idx] > 40 || pixels[idx + 1] > 40 || pixels[idx + 2] > 40
+                                {
                                     min_y = min_y.min(y);
                                     max_y = max_y.max(y);
                                 }
                             }
                         }
-                        if min_y <= max_y { max_y - min_y + 1 } else { 0 }
+                        if min_y <= max_y {
+                            max_y - min_y + 1
+                        } else {
+                            0
+                        }
                     };
                     lyric_h = y_range(col.slot);
                     spec_h = y_range(col.spectrum);
@@ -2396,7 +2544,10 @@ mod tests {
             .expect("render ok");
 
         let cover_h = col.cover.height().round() as usize;
-        assert!(spec_h.abs_diff(cover_h) <= 1, "spec_h={spec_h} cover_h={cover_h}");
+        assert!(
+            spec_h.abs_diff(cover_h) <= 1,
+            "spec_h={spec_h} cover_h={cover_h}"
+        );
         assert!(
             lyric_h >= cover_h.saturating_sub(6) && lyric_h <= cover_h + 2,
             "lyric ink height={lyric_h} should closely match cover_h={cover_h}"
@@ -2480,7 +2631,7 @@ mod tests {
                         split_width: 0.0,
                         split_sep: 1.0,
                         split_agents: None,
-                    split_notice: None,
+                        split_notice: None,
                         expand_t,
                         position_ms: 42_000,
                         hover: None,
@@ -2497,7 +2648,11 @@ mod tests {
                         assert_eq!(pixels[idx], 0);
                         assert_eq!(pixels[idx + 1], 0);
                         assert_eq!(pixels[idx + 2], 0);
-                        assert_eq!(pixels[idx + 3], 255, "expand={expand_t} must be fully opaque");
+                        assert_eq!(
+                            pixels[idx + 3],
+                            255,
+                            "expand={expand_t} must be fully opaque"
+                        );
                         Ok(())
                     },
                 )
@@ -2549,7 +2704,7 @@ mod tests {
                         split_width: 0.0,
                         split_sep: 1.0,
                         split_agents: None,
-                    split_notice: None,
+                        split_notice: None,
                         expand_t,
                         position_ms: 0,
                         pulse: 0.7,
@@ -2735,7 +2890,10 @@ mod tests {
                     let mx = media_shell.center_x().round() as usize;
                     let my = (media_shell.top + 3.0).round() as usize;
                     let mi = my * stride + mx * 4;
-                    assert_eq!((pixels[mi], pixels[mi + 1], pixels[mi + 2], pixels[mi + 3]), (0, 0, 0, 255));
+                    assert_eq!(
+                        (pixels[mi], pixels[mi + 1], pixels[mi + 2], pixels[mi + 3]),
+                        (0, 0, 0, 255)
+                    );
 
                     // Right split agent capsule top edge must follow Working blue tint!
                     let ax = badge.center_x().round() as usize;
@@ -2985,8 +3143,14 @@ mod tests {
                                         pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
                                     })
                             });
-                        assert!(any_icon_px, "every multi-agent chip icon must render colored pixels");
-                        assert!(any_text_px, "every multi-agent chip must render status label pixels");
+                        assert!(
+                            any_icon_px,
+                            "every multi-agent chip icon must render colored pixels"
+                        );
+                        assert!(
+                            any_text_px,
+                            "every multi-agent chip must render status label pixels"
+                        );
                     }
                     Ok(())
                 },
@@ -3035,22 +3199,34 @@ mod tests {
                 },
                 |pixels, stride| {
                     for slot in &split_chips {
-                        let any_icon_lit = ((slot.icon.top.ceil() as usize)..(slot.icon.bottom.floor() as usize))
+                        let any_icon_lit = ((slot.icon.top.ceil() as usize)
+                            ..(slot.icon.bottom.floor() as usize))
                             .any(|y| {
-                                ((slot.icon.left.ceil() as usize)..(slot.icon.right.floor() as usize)).any(|x| {
-                                    let i = y * stride + x * 4;
-                                    pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
-                                })
+                                ((slot.icon.left.ceil() as usize)
+                                    ..(slot.icon.right.floor() as usize))
+                                    .any(|x| {
+                                        let i = y * stride + x * 4;
+                                        pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
+                                    })
                             });
-                        let any_text_lit = ((slot.text.top.ceil() as usize)..(slot.text.bottom.floor() as usize))
+                        let any_text_lit = ((slot.text.top.ceil() as usize)
+                            ..(slot.text.bottom.floor() as usize))
                             .any(|y| {
-                                ((slot.text.left.ceil() as usize)..(slot.text.right.floor() as usize)).any(|x| {
-                                    let i = y * stride + x * 4;
-                                    pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
-                                })
+                                ((slot.text.left.ceil() as usize)
+                                    ..(slot.text.right.floor() as usize))
+                                    .any(|x| {
+                                        let i = y * stride + x * 4;
+                                        pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
+                                    })
                             });
-                        assert!(any_icon_lit, "each split agent icon slot must draw real app icon");
-                        assert!(any_text_lit, "each split agent chip must also draw status label");
+                        assert!(
+                            any_icon_lit,
+                            "each split agent icon slot must draw real app icon"
+                        );
+                        assert!(
+                            any_text_lit,
+                            "each split agent chip must also draw status label"
+                        );
                     }
                     Ok(())
                 },
@@ -3192,19 +3368,23 @@ mod tests {
                 |pixels, stride| {
                     let slot = chip_rects[0];
                     assert!(slot.count_badge.is_none());
-                    let any_icon_lit = ((slot.icon.top.ceil() as usize)..(slot.icon.bottom.floor() as usize))
+                    let any_icon_lit = ((slot.icon.top.ceil() as usize)
+                        ..(slot.icon.bottom.floor() as usize))
                         .any(|y| {
-                            ((slot.icon.left.ceil() as usize)..(slot.icon.right.floor() as usize)).any(|x| {
-                                let i = y * stride + x * 4;
-                                pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
-                            })
+                            ((slot.icon.left.ceil() as usize)..(slot.icon.right.floor() as usize))
+                                .any(|x| {
+                                    let i = y * stride + x * 4;
+                                    pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
+                                })
                         });
-                    let any_text_lit = ((slot.text.top.ceil() as usize)..(slot.text.bottom.floor() as usize))
+                    let any_text_lit = ((slot.text.top.ceil() as usize)
+                        ..(slot.text.bottom.floor() as usize))
                         .any(|y| {
-                            ((slot.text.left.ceil() as usize)..(slot.text.right.floor() as usize)).any(|x| {
-                                let i = y * stride + x * 4;
-                                pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
-                            })
+                            ((slot.text.left.ceil() as usize)..(slot.text.right.floor() as usize))
+                                .any(|x| {
+                                    let i = y * stride + x * 4;
+                                    pixels[i] > 35 || pixels[i + 1] > 35 || pixels[i + 2] > 35
+                                })
                         });
                     assert!(any_icon_lit, "single collapsed agent must draw app icon");
                     assert!(any_text_lit, "single collapsed agent must draw state label");
@@ -3240,8 +3420,8 @@ mod tests {
                     entrance: IslandEntrance::SETTLED,
                 },
                 |pixels, stride| {
-                    let any_orange_in_hdr = ((hdr.top.ceil() as usize)..(hdr.bottom.floor() as usize))
-                        .any(|y| {
+                    let any_orange_in_hdr =
+                        ((hdr.top.ceil() as usize)..(hdr.bottom.floor() as usize)).any(|y| {
                             ((hdr.left.ceil() as usize)..(hdr.right.floor() as usize)).any(|x| {
                                 let i = y * stride + x * 4;
                                 u16::from(pixels[i + 2]) > u16::from(pixels[i]) + 30
@@ -3253,13 +3433,14 @@ mod tests {
                     );
 
                     let row = rows[0];
-                    let any_orange_in_row = ((row.top.ceil() as usize)..(row.bottom.floor() as usize))
-                        .any(|y| {
-                            ((row.left.ceil() as usize)..((row.left + 28.0).floor() as usize))
-                                .any(|x| {
+                    let any_orange_in_row =
+                        ((row.top.ceil() as usize)..(row.bottom.floor() as usize)).any(|y| {
+                            ((row.left.ceil() as usize)..((row.left + 28.0).floor() as usize)).any(
+                                |x| {
                                     let i = y * stride + x * 4;
                                     u16::from(pixels[i + 2]) > u16::from(pixels[i]) + 30
-                                })
+                                },
+                            )
                         });
                     assert!(
                         any_orange_in_row,
@@ -3366,14 +3547,19 @@ mod tests {
                         pixels[ci] > 20 || pixels[ci + 1] > 20 || pixels[ci + 2] > 20,
                         "count badge center should render tinted fill / digit pixels"
                     );
-                    let any_bright_digit = ((badge0.top.ceil() as usize)..(badge0.bottom.floor() as usize))
-                        .any(|y| {
-                            ((badge0.left.ceil() as usize)..(badge0.right.floor() as usize)).any(|x| {
-                                let i = y * stride + x * 4;
-                                pixels[i] > 140 && pixels[i + 1] > 140 && pixels[i + 2] > 140
-                            })
+                    let any_bright_digit =
+                        ((badge0.top.ceil() as usize)..(badge0.bottom.floor() as usize)).any(|y| {
+                            ((badge0.left.ceil() as usize)..(badge0.right.floor() as usize)).any(
+                                |x| {
+                                    let i = y * stride + x * 4;
+                                    pixels[i] > 140 && pixels[i + 1] > 140 && pixels[i + 2] > 140
+                                },
+                            )
                         });
-                    assert!(any_bright_digit, "count badge must draw crisp bright digit '2'");
+                    assert!(
+                        any_bright_digit,
+                        "count badge must draw crisp bright digit '2'"
+                    );
                     Ok(())
                 },
             )
@@ -3409,7 +3595,10 @@ mod tests {
         assert!(col.cover.left - shell.left >= 6.5 * metrics.scale);
         assert!(col.cover.top - shell.top >= 5.5 * metrics.scale);
         let r_ratio = col.cover_radius / col.cover.width();
-        assert!((0.36..=0.45).contains(&r_ratio), "expected large rounded-square ratio, got {r_ratio}");
+        assert!(
+            (0.36..=0.45).contains(&r_ratio),
+            "expected large rounded-square ratio, got {r_ratio}"
+        );
 
         let mut painter = IslandPainter::new().expect("painter init");
         painter
@@ -3525,7 +3714,11 @@ mod tests {
                     let rx = (seed_shell.right + 16.0).round() as usize;
                     let ry = seed_shell.center_y().round() as usize;
                     let ri = ry * stride + rx * 4;
-                    assert_eq!(pixels[ri + 3], 0, "stage 1 must keep outer capsule space clear");
+                    assert_eq!(
+                        pixels[ri + 3],
+                        0,
+                        "stage 1 must keep outer capsule space clear"
+                    );
 
                     // Seed center must contain visible cover art pixels.
                     let cx = seed_shell.center_x().round() as usize;
@@ -3652,7 +3845,11 @@ mod tests {
                     let gx = (0.5 * (shell_mid.right + badge_mid.left)).round() as usize;
                     let gy = shell_mid.center_y().round() as usize;
                     let i = gy * stride + gx * 4;
-                    assert_eq!(pixels[i + 3], 255, "liquid bridge must fill gap center during merge");
+                    assert_eq!(
+                        pixels[i + 3],
+                        255,
+                        "liquid bridge must fill gap center during merge"
+                    );
                     Ok(())
                 },
             )
@@ -3728,7 +3925,10 @@ mod tests {
             }],
         });
 
-        assert_eq!(state.island_presentation(), IslandPresentation::MediaWithAgentSplit);
+        assert_eq!(
+            state.island_presentation(),
+            IslandPresentation::MediaWithAgentSplit
+        );
 
         let metrics = layout::island_metrics(&cfg, 96);
         let size = layout::window_size(&cfg, &metrics);
@@ -3840,7 +4040,8 @@ mod tests {
                 },
                 |pixels, stride| {
                     let kx = exp.progress_knob_x.round() as usize;
-                    let above_y = (exp.progress_track.center_y() - 2.5 * metrics.scale).round() as usize;
+                    let above_y =
+                        (exp.progress_track.center_y() - 2.5 * metrics.scale).round() as usize;
                     let i = above_y * stride + kx * 4;
                     assert!(
                         pixels[i] < 40 && pixels[i + 1] < 40 && pixels[i + 2] < 40,
@@ -3909,7 +4110,8 @@ mod tests {
                 },
                 |pixels, stride| {
                     let kx = exp.progress_knob_x.round() as usize;
-                    let above_y = (exp.progress_track.center_y() - 2.5 * metrics.scale).round() as usize;
+                    let above_y =
+                        (exp.progress_track.center_y() - 2.5 * metrics.scale).round() as usize;
                     let i = above_y * stride + kx * 4;
                     assert!(
                         pixels[i] > 180 && pixels[i + 1] > 180 && pixels[i + 2] > 180,
@@ -3961,7 +4163,10 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(state.island_presentation(), IslandPresentation::AirPodsBanner);
+        assert_eq!(
+            state.island_presentation(),
+            IslandPresentation::AirPodsBanner
+        );
         let mut painter = IslandPainter::new().expect("IslandPainter available");
         let metrics = layout::island_metrics(&cfg, 96);
         let size = layout::window_size(&cfg, &metrics);
@@ -3989,9 +4194,15 @@ mod tests {
                 |pixels, stride| {
                     let card_h = layout::expanded_card_height_full(false, true, true, 0, &metrics);
                     let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-                    let (shell, _, _) =
-                        layout::morphed_shell_liquid(window, 190.0, 0.0, 1.0, 0.0, card_h, &metrics);
-                    let ap = layout::airpods_card_layout(shell, false, AirPodsModel::AirPodsPro2, &metrics);
+                    let (shell, _, _) = layout::morphed_shell_liquid(
+                        window, 190.0, 0.0, 1.0, 0.0, card_h, &metrics,
+                    );
+                    let ap = layout::airpods_card_layout(
+                        shell,
+                        false,
+                        AirPodsModel::AirPodsPro2,
+                        &metrics,
+                    );
                     assert_eq!(
                         layout::hit_test_with_airpods(
                             shell,
@@ -4028,7 +4239,10 @@ mod tests {
                     let cx = ap.connect_btn.center_x() as usize;
                     let cy = ap.connect_btn.center_y() as usize;
                     let bgra = &pixels[cy * stride + cx * 4..cy * stride + cx * 4 + 4];
-                    assert!(bgra[3] > 200 && bgra[0] > 100, "connect button must draw blue accent");
+                    assert!(
+                        bgra[3] > 200 && bgra[0] > 100,
+                        "connect button must draw blue accent"
+                    );
                     Ok(())
                 },
             )
@@ -4110,7 +4324,10 @@ mod tests {
 
         let mut state = WidgetState::new(cfg.clone());
         state.notice = Some(notice.clone());
-        assert_eq!(state.island_presentation(), IslandPresentation::NoticeBanner);
+        assert_eq!(
+            state.island_presentation(),
+            IslandPresentation::NoticeBanner
+        );
 
         let mut painter = IslandPainter::new().expect("IslandPainter available");
         let metrics = layout::island_metrics(&cfg, 96);
@@ -4153,7 +4370,8 @@ mod tests {
         });
         assert!(state.has_notice_split());
         let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        let card_h = layout::expanded_card_height_with_notice(true, false, false, 0, Some(2), &metrics);
+        let card_h =
+            layout::expanded_card_height_with_notice(true, false, false, 0, Some(2), &metrics);
         let sep_mid = 0.65;
         painter
             .render(
@@ -4181,7 +4399,11 @@ mod tests {
                     let bm = bm.expect("mid-separation notice droplet present");
                     let gx = ((sm.right + bm.left) * 0.5) as usize;
                     let gy = bm.center_y() as usize;
-                    assert_eq!(pixels[gy * stride + gx * 4 + 3], 255, "liquid meniscus must bridge gap");
+                    assert_eq!(
+                        pixels[gy * stride + gx * 4 + 3],
+                        255,
+                        "liquid meniscus must bridge gap"
+                    );
                     Ok(())
                 },
             )
@@ -4213,7 +4435,11 @@ mod tests {
                     let b1 = b1.expect("settled notice droplet present");
                     let cx = b1.center_x() as usize;
                     let cy = b1.center_y() as usize;
-                    assert_eq!(pixels[cy * stride + cx * 4 + 3], 255, "settled notice droplet opaque");
+                    assert_eq!(
+                        pixels[cy * stride + cx * 4 + 3],
+                        255,
+                        "settled notice droplet opaque"
+                    );
                     Ok(())
                 },
             )

@@ -176,7 +176,11 @@ mod tests {
         let n = dib.len();
         dib[n - 1] = 0x40;
         let (bmp, _, _) = dib_to_bmp(&dib).unwrap();
-        assert_eq!(bmp[54 + 3], 0x00, "fully transparent pixel stays transparent");
+        assert_eq!(
+            bmp[54 + 3],
+            0x00,
+            "fully transparent pixel stays transparent"
+        );
         assert_eq!(bmp[58 + 3], 0x40, "partial alpha is kept");
     }
 

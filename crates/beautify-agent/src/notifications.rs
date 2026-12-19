@@ -196,7 +196,10 @@ pub fn classify_notification(id: u32, app_name: &str, text: &str) -> Option<Agen
         AgentSource::ChatGpt
     } else if app_l.contains("antigravity") || txt_l.contains("antigravity") {
         AgentSource::Antigravity
-    } else if app_l.contains("deepseek") || app_l.contains("dsh") || combined.contains("deepseek harness") {
+    } else if app_l.contains("deepseek")
+        || app_l.contains("dsh")
+        || combined.contains("deepseek harness")
+    {
         AgentSource::Dsh
     } else if app_l.contains("codex") {
         AgentSource::Codex
@@ -264,7 +267,8 @@ mod tests {
         assert_eq!(chat.source, AgentSource::ChatGpt);
         assert_eq!(chat.state, AgentWorkState::Completed);
 
-        let web = classify_notification(2, "Google Chrome", "chatgpt.com · Response finished").unwrap();
+        let web =
+            classify_notification(2, "Google Chrome", "chatgpt.com · Response finished").unwrap();
         assert_eq!(web.source, AgentSource::ChatGpt);
 
         let dsh = classify_notification(3, "DeepSeek Harness", "请求确认执行终端命令").unwrap();

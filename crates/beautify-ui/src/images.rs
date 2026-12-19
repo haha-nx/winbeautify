@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnDemand,
 };
@@ -74,11 +74,7 @@ pub unsafe fn bitmap_from_bytes_max_side(
     let stream = unsafe { wic.CreateStream() }.ok()?;
     unsafe { stream.InitializeFromMemory(bytes) }.ok()?;
     let decoder = unsafe {
-        wic.CreateDecoderFromStream(
-            &stream,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )
+        wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
     }
     .ok()?;
     let frame = unsafe { decoder.GetFrame(0) }.ok()?;
@@ -228,8 +224,7 @@ mod tests {
     fn a_content_type_containing_commas_still_parses() {
         // QQ Music reports "image/jpeg,image/jpe,image/jpg"; splitting on the
         // first comma used to swallow the payload.
-        let (mime, payload) =
-            split_data_url("data:image/jpeg,image/jpe;base64,AAAA").unwrap();
+        let (mime, payload) = split_data_url("data:image/jpeg,image/jpe;base64,AAAA").unwrap();
         assert_eq!(mime, "image/jpeg");
         assert_eq!(payload, "AAAA");
     }

@@ -111,9 +111,7 @@ impl Lyrics {
     }
 
     pub fn next(&self, position_ms: i64) -> Option<&LyricLine> {
-        self.lines
-            .iter()
-            .find(|l| l.time_ms > position_ms)
+        self.lines.iter().find(|l| l.time_ms > position_ms)
     }
 }
 
@@ -192,8 +190,7 @@ pub enum FlyoutTab {
 /// Hand-rolled because it is the only encoding WinBeautify needs and a
 /// dependency for 30 lines of table lookup is not worth the build time.
 pub mod base64 {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(input: &[u8]) -> String {
         let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -293,8 +290,14 @@ pub mod base64 {
         #[test]
         fn decode_tolerates_whitespace_and_missing_padding() {
             assert_eq!(decode("Zm9vYmFy").unwrap(), b"foobar");
-            assert_eq!(decode("Zm9v
- YmFy").unwrap(), b"foobar");
+            assert_eq!(
+                decode(
+                    "Zm9v
+ YmFy"
+                )
+                .unwrap(),
+                b"foobar"
+            );
             assert_eq!(decode("Zg").unwrap(), b"f");
         }
 
@@ -505,7 +508,10 @@ impl AirPodsModel {
     }
 
     pub const fn is_over_ear(self) -> bool {
-        matches!(self, AirPodsModel::AirPodsMax | AirPodsModel::AirPodsMaxUsbC)
+        matches!(
+            self,
+            AirPodsModel::AirPodsMax | AirPodsModel::AirPodsMaxUsbC
+        )
     }
 
     pub const fn has_case(self) -> bool {
@@ -617,5 +623,3 @@ impl AirPodsSnapshot {
         }
     }
 }
-
-

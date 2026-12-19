@@ -118,9 +118,12 @@ pub fn parts(field: &Field, control: Rect, metrics: &Metrics, devices: &[DeviceR
                 control.bottom,
             );
             parts.slider = Some(track);
-            parts
-                .boxes
-                .push(Rect::new(track.right, control.top, control.right, control.bottom));
+            parts.boxes.push(Rect::new(
+                track.right,
+                control.top,
+                control.right,
+                control.bottom,
+            ));
         }
         Kind::Select(_) | Kind::Number { .. } | Kind::Text { .. } | Kind::Hotkey => {
             parts.boxes.push(boxed(metrics.control_height()));
@@ -135,7 +138,9 @@ pub fn parts(field: &Field, control: Rect, metrics: &Metrics, devices: &[DeviceR
             let swatch_rect = Rect::new(control.left, top, control.left + swatch, top + height);
             parts.boxes.push(swatch_rect);
             let hex_left = (swatch_rect.right + metrics.control_gap() * 0.5).min(control.right);
-            parts.boxes.push(Rect::new(hex_left, top, control.right, top + height));
+            parts
+                .boxes
+                .push(Rect::new(hex_left, top, control.right, top + height));
         }
         Kind::CheckboxList(_) => {
             // One line per device. The checkbox is a square at the leading
@@ -172,7 +177,12 @@ pub fn parts(field: &Field, control: Rect, metrics: &Metrics, devices: &[DeviceR
                     if left > control.left {
                         // Button `k` is the arrow of the `k`-th ticked line,
                         // which is exactly what a reorder acts on.
-                        parts.buttons.push(Rect::new(left, handle_top, control.right, handle_top + handle));
+                        parts.buttons.push(Rect::new(
+                            left,
+                            handle_top,
+                            control.right,
+                            handle_top + handle,
+                        ));
                     }
                 }
             }
@@ -308,9 +318,21 @@ mod tests {
         for (field, devices) in all_fields_with_devices() {
             let parts = parts(field, control, &m, &devices);
             for rect in parts.boxes.iter().chain(parts.buttons.iter()) {
-                assert!(rect.width() > 0.0 && rect.height() > 0.0, "{:?}", field.path);
-                assert!(rect.right <= control.right + 0.01, "{:?} overflows", field.path);
-                assert!(rect.left >= control.left - 0.01, "{:?} underflows", field.path);
+                assert!(
+                    rect.width() > 0.0 && rect.height() > 0.0,
+                    "{:?}",
+                    field.path
+                );
+                assert!(
+                    rect.right <= control.right + 0.01,
+                    "{:?} overflows",
+                    field.path
+                );
+                assert!(
+                    rect.left >= control.left - 0.01,
+                    "{:?} underflows",
+                    field.path
+                );
             }
         }
     }
@@ -333,7 +355,10 @@ mod tests {
 
         // The boxes run down the list in order, without overlapping.
         for pair in parts.boxes.windows(2) {
-            assert!(pair[1].top >= pair[0].bottom - 0.01, "lines must not overlap");
+            assert!(
+                pair[1].top >= pair[0].bottom - 0.01,
+                "lines must not overlap"
+            );
         }
         // Every box is square and inside the control.
         for rect in &parts.boxes {
@@ -501,7 +526,14 @@ mod tests {
         let track = parts.slider.unwrap();
         assert_eq!(parts.slider_fraction(track.left), Some(0.0));
         assert_eq!(parts.slider_fraction(track.right), Some(1.0));
-        assert!((parts.slider_fraction(track.center_y() * 0.0 + (track.left + track.right) * 0.5).unwrap() - 0.5).abs() < 0.01);
+        assert!(
+            (parts
+                .slider_fraction(track.center_y() * 0.0 + (track.left + track.right) * 0.5)
+                .unwrap()
+                - 0.5)
+                .abs()
+                < 0.01
+        );
         // Dragging past the end clamps rather than overshooting the range.
         assert_eq!(parts.slider_fraction(track.left - 500.0), Some(0.0));
         assert_eq!(parts.slider_fraction(track.right + 500.0), Some(1.0));
@@ -514,7 +546,11 @@ mod tests {
         for field in all_fields() {
             let parts = parts(field, tiny, &m, &[]);
             for rect in parts.boxes.iter().chain(parts.buttons.iter()) {
-                assert!(rect.width() >= 0.0 && rect.height() >= 0.0, "{:?}", field.path);
+                assert!(
+                    rect.width() >= 0.0 && rect.height() >= 0.0,
+                    "{:?}",
+                    field.path
+                );
             }
             if let Some(track) = parts.slider {
                 assert!(track.width() >= 0.0);
@@ -524,7 +560,12 @@ mod tests {
 
     #[test]
     fn an_empty_control_yields_nothing() {
-        let parts = parts(field_with_path("widget.background"), Rect::EMPTY, &metrics(), &[]);
+        let parts = parts(
+            field_with_path("widget.background"),
+            Rect::EMPTY,
+            &metrics(),
+            &[],
+        );
         assert!(parts.boxes.is_empty() && parts.slider.is_none() && parts.buttons.is_empty());
     }
 }

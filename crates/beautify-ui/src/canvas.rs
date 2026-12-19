@@ -232,11 +232,8 @@ impl<'a> Canvas<'a> {
             },
         ];
         let collection = unsafe {
-            self.target.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )
+            self.target
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
         }
         .ok()?;
         let mid_y = (rect.top + rect.bottom) * 0.5;
@@ -250,7 +247,11 @@ impl<'a> Canvas<'a> {
                 Y: mid_y,
             },
         };
-        unsafe { self.target.CreateLinearGradientBrush(&props, None, &collection) }.ok()
+        unsafe {
+            self.target
+                .CreateLinearGradientBrush(&props, None, &collection)
+        }
+        .ok()
     }
 
     /// Clip everything drawn inside `f` to `rect`.
@@ -297,8 +298,10 @@ impl<'a> Canvas<'a> {
                 M32: rect.top,
             },
         };
-        let bmp_brush =
-            unsafe { self.target.CreateBitmapBrush(bitmap, Some(&brush_props), Some(&props))? };
+        let bmp_brush = unsafe {
+            self.target
+                .CreateBitmapBrush(bitmap, Some(&brush_props), Some(&props))?
+        };
         unsafe {
             self.target
                 .FillRoundedRectangle(&rounded(rect, radius), &bmp_brush)
@@ -345,12 +348,7 @@ impl<'a> Canvas<'a> {
         offset: (f32, f32),
         color: Rgba,
     ) -> Result<()> {
-        let geometry = build_contours_path(
-            factory,
-            contours,
-            offset,
-            D2D1_FIGURE_END_CLOSED,
-        )?;
+        let geometry = build_contours_path(factory, contours, offset, D2D1_FIGURE_END_CLOSED)?;
         self.set(color);
         unsafe { self.target.FillGeometry(&geometry, &self.brush, None) };
         Ok(())
@@ -368,8 +366,7 @@ impl<'a> Canvas<'a> {
         color: Rgba,
         width: f32,
     ) -> Result<()> {
-        let geometry =
-            build_contours_path(factory, &[points], offset, D2D1_FIGURE_END_OPEN)?;
+        let geometry = build_contours_path(factory, &[points], offset, D2D1_FIGURE_END_OPEN)?;
         self.set(color);
         unsafe {
             self.target
@@ -388,8 +385,7 @@ impl<'a> Canvas<'a> {
         color: Rgba,
         width: f32,
     ) -> Result<()> {
-        let geometry =
-            build_contours_path(factory, &[points], offset, D2D1_FIGURE_END_CLOSED)?;
+        let geometry = build_contours_path(factory, &[points], offset, D2D1_FIGURE_END_CLOSED)?;
         self.set(color);
         unsafe {
             self.target
@@ -741,12 +737,10 @@ impl TextEngine {
         };
         let format = if let Some(embedded) = self.embedded {
             build(w!("MiSans"), Some(&embedded.collection)).or_else(|_| {
-                build(w!("Segoe UI Variable Text"), None)
-                    .or_else(|_| build(w!("Segoe UI"), None))
+                build(w!("Segoe UI Variable Text"), None).or_else(|_| build(w!("Segoe UI"), None))
             })?
         } else {
-            build(w!("Segoe UI Variable Text"), None)
-                .or_else(|_| build(w!("Segoe UI"), None))?
+            build(w!("Segoe UI Variable Text"), None).or_else(|_| build(w!("Segoe UI"), None))?
         };
         if let Some(fallback) = self.embedded.and_then(|e| e.fallback.as_ref()) {
             if let Ok(format1) = format.cast::<IDWriteTextFormat1>() {
@@ -823,7 +817,8 @@ impl TextEngine {
         weight: DWRITE_FONT_WEIGHT,
         paragraph: DWRITE_PARAGRAPH_ALIGNMENT,
     ) -> f32 {
-        static PROBE_CACHE: OnceLock<Mutex<HashMap<(u32, u32, i32), f32>>> = OnceLock::new();
+        type ProbeCache = Mutex<HashMap<(u32, u32, i32), f32>>;
+        static PROBE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
         let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (size.to_bits(), weight.0 as u32, paragraph.0);
         if let Ok(guard) = cache.lock() {
@@ -1163,7 +1158,10 @@ mod tests {
                 .FindFamilyName(w!("MiSans"), &mut family_index, &mut exists)
                 .expect("FindFamilyName succeeds");
         }
-        assert!(exists.as_bool(), "MiSans family must exist in private collection");
+        assert!(
+            exists.as_bool(),
+            "MiSans family must exist in private collection"
+        );
         let family = unsafe { collection.GetFontFamily(family_index) }.expect("MiSans family");
         assert!(
             unsafe { family.GetFontCount() } >= 2,
@@ -1336,7 +1334,10 @@ mod tests {
             normal_probe.weights_in_private, semi_probe.weights_in_private
         );
 
-        let mixed = draw_text("测试 MiSans 123 こんにちは 안녕하세요 🎵", DWRITE_FONT_WEIGHT_NORMAL);
+        let mixed = draw_text(
+            "测试 MiSans 123 こんにちは 안녕하세요 🎵",
+            DWRITE_FONT_WEIGHT_NORMAL,
+        );
         assert!(mixed.total_glyphs > 10);
         assert_eq!(
             mixed.missing_glyphs, 0,
@@ -1366,6 +1367,9 @@ mod tests {
         assert_eq!(engine.fit(sample, &format, exact_w - 0.01), sample);
         // Materially narrower slots still truncate with an ellipsis.
         let truncated = engine.fit(sample, &format, exact_w - 4.0);
-        assert!(truncated.ends_with('…'), "expected ellipsis, got {truncated:?}");
+        assert!(
+            truncated.ends_with('…'),
+            "expected ellipsis, got {truncated:?}"
+        );
     }
 }

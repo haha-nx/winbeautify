@@ -7,21 +7,21 @@
 //! interface it needs and releases it again.
 
 use crate::com::{self, Color};
-use windows::core::{GUID, IUnknown, Interface, Result as WResult, PCWSTR};
+use windows::core::{IUnknown, Interface, Result as WResult, GUID, PCWSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_FLAGS};
 use windows::Win32::System::WinRT::{IActivationFactory, RoGetActivationFactory};
 
 /// Default-activate a runtime class and QI it to a flat interface from
 /// [`crate::com`]. The returned raw pointer carries one reference.
 unsafe fn activate_as(class: &str, iid: &GUID) -> WResult<*mut core::ffi::c_void> {
-    let factory: IActivationFactory = match RoGetActivationFactory(&windows::core::HSTRING::from(class))
-    {
-        Ok(factory) => factory,
-        Err(error) => {
-            crate::logging::debug_log_fmt(format_args!("{class}: factory failed {error:?}"));
-            return Err(error);
-        }
-    };
+    let factory: IActivationFactory =
+        match RoGetActivationFactory(&windows::core::HSTRING::from(class)) {
+            Ok(factory) => factory,
+            Err(error) => {
+                crate::logging::debug_log_fmt(format_args!("{class}: factory failed {error:?}"));
+                return Err(error);
+            }
+        };
     let instance = match unsafe { factory.ActivateInstance() } {
         Ok(instance) => instance,
         Err(error) => {
@@ -148,7 +148,8 @@ pub unsafe fn children_of(object: *mut core::ffi::c_void, limit: usize) -> Vec<I
     if (vtbl.get_children_count)(factory, dependency_object, &mut count).is_ok() {
         for index in 0..count.min(limit as i32) {
             let mut out: *mut core::ffi::c_void = core::ptr::null_mut();
-            if (vtbl.get_child)(factory, dependency_object, index, &mut out).is_ok() && !out.is_null()
+            if (vtbl.get_child)(factory, dependency_object, index, &mut out).is_ok()
+                && !out.is_null()
             {
                 if let Ok(child) = com::adopt(out) {
                     children.push(child);
@@ -226,7 +227,9 @@ pub unsafe fn stroke_thickness_of(shape: *mut core::ffi::c_void) -> Option<f64> 
     let thickness = match com::vtbl_of::<com::IShapeVtbl>(typed) {
         Ok(vtbl) => {
             let mut out = 0.0f64;
-            (vtbl.get_stroke_thickness)(typed, &mut out).is_ok().then_some(out)
+            (vtbl.get_stroke_thickness)(typed, &mut out)
+                .is_ok()
+                .then_some(out)
         }
         Err(_) => None,
     };
@@ -253,7 +256,10 @@ pub unsafe fn border_brush_of(border: *mut core::ffi::c_void) -> Option<*mut cor
 }
 
 /// `IBorder.BorderBrush = brush` (null clears).
-pub unsafe fn set_border_brush(border: *mut core::ffi::c_void, brush: *mut core::ffi::c_void) -> bool {
+pub unsafe fn set_border_brush(
+    border: *mut core::ffi::c_void,
+    brush: *mut core::ffi::c_void,
+) -> bool {
     let Some(typed) = com::qi_from_raw(border, &com::IID_IBORDER) else {
         return false;
     };
@@ -271,7 +277,9 @@ pub unsafe fn border_thickness_of(border: *mut core::ffi::c_void) -> Option<com:
     let thickness = match com::vtbl_of::<com::IBorderVtbl>(typed) {
         Ok(vtbl) => {
             let mut out = com::Thickness::default();
-            (vtbl.get_border_thickness)(typed, &mut out).is_ok().then_some(out)
+            (vtbl.get_border_thickness)(typed, &mut out)
+                .is_ok()
+                .then_some(out)
         }
         Err(_) => None,
     };
@@ -287,7 +295,9 @@ pub unsafe fn control_border_thickness_of(
     let thickness = match com::vtbl_of::<com::IControlVtbl>(typed) {
         Ok(vtbl) => {
             let mut out = com::Thickness::default();
-            (vtbl.get_border_thickness)(typed, &mut out).is_ok().then_some(out)
+            (vtbl.get_border_thickness)(typed, &mut out)
+                .is_ok()
+                .then_some(out)
         }
         Err(_) => None,
     };
@@ -334,7 +344,9 @@ pub unsafe fn set_control_border_brush(
 /// `IBorder.Background`, as an owned raw brush pointer (one reference). Read
 /// only for diagnostics: the hairline hiding must never touch a border's
 /// background, which on the frame-sized borders is the backdrop itself.
-pub unsafe fn border_background_of(border: *mut core::ffi::c_void) -> Option<*mut core::ffi::c_void> {
+pub unsafe fn border_background_of(
+    border: *mut core::ffi::c_void,
+) -> Option<*mut core::ffi::c_void> {
     let typed = com::qi_from_raw(border, &com::IID_IBORDER)?;
     let brush = match com::vtbl_of::<com::IBorderVtbl>(typed) {
         Ok(vtbl) => {
@@ -541,7 +553,6 @@ pub unsafe fn supports(object: *mut core::ffi::c_void, iid: &GUID) -> bool {
         None => false,
     }
 }
-
 
 unsafe fn actual_size_raw(framework_element: *mut core::ffi::c_void) -> Option<(f64, f64)> {
     let vtbl: &com::IFrameworkElementVtbl = com::vtbl_of(framework_element).ok()?;

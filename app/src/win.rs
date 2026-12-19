@@ -126,12 +126,18 @@ fn flyout_position_with_bounds(
             }
         }
     };
-    x = x.clamp(monitor.left + 4, (monitor.right - width - 4).max(monitor.left + 4));
+    x = x.clamp(
+        monitor.left + 4,
+        (monitor.right - width - 4).max(monitor.left + 4),
+    );
 
     // Anchor vertical clearance outside the outer taskbar edge (not the inner
     // floating pill rect inside it) so the flyout never overlaps the taskbar.
     let (anchor_top, anchor_bottom) = match taskbar_rect {
-        Some(tb) => (tb.top.min(widget.y), tb.bottom.max(widget.y + widget.height)),
+        Some(tb) => (
+            tb.top.min(widget.y),
+            tb.bottom.max(widget.y + widget.height),
+        ),
         None => (widget.y, widget.y + widget.height),
     };
     let below = anchor_bottom + FLYOUT_GAP;

@@ -930,9 +930,11 @@ impl Config {
             _ => WidgetAnchor::TaskbarRight,
         };
 
-        self.taskbar.opacity = finite_or(self.taskbar.opacity, defaults.taskbar.opacity).clamp(0.0, 1.0);
+        self.taskbar.opacity =
+            finite_or(self.taskbar.opacity, defaults.taskbar.opacity).clamp(0.0, 1.0);
         self.widget.scale = finite_or(self.widget.scale, defaults.widget.scale).clamp(0.6, 1.8);
-        self.widget.opacity = finite_or(self.widget.opacity, defaults.widget.opacity).clamp(0.0, 1.0);
+        self.widget.opacity =
+            finite_or(self.widget.opacity, defaults.widget.opacity).clamp(0.0, 1.0);
         // Windows rounds window corners at a fixed 8 px (DWMWA_WINDOW_CORNER_PREFERENCE
         // takes no custom radius), so anything larger would leave a gap between the CSS
         // panel and the frame it is clipped to.
@@ -945,12 +947,16 @@ impl Config {
         self.widget.animation_ms = self.widget.animation_ms.min(1000);
 
         self.media.spectrum_style = SpectrumStyle::Bounce;
-        self.media.spectrum_sensitivity =
-            finite_or(self.media.spectrum_sensitivity, defaults.media.spectrum_sensitivity)
-                .clamp(0.1, 8.0);
-        self.media.spectrum_smoothing =
-            finite_or(self.media.spectrum_smoothing, defaults.media.spectrum_smoothing)
-                .clamp(0.0, 0.95);
+        self.media.spectrum_sensitivity = finite_or(
+            self.media.spectrum_sensitivity,
+            defaults.media.spectrum_sensitivity,
+        )
+        .clamp(0.1, 8.0);
+        self.media.spectrum_smoothing = finite_or(
+            self.media.spectrum_smoothing,
+            defaults.media.spectrum_smoothing,
+        )
+        .clamp(0.0, 0.95);
         self.island.scale = finite_or(self.island.scale, defaults.island.scale).clamp(0.6, 1.8);
         self.island.agent_done_seconds = self.island.agent_done_seconds.clamp(2, 12);
         self.airpods.popup_seconds = self.airpods.popup_seconds.clamp(2, 30);
@@ -1114,8 +1120,9 @@ mod tests {
 
     #[test]
     fn out_of_range_values_are_clamped() {
-        let cfg = Config::from_toml("[taskbar]\nopacity = 4.5\n\n[widget]\naudio_max_width = 9000\n")
-            .unwrap();
+        let cfg =
+            Config::from_toml("[taskbar]\nopacity = 4.5\n\n[widget]\naudio_max_width = 9000\n")
+                .unwrap();
         assert_eq!(cfg.taskbar.opacity, 1.0);
         assert_eq!(cfg.widget.audio_max_width, 1600);
     }
@@ -1150,7 +1157,10 @@ mod tests {
         );
         assert_eq!(cfg.widget.color_mode, WidgetColorMode::Theme);
         assert!(!cfg.taskbar.show_hairline, "the hairline is off by default");
-        assert!(!cfg.general.auto_check_update, "auto update check is off by default");
+        assert!(
+            !cfg.general.auto_check_update,
+            "auto update check is off by default"
+        );
         assert_eq!(cfg.media.spectrum_style, SpectrumStyle::Bounce);
     }
 
@@ -1167,12 +1177,21 @@ mod tests {
     fn the_snip_defaults_are_usable_and_clamped() {
         let cfg = Config::default();
         assert!(cfg.snip.enabled);
-        assert!(cfg.snip.copy_to_clipboard, "a capture nobody can paste is a bug");
-        assert!(!cfg.snip.hotkey.is_empty(), "the feature would be unreachable");
+        assert!(
+            cfg.snip.copy_to_clipboard,
+            "a capture nobody can paste is a bug"
+        );
+        assert!(
+            !cfg.snip.hotkey.is_empty(),
+            "the feature would be unreachable"
+        );
         assert!((0.0..0.9).contains(&cfg.snip.dim));
 
         let cfg = Config::from_toml("[snip]\ndim = 3.0\n").unwrap();
-        assert_eq!(cfg.snip.dim, 0.85, "an extreme mask makes the selection invisible");
+        assert_eq!(
+            cfg.snip.dim, 0.85,
+            "an extreme mask makes the selection invisible"
+        );
     }
 
     #[test]
@@ -1246,7 +1265,10 @@ mod tests {
         cfg.audio_switch.microphones = vec!["m1".into(), "m2".into()];
 
         cfg.audio_switch.mode = AudioSwitchMode::Speakers;
-        assert!(!cfg.audio_switch.is_usable(), "speakers mode has no speakers");
+        assert!(
+            !cfg.audio_switch.is_usable(),
+            "speakers mode has no speakers"
+        );
 
         cfg.audio_switch.mode = AudioSwitchMode::Microphones;
         assert!(cfg.audio_switch.is_usable());
@@ -1284,20 +1306,24 @@ mod tests {
     /// parse is quarantined, which would cost the user every other setting.
     #[test]
     fn an_unknown_audio_mode_is_refused_without_losing_the_file() {
-        let cfg = Config::from_toml(
-            "[audio_switch]\nmode = \"nonsense\"\nspeakers = [\"a\", \"b\"]\n",
-        );
+        let cfg =
+            Config::from_toml("[audio_switch]\nmode = \"nonsense\"\nspeakers = [\"a\", \"b\"]\n");
         // Serde rejects an unknown variant; the important part is that this is
         // a *parse* error the caller quarantines rather than a panic.
-        assert!(cfg.is_err(), "an unknown variant must be reported, not guessed");
+        assert!(
+            cfg.is_err(),
+            "an unknown variant must be reported, not guessed"
+        );
     }
 
     /// Selected lists are addressed by side.
     #[test]
     fn the_selected_list_follows_the_side_asked_for() {
-        let mut cfg = AudioSwitchConfig::default();
-        cfg.speakers = vec!["s".into()];
-        cfg.microphones = vec!["m".into()];
+        let cfg = AudioSwitchConfig {
+            speakers: vec!["s".into()],
+            microphones: vec!["m".into()],
+            ..Default::default()
+        };
         assert_eq!(cfg.selected(true), ["s".to_string()]);
         assert_eq!(cfg.selected(false), ["m".to_string()]);
     }
@@ -1314,7 +1340,9 @@ mod tests {
         cfg.clamp();
         assert!(cfg.taskbar.opacity.is_finite() && (0.0..=1.0).contains(&cfg.taskbar.opacity));
         assert!(cfg.widget.opacity.is_finite() && (0.0..=1.0).contains(&cfg.widget.opacity));
-        assert!(cfg.widget.corner_radius.is_finite() && (0.0..=8.0).contains(&cfg.widget.corner_radius));
+        assert!(
+            cfg.widget.corner_radius.is_finite() && (0.0..=8.0).contains(&cfg.widget.corner_radius)
+        );
         assert!(cfg.media.spectrum_sensitivity.is_finite());
         assert!(cfg.media.spectrum_smoothing.is_finite());
         assert!(cfg.snip.dim.is_finite());

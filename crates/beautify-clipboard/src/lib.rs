@@ -5,9 +5,9 @@
 //! changes, which is the whole reason this costs nothing while idle.
 
 pub mod capture;
-pub mod ocr;
 pub mod dib;
 pub mod image;
+pub mod ocr;
 pub mod store;
 pub mod writeback;
 
@@ -29,9 +29,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, HMENU, MSG, WINDOW_EX_STYLE, WM_APP,
-    WM_CLOSE, WM_CLIPBOARDUPDATE, WNDCLASSEXW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostQuitMessage,
+    RegisterClassExW, TranslateMessage, HMENU, MSG, WINDOW_EX_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WNDCLASSEXW, WS_POPUP,
 };
 
 const WM_APP_SHUTDOWN: u32 = WM_APP + 11;
@@ -401,12 +401,7 @@ fn run_pump(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send 
     Ok(())
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
             if let Some(shared) = PUMP.with(|s| s.borrow().clone()) {

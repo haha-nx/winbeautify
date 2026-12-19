@@ -35,8 +35,7 @@ pub enum DeviceListKind {
 }
 
 impl DeviceListKind {
-    pub const ALL: [DeviceListKind; 2] =
-        [DeviceListKind::Speakers, DeviceListKind::Microphones];
+    pub const ALL: [DeviceListKind; 2] = [DeviceListKind::Speakers, DeviceListKind::Microphones];
 
     /// The config path holding this list, in switch order.
     pub const fn path(self) -> &'static str {

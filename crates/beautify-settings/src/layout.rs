@@ -350,12 +350,7 @@ pub fn layout(
     measure_hint: &dyn Fn(&str, f32) -> f32,
 ) -> Layout {
     let titlebar = window.take_top(metrics.titlebar_height());
-    let body = Rect::new(
-        window.left,
-        titlebar.bottom,
-        window.right,
-        window.bottom,
-    );
+    let body = Rect::new(window.left, titlebar.bottom, window.right, window.bottom);
     let sidebar = body.take_left(metrics.sidebar_width());
 
     // The scrollbar lives in the content gutter, so the text never runs under it.
@@ -368,11 +363,24 @@ pub fn layout(
     );
 
     let nav = layout_nav(sidebar, metrics, section);
-    let content = layout_content(viewport, metrics, section, config, devices, scroll, measure_hint);
+    let content = layout_content(
+        viewport,
+        metrics,
+        section,
+        config,
+        devices,
+        scroll,
+        measure_hint,
+    );
 
     let scroll_max = (content.height - viewport.height()).max(0.0);
     let scroll = clamp(scroll, 0.0, scroll_max);
-    let track = Rect::new(window.right - metrics.scrollbar_width(), body.top, window.right, body.bottom);
+    let track = Rect::new(
+        window.right - metrics.scrollbar_width(),
+        body.top,
+        window.right,
+        body.bottom,
+    );
     let thumb_height = if content.height <= 0.0 {
         track.height()
     } else {
@@ -469,7 +477,11 @@ fn layout_content(
     cursor += metrics.description_gap();
 
     for spec in section.cards {
-        let visible: Vec<&Field> = spec.fields.iter().filter(|f| section.shows(f, config)).collect();
+        let visible: Vec<&Field> = spec
+            .fields
+            .iter()
+            .filter(|f| section.shows(f, config))
+            .collect();
         if visible.is_empty() {
             continue;
         }
@@ -608,7 +620,15 @@ fn layout_row(
     // column: there is no value beside the label to describe, and the lists
     // need the full width to show a device name next to its box.
     let (label, control) = match field.kind {
-        Kind::Action(_) => (Rect::EMPTY, Rect::new(left + padding_h, rect.top + padding_v, right - padding_h, rect.bottom - padding_v)),
+        Kind::Action(_) => (
+            Rect::EMPTY,
+            Rect::new(
+                left + padding_h,
+                rect.top + padding_v,
+                right - padding_h,
+                rect.bottom - padding_v,
+            ),
+        ),
         // A read-only value gets the whole span between its label and the row's
         // right edge. The control column would clip long values — the config
         // path runs about a column and a half — and the painter right-aligns
@@ -875,9 +895,9 @@ mod tests {
     /// to start below it.
     #[test]
     fn the_checkbox_list_starts_below_its_hint() {
-        use beautify_core::config::AudioSwitchMode;
         use crate::devices::DeviceListKind;
         use crate::schema::{Card, Field, Kind, Section};
+        use beautify_core::config::AudioSwitchMode;
 
         const CARDS: &[Card] = &[Card {
             title: Some("播放设备"),
@@ -994,7 +1014,10 @@ mod tests {
             }
             if let (Some(first), Some(last)) = (card.rows.first(), card.rows.last()) {
                 assert!(first.rect.top >= card.rect.top);
-                assert!(last.rect.bottom <= card.rect.bottom, "rows overflow their card");
+                assert!(
+                    last.rect.bottom <= card.rect.bottom,
+                    "rows overflow their card"
+                );
             }
         }
     }
@@ -1068,8 +1091,14 @@ mod tests {
             .iter()
             .flat_map(|c| c.rows.iter())
             .collect();
-        let with_hint = rows.iter().find(|r| !r.hint.is_empty()).expect("a hinted row");
-        let without = rows.iter().find(|r| r.hint.is_empty()).expect("an unhinted row");
+        let with_hint = rows
+            .iter()
+            .find(|r| !r.hint.is_empty())
+            .expect("a hinted row");
+        let without = rows
+            .iter()
+            .find(|r| r.hint.is_empty())
+            .expect("an unhinted row");
         assert!(with_hint.rect.height() > without.rect.height());
     }
 
@@ -1162,7 +1191,10 @@ mod tests {
             scrolled.content.height, top.content.height,
             "the page height does not depend on the scroll offset"
         );
-        assert_eq!(scrolled.scroll, offset, "an offset inside the range is kept");
+        assert_eq!(
+            scrolled.scroll, offset,
+            "an offset inside the range is kept"
+        );
 
         // Past the end it clamps, so the scrollbar cannot be dragged off.
         let over = build("media", &config, 100_000.0);
@@ -1224,7 +1256,16 @@ mod tests {
         config.snip.enabled = false;
         config.audio_switch.enabled = false;
 
-        for id in ["taskbar", "widget", "island", "media", "clipboard", "todo", "snip", "audio"] {
+        for id in [
+            "taskbar",
+            "widget",
+            "island",
+            "media",
+            "clipboard",
+            "todo",
+            "snip",
+            "audio",
+        ] {
             let page = build(id, &config, 0.0);
             assert_eq!(
                 page.content.cards.len(),
@@ -1264,7 +1305,10 @@ mod tests {
             (active.rect.left + active.rect.right) * 0.5,
             (active.rect.top + active.rect.bottom) * 0.5,
         );
-        assert_eq!(layout.nav_at(center.0, center.1).unwrap().section.id, "media");
+        assert_eq!(
+            layout.nav_at(center.0, center.1).unwrap().section.id,
+            "media"
+        );
     }
 
     #[test]
@@ -1282,7 +1326,10 @@ mod tests {
             &fake_measure,
         );
         let ratio = scaled.titlebar.height() / normal.titlebar.height();
-        assert!((ratio - 2.0).abs() < 0.01, "150%/200% DPI doubles the chrome");
+        assert!(
+            (ratio - 2.0).abs() < 0.01,
+            "150%/200% DPI doubles the chrome"
+        );
         assert!(scaled.sidebar.width() > normal.sidebar.width());
     }
 

@@ -12,8 +12,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_URL, WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_URL, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE,
 };
 
@@ -318,7 +318,10 @@ pub fn resolve_redirect_location(url: &str, timeout_ms: i32) -> Result<(u32, Str
         )
         .map_err(|e| format!("WinHttpQueryOption(URL): {e}"))?;
     }
-    let end = wide_buf.iter().position(|&c| c == 0).unwrap_or(wide_buf.len());
+    let end = wide_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(wide_buf.len());
     let final_url = String::from_utf16_lossy(&wide_buf[..end]);
     Ok((req.status, final_url))
 }
@@ -405,7 +408,10 @@ mod tests {
 
     #[test]
     fn encodes_non_ascii_and_reserved_characters() {
-        assert_eq!(encode_component("晴天 周杰伦"), "%E6%99%B4%E5%A4%A9%20%E5%91%A8%E6%9D%B0%E4%BC%A6");
+        assert_eq!(
+            encode_component("晴天 周杰伦"),
+            "%E6%99%B4%E5%A4%A9%20%E5%91%A8%E6%9D%B0%E4%BC%A6"
+        );
         assert_eq!(encode_component("a-b_c.d~e"), "a-b_c.d~e");
     }
 

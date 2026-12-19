@@ -81,9 +81,8 @@ impl WakeEvent {
     pub fn wait(&self, timeout_ms: i32) -> bool {
         use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::WaitForSingleObject;
-        let result = unsafe {
-            WaitForSingleObject(HANDLE(self.raw_handle()), timeout_ms.max(0) as u32)
-        };
+        let result =
+            unsafe { WaitForSingleObject(HANDLE(self.raw_handle()), timeout_ms.max(0) as u32) };
         if result == WAIT_OBJECT_0 {
             self.reset();
             true
@@ -308,7 +307,8 @@ impl GsmtcSession {
         let picked = self.pick_music_session();
         match picked {
             Some((session, id)) => {
-                let changed = !same_session(self.session.as_ref(), &session) || id != self.session_id;
+                let changed =
+                    !same_session(self.session.as_ref(), &session) || id != self.session_id;
                 if changed {
                     self.detach_session_handlers();
                     self.session_id = id;
@@ -358,10 +358,19 @@ impl GsmtcSession {
 
         // --- track metadata -------------------------------------------------
         let mut artwork_source = None;
-        match session.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
+        match session
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
+        {
             Ok(props) => {
-                snapshot.title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
-                snapshot.artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
+                snapshot.title = props
+                    .Title()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
+                snapshot.artist = props
+                    .Artist()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
                 snapshot.album = props
                     .AlbumTitle()
                     .map(|s| s.to_string_lossy())
@@ -450,8 +459,8 @@ impl GsmtcSession {
             .unwrap_or(false);
         if self.artwork.is_none() && due && self.artwork_attempts < ARTWORK_MAX_ATTEMPTS {
             self.artwork_attempts += 1;
-            self.artwork = artwork_source
-                .and_then(|reference| read_artwork(&reference, artwork_budget));
+            self.artwork =
+                artwork_source.and_then(|reference| read_artwork(&reference, artwork_budget));
             self.artwork_next_try = if self.artwork.is_none() {
                 Some(Instant::now() + ARTWORK_RETRY_DELAY)
             } else {
@@ -553,10 +562,7 @@ impl GsmtcSession {
             } else {
                 match session.GetPlaybackInfo() {
                     Ok(info) => {
-                        let is_music = info
-                            .PlaybackType()
-                            .ok()
-                            .and_then(|r| r.Value().ok())
+                        let is_music = info.PlaybackType().ok().and_then(|r| r.Value().ok())
                             == Some(MediaPlaybackType::Music);
                         let is_playing = info.PlaybackStatus() == Ok(WinStatus::Playing);
                         (is_music, is_playing)
@@ -775,10 +781,7 @@ fn same_session(existing: Option<&Session>, candidate: &Session) -> bool {
     let Some(existing) = existing else {
         return false;
     };
-    match (
-        existing.cast::<IUnknown>(),
-        candidate.cast::<IUnknown>(),
-    ) {
+    match (existing.cast::<IUnknown>(), candidate.cast::<IUnknown>()) {
         (Ok(a), Ok(b)) => a.as_raw() == b.as_raw(),
         _ => false,
     }
@@ -845,7 +848,11 @@ fn read_artwork(
         }
     };
     let reader = DataReader::CreateDataReader(&input).ok()?;
-    match reader.LoadAsync(size as u32).ok().and_then(|op| op.join().ok()) {
+    match reader
+        .LoadAsync(size as u32)
+        .ok()
+        .and_then(|op| op.join().ok())
+    {
         Some(_) => {}
         None => {
             tracing::debug!("artwork: LoadAsync failed");
@@ -896,11 +903,8 @@ mod interpolation_tests {
 
     #[test]
     fn non_zero_start_time_normalizes_duration_and_position() {
-        let (start_ms, dur_ms, pos_ms) = super::normalize_timeline(
-            10_000 * 10_000,
-            190_000 * 10_000,
-            70_000 * 10_000,
-        );
+        let (start_ms, dur_ms, pos_ms) =
+            super::normalize_timeline(10_000 * 10_000, 190_000 * 10_000, 70_000 * 10_000);
         assert_eq!(start_ms, 10_000);
         assert_eq!(dur_ms, 180_000);
         assert_eq!(pos_ms, 60_000);
@@ -908,8 +912,8 @@ mod interpolation_tests {
 
     #[test]
     fn pending_seek_holds_against_stale_pre_seek_report_then_confirms_or_expires() {
-        use std::time::{Duration, Instant};
         use super::{should_hold_pending_seek, PendingSeek, SeekRefreshAction};
+        use std::time::{Duration, Instant};
 
         let t0 = Instant::now();
         let pending = PendingSeek {
@@ -1027,7 +1031,10 @@ mod selection_tests {
             cand("chrome.exe", true, true),
             cand("MSEdge._crx_abcdef", true, true),
         ];
-        assert_eq!(select_best_music_index(&browser_only, Some("chrome.exe")), None);
+        assert_eq!(
+            select_best_music_index(&browser_only, Some("chrome.exe")),
+            None
+        );
 
         let mixed = vec![
             cand("chrome.exe", true, true),

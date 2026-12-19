@@ -95,7 +95,7 @@ fn cached_icon(kind: TrayIconKind, decoded: Option<&DecodedIcon>) -> Option<Icon
                 *slot = icon_from_decoded(dec);
             }
         }
-        slot.clone().or_else(|| default_icon())
+        slot.clone().or_else(default_icon)
     })
 }
 
@@ -137,8 +137,13 @@ fn build_menu(config: &beautify_core::Config) -> Result<Menu, String> {
     menu.append(&MenuItem::with_id("settings", "设置中心", true, None))
         .map_err(|e| e.to_string())?;
     if config.audio_switch.enabled {
-        menu.append(&MenuItem::with_id("audio-switch", "切换音频设备", true, None))
-            .map_err(|e| e.to_string())?;
+        menu.append(&MenuItem::with_id(
+            "audio-switch",
+            "切换音频设备",
+            true,
+            None,
+        ))
+        .map_err(|e| e.to_string())?;
     }
     let todo_on = config.widget.enabled && config.todo.enabled;
     let clip_on = config.widget.enabled && config.clipboard.enabled;
@@ -150,8 +155,13 @@ fn build_menu(config: &beautify_core::Config) -> Result<Menu, String> {
                 .map_err(|e| e.to_string())?;
         }
         if clip_on {
-            menu.append(&MenuItem::with_id("flyout-clipboard", "剪贴板历史", true, None))
-                .map_err(|e| e.to_string())?;
+            menu.append(&MenuItem::with_id(
+                "flyout-clipboard",
+                "剪贴板历史",
+                true,
+                None,
+            ))
+            .map_err(|e| e.to_string())?;
         }
     }
     if config.snip.enabled {
@@ -159,8 +169,13 @@ fn build_menu(config: &beautify_core::Config) -> Result<Menu, String> {
             .map_err(|e| e.to_string())?;
         menu.append(&MenuItem::with_id("snip", "截图（F1）", true, None))
             .map_err(|e| e.to_string())?;
-        menu.append(&MenuItem::with_id("pin-clipboard", "贴图：剪贴板图片（F3）", true, None))
-            .map_err(|e| e.to_string())?;
+        menu.append(&MenuItem::with_id(
+            "pin-clipboard",
+            "贴图：剪贴板图片（F3）",
+            true,
+            None,
+        ))
+        .map_err(|e| e.to_string())?;
         menu.append(&MenuItem::with_id("close-pins", "关闭全部贴图", true, None))
             .map_err(|e| e.to_string())?;
     }
@@ -269,7 +284,11 @@ fn on_menu_event(ctx: &AppContext, event: &MenuEvent) {
         "settings" => crate::settings::open(ctx),
         "audio-switch" => crate::audio::toggle(ctx),
         "flyout-todo" => {
-            if ctx.state().config.read(|c| c.widget.enabled && c.todo.enabled) {
+            if ctx
+                .state()
+                .config
+                .read(|c| c.widget.enabled && c.todo.enabled)
+            {
                 crate::flyout::show(ctx, beautify_core::model::FlyoutTab::Todo);
             }
         }
@@ -350,7 +369,7 @@ fn open_settings_after_the_double_click_window(ctx: AppContext, serial: u64) {
                 tracing::debug!("single click superseded by a double click");
                 return;
             }
-            ctx.dispatch(|c| crate::settings::open(c));
+            ctx.dispatch(crate::settings::open);
         });
     if let Err(e) = spawned {
         tracing::warn!("could not start the tray click timer: {e}");

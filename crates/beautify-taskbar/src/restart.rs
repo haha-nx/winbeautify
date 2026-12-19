@@ -40,7 +40,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Threading::{
     OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostThreadMessageW, WM_QUIT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, PostThreadMessageW, WM_QUIT,
+};
 
 /// How long the shell gets to exit on its own after `WM_QUIT` before it is
 /// considered hung. A graceful exit normally takes well under a second.
@@ -92,9 +94,15 @@ pub fn restart_explorer() -> Result<(), String> {
         info!(pid, "explorer exited gracefully");
     } else {
         if !graceful {
-            info!(pid, "could not post WM_QUIT; escalating to TerminateProcess");
+            info!(
+                pid,
+                "could not post WM_QUIT; escalating to TerminateProcess"
+            );
         } else {
-            info!(pid, "explorer ignored WM_QUIT; escalating to TerminateProcess");
+            info!(
+                pid,
+                "explorer ignored WM_QUIT; escalating to TerminateProcess"
+            );
         }
         terminate_process(pid)?;
         wait_process_exit(pid, KILL_TIMEOUT)?;

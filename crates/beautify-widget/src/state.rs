@@ -514,7 +514,10 @@ mod tests {
             state.lyric_index = Some(0);
             assert!(state.current_lyric().is_none());
             assert!(state.display_lines().is_empty());
-            assert_eq!(state.content().show_controls, mode == MediaSlotMode::Controls);
+            assert_eq!(
+                state.content().show_controls,
+                mode == MediaSlotMode::Controls
+            );
             assert!(!state.content().show_lyrics);
         }
     }
@@ -799,11 +802,26 @@ mod tests {
             NoticeIconKind::classify("已切换默认音频输出"),
             NoticeIconKind::Audio
         );
-        assert_eq!(NoticeIconKind::classify("AirPods 已连接"), NoticeIconKind::AirPods);
-        assert_eq!(NoticeIconKind::classify("AirPods 连接失败"), NoticeIconKind::Error);
-        assert_eq!(NoticeIconKind::classify("发现新版本"), NoticeIconKind::Update);
-        assert_eq!(NoticeIconKind::classify("检查更新失败"), NoticeIconKind::Error);
-        assert_eq!(NoticeIconKind::classify("音频切换不可用"), NoticeIconKind::Error);
+        assert_eq!(
+            NoticeIconKind::classify("AirPods 已连接"),
+            NoticeIconKind::AirPods
+        );
+        assert_eq!(
+            NoticeIconKind::classify("AirPods 连接失败"),
+            NoticeIconKind::Error
+        );
+        assert_eq!(
+            NoticeIconKind::classify("发现新版本"),
+            NoticeIconKind::Update
+        );
+        assert_eq!(
+            NoticeIconKind::classify("检查更新失败"),
+            NoticeIconKind::Error
+        );
+        assert_eq!(
+            NoticeIconKind::classify("音频切换不可用"),
+            NoticeIconKind::Error
+        );
         assert_eq!(NoticeIconKind::classify("操作完成"), NoticeIconKind::Info);
     }
 
@@ -815,7 +833,10 @@ mod tests {
         cfg.media.enabled = true;
 
         let mut state = WidgetState::new(cfg);
-        assert_eq!(state.island_presentation_at(1_000), IslandPresentation::Hidden);
+        assert_eq!(
+            state.island_presentation_at(1_000),
+            IslandPresentation::Hidden
+        );
 
         state.notice = Some(IslandNotice {
             seq: 1,

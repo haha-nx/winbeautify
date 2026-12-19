@@ -16,8 +16,8 @@ use beautify_core::config::TaskbarMode;
 use beautify_core::geometry::Color;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 
 /// `AccentFlags` value the shell itself uses when it wants the tint honoured.
@@ -149,7 +149,13 @@ impl AccentApplicator {
 
     /// Apply `backdrop` to `hwnd`. Returns true when something changed on the
     /// window.
-    pub fn apply(&mut self, hwnd: HWND, backdrop: &Backdrop, dark: bool, mica_supported: bool) -> bool {
+    pub fn apply(
+        &mut self,
+        hwnd: HWND,
+        backdrop: &Backdrop,
+        dark: bool,
+        mica_supported: bool,
+    ) -> bool {
         if hwnd.is_invalid() {
             return false;
         }
@@ -269,14 +275,18 @@ mod tests {
 
     #[test]
     fn opaque_mode_forces_full_alpha() {
-        let p = backdrop(TaskbarMode::Opaque, 0.1).to_accent_policy(true).unwrap();
+        let p = backdrop(TaskbarMode::Opaque, 0.1)
+            .to_accent_policy(true)
+            .unwrap();
         assert_eq!(p.accent_state, accent_state::ENABLE_GRADIENT);
         assert_eq!(p.gradient_color >> 24, 0xFF);
     }
 
     #[test]
     fn opacity_becomes_the_gradient_alpha() {
-        let p = backdrop(TaskbarMode::Acrylic, 0.5).to_accent_policy(true).unwrap();
+        let p = backdrop(TaskbarMode::Acrylic, 0.5)
+            .to_accent_policy(true)
+            .unwrap();
         assert_eq!(p.accent_state, accent_state::ENABLE_ACRYLICBLURBEHIND);
         assert_eq!(p.gradient_color >> 24, 0x80);
         // BGR ordering of the tint
@@ -285,22 +295,34 @@ mod tests {
 
     #[test]
     fn clear_mode_is_fully_transparent() {
-        let p = backdrop(TaskbarMode::Clear, 0.9).to_accent_policy(true).unwrap();
+        let p = backdrop(TaskbarMode::Clear, 0.9)
+            .to_accent_policy(true)
+            .unwrap();
         assert_eq!(p.accent_state, accent_state::ENABLE_TRANSPARENTGRADIENT);
         assert_eq!(p.gradient_color >> 24, 0x00);
     }
 
     #[test]
     fn mica_falls_back_to_acrylic_without_dwm_support() {
-        let p = backdrop(TaskbarMode::Mica, 0.4).to_accent_policy(false).unwrap();
+        let p = backdrop(TaskbarMode::Mica, 0.4)
+            .to_accent_policy(false)
+            .unwrap();
         assert_eq!(p.accent_state, accent_state::ENABLE_ACRYLICBLURBEHIND);
-        let p = backdrop(TaskbarMode::Mica, 0.4).to_accent_policy(true).unwrap();
+        let p = backdrop(TaskbarMode::Mica, 0.4)
+            .to_accent_policy(true)
+            .unwrap();
         assert_eq!(p.accent_state, accent_state::ENABLE_HOSTBACKDROP);
     }
 
     #[test]
     fn backdrop_equality_ignores_nothing() {
-        assert_eq!(backdrop(TaskbarMode::Blur, 0.5), backdrop(TaskbarMode::Blur, 0.5));
-        assert_ne!(backdrop(TaskbarMode::Blur, 0.5), backdrop(TaskbarMode::Blur, 0.6));
+        assert_eq!(
+            backdrop(TaskbarMode::Blur, 0.5),
+            backdrop(TaskbarMode::Blur, 0.5)
+        );
+        assert_ne!(
+            backdrop(TaskbarMode::Blur, 0.5),
+            backdrop(TaskbarMode::Blur, 0.6)
+        );
     }
 }

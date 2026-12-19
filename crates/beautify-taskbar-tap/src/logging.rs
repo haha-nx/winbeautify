@@ -217,7 +217,10 @@ fn install_panic_hook() {
 fn write_line_now(path: &Path, text: &str) {
     unsafe {
         use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-        let wide: Vec<u16> = format!("wb-tap: {text}").encode_utf16().chain([0]).collect();
+        let wide: Vec<u16> = format!("wb-tap: {text}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         OutputDebugStringW(windows::core::PCWSTR(wide.as_ptr()));
     }
     let stamp = std::time::SystemTime::now()
@@ -246,7 +249,8 @@ fn push(text: &[u8]) {
     // A lap behind means the reader may still be inside this slot: it gets no
     // text from us, only the news that its own ticket is never arriving.
     if ticket.wrapping_sub(READ_TICKET.load(Ordering::Acquire)) >= SLOTS as u64 {
-        slot.dropped.fetch_max(ticket.wrapping_add(1), Ordering::Release);
+        slot.dropped
+            .fetch_max(ticket.wrapping_add(1), Ordering::Release);
         return;
     }
     let len = text.len().min(TEXT_MAX);
@@ -257,7 +261,8 @@ fn push(text: &[u8]) {
         core::ptr::copy_nonoverlapping(text.as_ptr(), slot.text.get().cast::<u8>(), len);
     }
     slot.len.store(len, Ordering::Relaxed);
-    slot.published.store(ticket.wrapping_add(1), Ordering::Release);
+    slot.published
+        .store(ticket.wrapping_add(1), Ordering::Release);
 }
 
 // ---------------------------------------------------------------------------
@@ -383,8 +388,9 @@ fn emit(text: &[u8], path: &Path) {
 /// Directory of this DLL, resolved from our own code address. This takes the
 /// loader lock, which is why it only ever runs from [`start`].
 fn module_dir() -> Option<PathBuf> {
-    const FROM_ADDRESS: u32 = windows::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-        | windows::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    const FROM_ADDRESS: u32 =
+        windows::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+            | windows::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     let mut handle = windows::Win32::Foundation::HMODULE::default();
     unsafe {
         windows::Win32::System::LibraryLoader::GetModuleHandleExW(

@@ -183,7 +183,8 @@ fn read_json_object(path: &Path) -> Result<Value, String> {
     if !path.is_file() {
         return Ok(json!({}));
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
     if raw.trim().is_empty() {
         return Ok(json!({}));
     }
@@ -228,14 +229,9 @@ fn upsert_target(path: &Path, target: &HookTarget, exe: &Path) -> Result<bool, S
         let had_ours = arr.iter().any(is_winbeautify_hook);
         if had_ours {
             // Update to current exe path cleanly without duplicating.
-            let old_len = arr.len();
             arr.retain(|e| !is_winbeautify_hook(e));
             arr.push(desired.clone());
-            if old_len != arr.len() || !arr.contains(&desired) {
-                changed = true;
-            } else {
-                changed = true;
-            }
+            changed = true;
         } else {
             arr.push(desired.clone());
             changed = true;
@@ -286,7 +282,8 @@ const DSH_BRIDGE_PKG_JSON: &str = r#"{
   }
 }
 "#;
-const DSH_BRIDGE_PATCH_YML: &str = "- insert:\n    - id: winbeautify-agent-bridge\n      name: winbeautify-agent-bridge\n";
+const DSH_BRIDGE_PATCH_YML: &str =
+    "- insert:\n    - id: winbeautify-agent-bridge\n      name: winbeautify-agent-bridge\n";
 const DSH_BRIDGE_INDEX_MJS: &str = r#"import net from 'node:net'
 import path from 'node:path'
 
@@ -385,8 +382,7 @@ export default {
 "#;
 
 fn write_dsh_bridge_files(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
     std::fs::write(dir.join("package.json"), DSH_BRIDGE_PKG_JSON)
         .map_err(|e| format!("写入 dsh bridge package.json 失败: {e}"))?;
     std::fs::write(dir.join("cordis.patch.yml"), DSH_BRIDGE_PATCH_YML)
@@ -526,15 +522,21 @@ mod tests {
         let rep = install_in_home(&dir, exe).unwrap();
         assert_eq!(rep.updated, vec!["Claude Code"]);
 
-        let after: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(after["env"]["MY_KEY"], "val");
         let stop_arr = after["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop_arr.len(), 2, "must preserve other-tool alongside winbeautify hook");
+        assert_eq!(
+            stop_arr.len(),
+            2,
+            "must preserve other-tool alongside winbeautify hook"
+        );
 
         // Uninstall removes strictly WinBeautify hooks, keeping other-tool intact.
         let rem = remove_in_home(&dir).unwrap();
         assert_eq!(rem.updated, vec!["Claude Code"]);
-        let cleaned: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let cleaned: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(cleaned["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert_eq!(
             cleaned["hooks"]["Stop"][0]["hooks"][0]["command"],
@@ -560,7 +562,9 @@ mod tests {
         let exe = Path::new(r"C:\Apps\winbeautify.exe");
         let rep = install_in_home(&dir, exe).unwrap();
         assert!(rep.updated.contains(&"dsh"));
-        assert!(prof.join("node_modules/winbeautify-agent-bridge/index.mjs").is_file());
+        assert!(prof
+            .join("node_modules/winbeautify-agent-bridge/index.mjs")
+            .is_file());
 
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
         let bundles = after["dsh"]["profile"]["bundles"].as_array().unwrap();

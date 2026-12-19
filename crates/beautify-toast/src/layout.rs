@@ -202,9 +202,8 @@ pub fn panel(lines: &Lines<'_>, metrics: &Metrics) -> Panel {
     let has_detail = detail_lines > 0;
     // One gap before each detail row — the first one separates it from the
     // title, the rest separate the detail rows from each other.
-    let height = title_height
-        + detail_lines as f32 * (metrics.px(LINE_GAP) + detail_height)
-        + 2.0 * padding;
+    let height =
+        title_height + detail_lines as f32 * (metrics.px(LINE_GAP) + detail_height) + 2.0 * padding;
 
     Panel {
         width: width.round().max(1.0),

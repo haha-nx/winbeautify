@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PeekMessageW, PostThreadMessageW, GetMessageW, TranslateMessage, DispatchMessageW, MSG,
+    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
     PM_NOREMOVE, WM_APP, WM_HOTKEY,
 };
 
@@ -216,7 +216,10 @@ pub fn collect_hotkeys(config: &beautify_core::Config) -> Vec<(HotkeyAction, Str
     }
     if config.snip.enabled {
         entries.push((HotkeyAction::Snip, config.snip.hotkey.clone()));
-        entries.push((HotkeyAction::PinClipboard, config.clipboard.pin_hotkey.clone()));
+        entries.push((
+            HotkeyAction::PinClipboard,
+            config.clipboard.pin_hotkey.clone(),
+        ));
     }
     entries
 }
@@ -316,7 +319,10 @@ mod tests {
     fn a_bare_function_key_registers_with_no_modifiers() {
         let binding = beautify_core::hotkey::parse("F1").unwrap();
         let flags = win_modifiers(binding.modifiers);
-        assert_eq!(flags.0 & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0), 0);
+        assert_eq!(
+            flags.0 & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0),
+            0
+        );
         assert_eq!(flags.0 & MOD_NOREPEAT.0, MOD_NOREPEAT.0);
     }
 }

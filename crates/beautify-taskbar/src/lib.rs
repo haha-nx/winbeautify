@@ -26,7 +26,6 @@ pub mod winver;
 use accent::{AccentApplicator, Backdrop};
 // The shell restart is the one piece of this crate other modules call for
 // directly (the update helper); keep it reachable without naming the module.
-pub use restart::restart_explorer;
 use beautify_core::config::{Config, TaskbarMode};
 use beautify_core::event::Event;
 use beautify_core::geometry::Rect;
@@ -34,6 +33,7 @@ use beautify_core::model::{TaskbarState, TaskbarVisualState};
 use beautify_core::module::{Module, ModuleContext, ModuleResult};
 use beautify_taskbar_tap::protocol::{BrushKind, CommandKind, TapCommand};
 use parking_lot::{Mutex, RwLock};
+pub use restart::restart_explorer;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,19 +41,18 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, KillTimer, TranslateMessage,
-    HMENU, MSG, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_NCCREATE, WM_TIMER,
-    WNDCLASSEXW, WS_POPUP, GWLP_USERDATA, SetWindowLongPtrW,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW, CHILDID_SELF, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HMENU, MSG, OBJID_WINDOW, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_NCCREATE, WM_TIMER,
+    WNDCLASSEXW, WS_POPUP,
 };
 
 /// Posted to the pump window when the config changed and the backdrop should be
@@ -451,12 +450,11 @@ fn run_pump(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send 
         )
     }?;
 
-    shared
-        .pump_hwnd
-        .store(hwnd.0 as isize, Ordering::Release);
-    shared
-        .pump_thread
-        .store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
+    shared.pump_hwnd.store(hwnd.0 as isize, Ordering::Release);
+    shared.pump_thread.store(
+        unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+        Ordering::Release,
+    );
 
     let mut hooks: Vec<HWINEVENTHOOK> = Vec::with_capacity(2);
     if !shared.external_window_events.load(Ordering::Acquire) {
@@ -549,17 +547,10 @@ fn run_pump(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send 
     Ok(())
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCCREATE => {
-            let _ = unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1isize)
-            };
+            let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1isize) };
             LRESULT(1)
         }
         WM_TIMER => {
@@ -668,11 +659,7 @@ fn plan_for(bar: HWND, desired: &Desired, autohide: bool) -> BarPlan {
         && shell::is_fullscreen_foreground(monitor)
     {
         (TaskbarMode::Normal, TaskbarVisualState::Fullscreen, false)
-    } else if autohide
-        && geometry
-            .map(|r| r.top >= monitor.bottom)
-            .unwrap_or(false)
-    {
+    } else if autohide && geometry.map(|r| r.top >= monitor.bottom).unwrap_or(false) {
         // Retracted. Reapplying the accent now would be visible as a flash when
         // the taskbar slides back out, so leave the window alone — but still
         // report the geometry, because the widget bar needs to hide itself.
@@ -774,8 +761,7 @@ fn evaluate_and_apply(shared: &Arc<Shared>, hwnd: HWND) {
                         if plan.mode == TaskbarMode::Normal {
                             applicator.reset(plan.bar);
                         } else {
-                            let backdrop =
-                                Backdrop::new(plan.mode, desired.color, desired.opacity);
+                            let backdrop = Backdrop::new(plan.mode, desired.color, desired.opacity);
                             applicator.apply(plan.bar, &backdrop, dark, mica_ok);
                         }
                     }
@@ -808,7 +794,10 @@ fn evaluate_and_apply(shared: &Arc<Shared>, hwnd: HWND) {
             })));
         }
         warn_if_ignored(
-            plans.first().map(|plan| plan.mode).unwrap_or(TaskbarMode::Normal),
+            plans
+                .first()
+                .map(|plan| plan.mode)
+                .unwrap_or(TaskbarMode::Normal),
             tap_window.is_some(),
         );
     }

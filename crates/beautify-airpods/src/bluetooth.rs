@@ -170,7 +170,17 @@ fn registry_apple_product_model(address: u64) -> Option<AirPodsModel> {
     );
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut key = HKEY::default();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(wide.as_ptr()), Some(0), KEY_READ, &mut key) }.is_err() {
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
         return None;
     }
     let vid = reg_read_dword(key, w!("VendorID"));
@@ -347,38 +357,42 @@ fn send_bt_audio_oneshot(endpoint_id: &str, reconnect: bool) -> Result<(), Strin
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| format!("初始化音频枚举器失败：{e}"))?;
-    let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = endpoint_id
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let endpoint = unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
         .map_err(|e| format!("定位蓝牙音频设备失败：{e}"))?;
     let topology: IDeviceTopology = unsafe { endpoint.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("获取设备拓扑失败：{e}"))?;
-    let connector = unsafe { topology.GetConnector(0) }
-        .map_err(|e| format!("读取拓扑接口失败：{e}"))?;
-    let remote = unsafe { connector.GetConnectedTo() }
-        .map_err(|e| format!("读取对端连接器失败：{e}"))?;
+    let connector =
+        unsafe { topology.GetConnector(0) }.map_err(|e| format!("读取拓扑接口失败：{e}"))?;
+    let remote =
+        unsafe { connector.GetConnectedTo() }.map_err(|e| format!("读取对端连接器失败：{e}"))?;
     let part: IPart = remote
         .cast()
         .map_err(|e| format!("转换拓扑节点失败：{e}"))?;
-    let adapter_topo = unsafe { part.GetTopologyObject() }
-        .map_err(|e| format!("读取蓝牙音频适配器失败：{e}"))?;
-    let adapter_id = unsafe { adapter_topo.GetDeviceId() }
-        .map_err(|e| format!("读取适配器 ID 失败：{e}"))?;
+    let adapter_topo =
+        unsafe { part.GetTopologyObject() }.map_err(|e| format!("读取蓝牙音频适配器失败：{e}"))?;
+    let adapter_id =
+        unsafe { adapter_topo.GetDeviceId() }.map_err(|e| format!("读取适配器 ID 失败：{e}"))?;
     let adapter_dev_res = unsafe { enumerator.GetDevice(PCWSTR(adapter_id.0)) };
     unsafe { CoTaskMemFree(Some(adapter_id.0.cast())) };
     let adapter_dev = adapter_dev_res.map_err(|e| format!("获取适配器设备失败：{e}"))?;
     let ks_control: IKsControl = unsafe { adapter_dev.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("获取蓝牙音频控制接口失败：{e}"))?;
 
-    let mut prop = KSIDENTIFIER::default();
-    prop.Anonymous = KSIDENTIFIER_0 {
-        Anonymous: KSIDENTIFIER_0_0 {
-            Set: KSPROPSETID_BT_AUDIO,
-            Id: if reconnect {
-                KSPROPERTY_ONESHOT_RECONNECT
-            } else {
-                KSPROPERTY_ONESHOT_DISCONNECT
+    let prop = KSIDENTIFIER {
+        Anonymous: KSIDENTIFIER_0 {
+            Anonymous: KSIDENTIFIER_0_0 {
+                Set: KSPROPSETID_BT_AUDIO,
+                Id: if reconnect {
+                    KSPROPERTY_ONESHOT_RECONNECT
+                } else {
+                    KSPROPERTY_ONESHOT_DISCONNECT
+                },
+                Flags: KSPROPERTY_TYPE_GET,
             },
-            Flags: KSPROPERTY_TYPE_GET,
         },
     };
     let mut returned = 0u32;
@@ -412,12 +426,10 @@ fn set_bluetooth_services(address: u64, enable: bool) -> Result<(), String> {
     info.Address.Anonymous.ullLong = address;
     let flags = if enable { BLUETOOTH_SERVICE_ENABLE } else { 0 };
 
-    let res_sink = unsafe {
-        BluetoothSetServiceState(Some(h_radio), &info, &BT_AUDIO_SINK_GUID, flags)
-    };
-    let res_hfp = unsafe {
-        BluetoothSetServiceState(Some(h_radio), &info, &BT_HANDSFREE_GUID, flags)
-    };
+    let res_sink =
+        unsafe { BluetoothSetServiceState(Some(h_radio), &info, &BT_AUDIO_SINK_GUID, flags) };
+    let res_hfp =
+        unsafe { BluetoothSetServiceState(Some(h_radio), &info, &BT_HANDSFREE_GUID, flags) };
 
     unsafe {
         let _ = CloseHandle(h_radio);
@@ -432,7 +444,10 @@ fn set_bluetooth_services(address: u64, enable: bool) -> Result<(), String> {
 }
 
 /// Attempt to connect an already-paired Classic Bluetooth AirPods headset.
-pub fn connect_classic_airpods(device_name: Option<&str>, address: Option<u64>) -> Result<(), String> {
+pub fn connect_classic_airpods(
+    device_name: Option<&str>,
+    address: Option<u64>,
+) -> Result<(), String> {
     let mut any_ok = false;
     let mut errors = Vec::new();
 
@@ -462,7 +477,10 @@ pub fn connect_classic_airpods(device_name: Option<&str>, address: Option<u64>) 
 }
 
 /// Disconnect an active Classic Bluetooth AirPods headset.
-pub fn disconnect_classic_airpods(device_name: Option<&str>, address: Option<u64>) -> Result<(), String> {
+pub fn disconnect_classic_airpods(
+    device_name: Option<&str>,
+    address: Option<u64>,
+) -> Result<(), String> {
     let mut any_ok = false;
     let mut errors = Vec::new();
 
@@ -547,7 +565,7 @@ impl BleWatcher {
                     let Ok(len) = buffer.Length() else {
                         continue;
                     };
-                    if len < 27 || len > 512 {
+                    if !(27..=512).contains(&len) {
                         continue;
                     }
                     let Ok(reader) = DataReader::FromBuffer(&buffer) else {
