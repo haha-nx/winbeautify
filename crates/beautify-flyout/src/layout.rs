@@ -18,7 +18,7 @@
 //! may take ([`CLIP_TITLE_LINES`] and friends).
 
 use crate::paint::Icon;
-use crate::{ClipFilter, ClipRow, Tab, TodoPage, TodoRow};
+use crate::{AirPodsToggle, AirPodsView, ClipFilter, ClipRow, Tab, TodoPage, TodoRow};
 
 use beautify_ui::Rect;
 
@@ -84,12 +84,8 @@ impl Metrics {
     }
 
     /// Width of a tab button.
-    ///
-    /// Fixed and equal rather than measured from the label: the two are equally
-    /// important, equal widths look deliberate, and estimating a label's width
-    /// from its character count is how the two came to overlap.
     pub fn tab_width(&self) -> f32 {
-        self.px(88.0)
+        self.px(74.0)
     }
 
     /// The search field on the clipboard tab, and the add field on the to-do
@@ -310,6 +306,28 @@ pub struct Scene {
     pub footer: Rect,
     /// The footer's action button, when this tab has one.
     pub footer_button: Option<(FooterAction, Rect)>,
+    /// Detailed AirPods panel geometry when `tab == Tab::AirPods`.
+    pub airpods: Option<AirPodsPanelLayout>,
+}
+
+/// Interactive targets inside the AirPods flyout tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirPodsControl {
+    ConnectOrDisconnect,
+    SwitchAudio,
+    Toggle(AirPodsToggle),
+    OpenSettings,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AirPodsPanelLayout {
+    pub status_card: Rect,
+    pub connect_btn: Rect,
+    pub audio_btn: Rect,
+    pub meters: [Option<Rect>; 3],
+    pub toggles_card: Rect,
+    pub toggle_rows: [(AirPodsToggle, &'static str, Rect, Rect); 2],
+    pub settings_btn: Rect,
 }
 
 /// What the footer's button does. One button per tab, so it is drawn from the
@@ -375,6 +393,8 @@ pub enum Hit {
     Scrollbar { y: f32, on_thumb: bool },
     /// Empty space: commits an edit and nothing else.
     Nothing,
+    /// Interactive control on the AirPods flyout page.
+    AirPods(AirPodsControl),
 }
 
 /// What the list is built from.
@@ -383,9 +403,10 @@ pub enum Hit {
 /// `tab`, because the two have their own shapes.
 pub struct Rows<'a> {
     pub tab: Tab,
-    pub enabled_tabs: (bool, bool),
+    pub enabled_tabs: (bool, bool, bool),
     pub clips: &'a [ClipRow],
     pub todos: &'a [TodoRow],
+    pub airpods: Option<&'a AirPodsView>,
     /// Which clipboard kinds the list shows.
     pub filter: ClipFilter,
     /// Which half of the task list the list shows.
@@ -410,9 +431,10 @@ impl<'a> Rows<'a> {
     ) -> Self {
         Self {
             tab,
-            enabled_tabs: (true, true),
+            enabled_tabs: (true, true, true),
             clips,
             todos,
+            airpods: None,
             filter,
             page,
             stats,
@@ -420,9 +442,15 @@ impl<'a> Rows<'a> {
         }
     }
 
-    /// Restrict visible header tabs to `(todo, clipboard)`.
-    pub fn with_enabled_tabs(mut self, todo: bool, clipboard: bool) -> Self {
-        self.enabled_tabs = (todo, clipboard);
+    /// Restrict visible header tabs to `(todo, clipboard, airpods)`.
+    pub fn with_enabled_tabs(mut self, todo: bool, clipboard: bool, airpods: bool) -> Self {
+        self.enabled_tabs = (todo, clipboard, airpods);
+        self
+    }
+
+    /// Attach AirPods snapshot and settings for [`Tab::AirPods`].
+    pub fn with_airpods(mut self, airpods: &'a AirPodsView) -> Self {
+        self.airpods = Some(airpods);
         self
     }
 
@@ -488,6 +516,7 @@ fn measure(rows: &Rows<'_>, metrics: &Metrics, width: f32) -> Vec<Measured> {
                 })
                 .collect()
         }
+        Tab::AirPods => Vec::new(),
     }
 }
 
@@ -587,6 +616,33 @@ fn todo_height(metrics: &Metrics, task: &TodoRow, rows: &Rows<'_>, width: f32) -
     (tallest + 2.0 * metrics.row_padding()).max(metrics.row_min_height())
 }
 
+fn scrollbar_rect(
+    window: Rect,
+    list: Rect,
+    content_height: f32,
+    scroll: f32,
+    scroll_max: f32,
+    metrics: &Metrics,
+) -> Rect {
+    let track = Rect::new(
+        window.right - metrics.px(6.0),
+        list.top,
+        window.right,
+        list.bottom,
+    );
+    let thumb_height = if content_height <= 0.0 {
+        track.height()
+    } else {
+        (track.height() * (list.height() / content_height).min(1.0)).max(metrics.px(20.0))
+    };
+    let thumb_top = if scroll_max <= 0.0 {
+        track.top
+    } else {
+        track.top + (track.height() - thumb_height) * (scroll / scroll_max)
+    };
+    Rect::new(track.left, thumb_top, track.right, thumb_top + thumb_height)
+}
+
 /// Turn the data into rectangles.
 pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> Scene {
     let header = Rect::new(
@@ -597,13 +653,14 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
     );
 
     // Enabled tabs only, left to right, of equal width.
-    let (todo_enabled, clipboard_enabled) = rows.enabled_tabs;
+    let (todo_enabled, clipboard_enabled, airpods_enabled) = rows.enabled_tabs;
     let mut tabs = Vec::new();
     let mut left = header.left + metrics.padding();
     for tab in Tab::ALL {
         let enabled = match tab {
             Tab::Todo => todo_enabled,
             Tab::Clipboard => clipboard_enabled,
+            Tab::AirPods => airpods_enabled,
         };
         if !enabled {
             continue;
@@ -624,8 +681,63 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
         header.center_y() + metrics.close_button() * 0.5,
     );
 
-    // The field sits under the header on both tabs: search on one, "add a task"
-    // on the other. One control, two jobs, and the same place to look for it.
+    let footer = Rect::new(
+        window.left,
+        window.bottom - metrics.footer_height(),
+        window.right,
+        window.bottom,
+    );
+
+    if rows.tab == Tab::AirPods {
+        let top_pad = metrics.px(8.0);
+        let list = Rect::new(
+            window.left,
+            header.bottom + top_pad,
+            window.right,
+            (footer.top - metrics.px(4.0)).max(header.bottom + top_pad),
+        );
+        let measure_body = Rect::new(
+            window.left + metrics.padding(),
+            list.top,
+            (window.right - metrics.padding()).max(window.left + metrics.padding() + metrics.px(120.0)),
+            list.bottom,
+        );
+        let (measured, content_height) =
+            layout_airpods_page(measure_body, footer, rows.airpods, metrics, 0.0);
+        let scroll_max = (content_height - list.height()).max(0.0);
+        let scroll = scroll.clamp(0.0, scroll_max);
+        let (ap_layout, content_height) = if scroll_max > 0.0 || scroll > 0.0 {
+            let right_edge = (window.right - metrics.padding() - metrics.px(8.0))
+                .max(measure_body.left + metrics.px(120.0));
+            let scrolled_body = Rect::new(measure_body.left, list.top, right_edge, list.bottom);
+            layout_airpods_page(scrolled_body, footer, rows.airpods, metrics, scroll)
+        } else {
+            (measured, content_height)
+        };
+        let scrollbar = scrollbar_rect(window, list, content_height, scroll, scroll_max, metrics);
+        return Scene {
+            tab: rows.tab,
+            filter: rows.filter,
+            page: rows.page,
+            window,
+            header,
+            tabs,
+            close,
+            field: Rect::ZERO,
+            list,
+            segments: Vec::new(),
+            rows: Vec::new(),
+            content_height,
+            scroll,
+            scroll_max,
+            scrollbar,
+            footer,
+            footer_button: None,
+            airpods: Some(ap_layout),
+        };
+    }
+    // The field sits under the header on clipboard/todo tabs: search on one,
+    // "add a task" on the other.
     let field = Rect::new(
         window.left + metrics.padding(),
         header.bottom + metrics.padding() * 0.5,
@@ -633,12 +745,6 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
         header.bottom + metrics.padding() * 0.5 + metrics.field_height(),
     );
 
-    let footer = Rect::new(
-        window.left,
-        window.bottom - metrics.footer_height(),
-        window.right,
-        window.bottom,
-    );
     // One footer button per tab, and what it does depends on the page.
     let footer_action = match rows.tab {
         Tab::Clipboard if rows.stats.0 > 0 => Some(FooterAction::ClearUnpinnedClips),
@@ -685,6 +791,7 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
                 left += metrics.page_width() + metrics.px(CHIP_GAP);
             }
         }
+        Tab::AirPods => {}
     }
 
     let list = Rect::new(
@@ -711,23 +818,7 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
         built.push(build_row(metrics, rows, item.target, rect));
     }
 
-    let track = Rect::new(
-        window.right - metrics.px(6.0),
-        list.top,
-        window.right,
-        list.bottom,
-    );
-    let thumb_height = if content_height <= 0.0 {
-        track.height()
-    } else {
-        (track.height() * (list.height() / content_height).min(1.0)).max(metrics.px(20.0))
-    };
-    let thumb_top = if scroll_max <= 0.0 {
-        track.top
-    } else {
-        track.top + (track.height() - thumb_height) * (scroll / scroll_max)
-    };
-    let scrollbar = Rect::new(track.left, thumb_top, track.right, thumb_top + thumb_height);
+    let scrollbar = scrollbar_rect(window, list, content_height, scroll, scroll_max, metrics);
 
     Scene {
         tab: rows.tab,
@@ -747,7 +838,130 @@ pub fn layout(window: Rect, metrics: &Metrics, rows: &Rows<'_>, scroll: f32) -> 
         scrollbar,
         footer,
         footer_button,
+        airpods: None,
     }
+}
+
+fn layout_airpods_page(
+    body: Rect,
+    footer: Rect,
+    view: Option<&AirPodsView>,
+    metrics: &Metrics,
+    scroll: f32,
+) -> (AirPodsPanelLayout, f32) {
+    let gap = metrics.px(7.0);
+    let card_h_pad = metrics.px(12.0);
+    let left = body.left;
+    let right = body.right;
+    let origin_y = body.top - scroll;
+
+    // 1. Device Status & Connect / Audio Route card.
+    let status_h = metrics.px(80.0);
+    let status_card = Rect::new(left, origin_y, right, origin_y + status_h);
+    let btn_h = metrics.px(25.0);
+    let btn_gap = metrics.px(8.0);
+    let btn_w = (((right - left) - 2.0 * card_h_pad - btn_gap) * 0.5).max(metrics.px(60.0));
+    let btn_top = status_card.bottom - metrics.px(8.0) - btn_h;
+    let connect_btn = Rect::new(
+        left + card_h_pad,
+        btn_top,
+        left + card_h_pad + btn_w,
+        btn_top + btn_h,
+    );
+    let audio_btn = Rect::new(
+        connect_btn.right + btn_gap,
+        btn_top,
+        right - card_h_pad,
+        btn_top + btn_h,
+    );
+
+    // 2. Left / Right / Charging Case battery cards.
+    let meters_top = status_card.bottom + gap;
+    let meters_h = metrics.px(64.0);
+    let model = view.map(|v| v.snapshot.model).unwrap_or_default();
+    let meters = if model.is_over_ear() {
+        [
+            Some(Rect::new(left, meters_top, right, meters_top + meters_h)),
+            None,
+            None,
+        ]
+    } else if model.has_case() {
+        let cell_w = ((right - left - gap * 2.0) / 3.0).max(metrics.px(32.0));
+        [
+            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left + cell_w + gap,
+                meters_top,
+                left + cell_w * 2.0 + gap,
+                meters_top + meters_h,
+            )),
+            Some(Rect::new(
+                left + (cell_w + gap) * 2.0,
+                meters_top,
+                right,
+                meters_top + meters_h,
+            )),
+        ]
+    } else {
+        let cell_w = ((right - left - gap) * 0.5).max(metrics.px(32.0));
+        [
+            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left + cell_w + gap,
+                meters_top,
+                right,
+                meters_top + meters_h,
+            )),
+            None,
+        ]
+    };
+
+    // 3. Quick Automation Toggles card.
+    let inner_l = left + card_h_pad;
+    let inner_r = right - card_h_pad;
+    let toggles_top = meters_top + meters_h + gap;
+    let row_h = metrics.px(28.0);
+    let toggles_h = row_h * 2.0 + metrics.px(8.0);
+    let toggles_card = Rect::new(left, toggles_top, right, toggles_top + toggles_h);
+    let sw_w = metrics.px(34.0);
+    let sw_h = metrics.px(18.0);
+    let make_row = |idx: usize, toggle: AirPodsToggle, label: &'static str| {
+        let rt = toggles_top + metrics.px(4.0) + idx as f32 * row_h;
+        let row_rect = Rect::new(inner_l, rt, inner_r, rt + row_h);
+        let sw_rect = Rect::new(
+            row_rect.right - sw_w,
+            row_rect.center_y() - sw_h * 0.5,
+            row_rect.right,
+            row_rect.center_y() + sw_h * 0.5,
+        );
+        (toggle, label, row_rect, sw_rect)
+    };
+    let toggle_rows = [
+        make_row(0, AirPodsToggle::LidOpenPopup, "开盖自动弹出灵动岛"),
+        make_row(1, AirPodsToggle::AutoSwitchAudio, "连接后自动切换音频输出"),
+    ];
+
+    let settings_w = metrics.px(82.0);
+    let settings_btn = Rect::new(
+        footer.right - metrics.padding() - settings_w,
+        footer.center_y() - metrics.px(10.0),
+        footer.right - metrics.padding(),
+        footer.center_y() + metrics.px(10.0),
+    );
+    let content_height = (toggles_card.bottom - origin_y) + metrics.px(2.0);
+
+    (
+        AirPodsPanelLayout {
+            status_card,
+            connect_btn,
+            audio_btn,
+            meters,
+            toggles_card,
+            toggle_rows,
+            settings_btn,
+        },
+        content_height,
+    )
 }
 
 /// Place one row's contents inside `rect`.
@@ -1362,7 +1576,7 @@ mod tests {
         let m = metrics();
         let todos = todos(1);
         let scene = scene(Tab::Todo, &[], &todos, 0.0);
-        assert_eq!(scene.tabs.len(), 2);
+        assert_eq!(scene.tabs.len(), 3);
         for (_, rect) in &scene.tabs {
             assert!(rect.top >= scene.header.top && rect.bottom <= scene.header.bottom);
             assert!(
@@ -1371,12 +1585,14 @@ mod tests {
             );
         }
         assert!(
-            scene.tabs[0].1.right <= scene.tabs[1].1.left,
-            "the tabs must not overlap: {:?} {:?}",
+            scene.tabs[0].1.right <= scene.tabs[1].1.left
+                && scene.tabs[1].1.right <= scene.tabs[2].1.left,
+            "the tabs must not overlap: {:?} {:?} {:?}",
             scene.tabs[0].1,
-            scene.tabs[1].1
+            scene.tabs[1].1,
+            scene.tabs[2].1
         );
-        assert!(scene.close.left > scene.tabs[1].1.right);
+        assert!(scene.close.left > scene.tabs[2].1.right);
         assert!(scene.close.right <= scene.window.right);
     }
 
@@ -1443,7 +1659,7 @@ mod tests {
                 (1, 0),
                 &flat,
             )
-            .with_enabled_tabs(false, true),
+            .with_enabled_tabs(false, true, false),
             0.0,
         );
         assert_eq!(clip_only.tabs.len(), 1);
@@ -1470,7 +1686,7 @@ mod tests {
                 (0, 0),
                 &flat,
             )
-            .with_enabled_tabs(true, false),
+            .with_enabled_tabs(true, false, false),
             0.0,
         );
         assert_eq!(todo_only.tabs.len(), 1);
@@ -1488,9 +1704,63 @@ mod tests {
                 (0, 0),
                 &flat,
             )
-            .with_enabled_tabs(false, false),
+            .with_enabled_tabs(false, false, false),
             0.0,
         );
         assert!(neither.tabs.is_empty());
+    }
+
+    #[test]
+    fn airpods_tab_lays_out_status_meters_anc_and_toggles_without_overlap() {
+        let m = metrics();
+        let view = AirPodsView::default();
+        let s = layout(
+            window(),
+            &m,
+            &Rows::new(
+                Tab::AirPods,
+                &[],
+                &[],
+                ClipFilter::All,
+                TodoPage::Open,
+                (0, 0),
+                &flat,
+            )
+            .with_airpods(&view),
+            0.0,
+        );
+        let ap = s.airpods.expect("AirPods layout present");
+        assert!(ap.status_card.bottom < ap.meters[0].unwrap().top);
+        assert!(ap.meters[0].unwrap().bottom < ap.toggles_card.top);
+        assert!(ap.toggles_card.bottom <= s.footer.top + 1.0);
+        assert!(ap.connect_btn.right < ap.audio_btn.left);
+        assert!(ap.settings_btn.right <= s.footer.right);
+    }
+
+    #[test]
+    fn short_window_enables_airpods_scrolling_and_keeps_footer_clear() {
+        let m = metrics();
+        let view = AirPodsView::default();
+        let short = Rect::new(0.0, 0.0, 320.0, 260.0);
+        let s = layout(
+            short,
+            &m,
+            &Rows::new(
+                Tab::AirPods,
+                &[],
+                &[],
+                ClipFilter::All,
+                TodoPage::Open,
+                (0, 0),
+                &flat,
+            )
+            .with_airpods(&view),
+            120.0,
+        );
+        let ap = s.airpods.expect("AirPods layout present");
+        assert!(s.scroll_max > 0.0);
+        assert!(s.scroll > 0.0 && s.scroll <= s.scroll_max);
+        assert!(s.list.bottom <= s.footer.top);
+        assert!(ap.status_card.top < s.list.top);
     }
 }

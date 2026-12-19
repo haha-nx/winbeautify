@@ -122,6 +122,10 @@ fn take(mutex_name: &[u16], event_name: &[u16]) -> Option<Instance> {
 /// exit. Only meaningful after [`claim`] has said the mutex was taken.
 pub fn activate_running() {
     let (_, event_name) = names();
+    activate_event(&event_name);
+}
+
+fn activate_event(event_name: &[u16]) {
     // The running copy creates the event immediately after the mutex, so a
     // launch that arrives in that gap can find it missing. Waiting briefly is
     // cheaper than not being noticed at all.
@@ -238,14 +242,17 @@ mod tests {
     /// thing it does to it — the whole hand-over.
     #[test]
     fn a_second_launch_wakes_the_copy_that_is_running() {
-        let (_, event_name) = names();
+        let event_name: Vec<u16> = "Local\\WinBeautify.TestActivateEvent\0"
+            .encode_utf16()
+            .collect();
         // The running copy owns the event.
         let event = unsafe { CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) }
             .expect("the event could not be created");
 
         // The launch arriving second can only reach it by name, which is what
         // `activate_running` does before giving up.
-        let second = std::thread::spawn(activate_running);
+        let name_for_thread = event_name.clone();
+        let second = std::thread::spawn(move || activate_event(&name_for_thread));
         let woken = unsafe { WaitForSingleObject(event, 2_000) };
         second.join().expect("the second launch panicked");
 

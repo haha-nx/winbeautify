@@ -21,6 +21,7 @@ beautify-clipboard.workspace = true
 beautify-todo.workspace = true
 beautify-widget.workspace = true
 beautify-agent.workspace = true
+beautify-airpods.workspace = true
 beautify-flyout.workspace = true
 beautify-settings.workspace = true
 beautify-snip.workspace = true
@@ -43,6 +44,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

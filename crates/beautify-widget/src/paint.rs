@@ -22,8 +22,6 @@
 //! between fills. Creating a brush per shape would allocate hundreds of COM
 //! objects a second for no visual benefit.
 
-use std::mem::ManuallyDrop;
-
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -52,6 +50,7 @@ const COVER_RADIUS: f32 = 5.0;
 
 pub struct Painter {
     d2d: ID2D1Factory,
+    round_cap: ID2D1StrokeStyle,
     wic: IWICImagingFactory,
     frame: Option<Frame>,
     /// Bumped whenever the frame is rebuilt, to invalidate device-dependent
@@ -77,7 +76,6 @@ struct Frame {
     height: u32,
     bitmap: IWICBitmap,
     target: ID2D1RenderTarget,
-    layer: ID2D1Layer,
 }
 
 /// Transport-control outlines, built once per scale using smooth Bezier
@@ -96,6 +94,7 @@ struct Scene<'a> {
     frame: &'a Frame,
     brush: &'a ID2D1SolidColorBrush,
     factory: &'a ID2D1Factory,
+    round_cap: &'a ID2D1StrokeStyle,
     glyphs: &'a Glyphs,
     artwork: Option<&'a ID2D1Bitmap>,
     badge_format: Option<&'a IDWriteTextFormat>,
@@ -121,10 +120,19 @@ impl Painter {
     pub fn new() -> Result<Self> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let round_cap = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
             let wic = images::create_wic_factory()
                 .map_err(|e| windows::core::Error::new(e.code(), "WIC factory unavailable"))?;
             Ok(Self {
                 d2d,
+                round_cap,
                 wic,
                 frame: None,
                 generation: 0,
@@ -233,7 +241,7 @@ impl Painter {
         // Every `&mut self` step happens here, before drawing borrows the frame.
         // Interfaces are refcounted, so cloning one is cheap.
         let glyphs = self.glyphs(metrics.scale)?.clone();
-        let content = state.content();
+        let content = self.resolve_content(state, metrics);
         let theme = crate::theme::resolve(&state.config);
         let display = state.display_lines();
         let lyric_format = self.lyric_format(metrics.scale)?;
@@ -291,6 +299,7 @@ impl Painter {
                 brush: &brush,
                 frame,
                 factory: &self.d2d,
+                round_cap: &self.round_cap,
                 glyphs: &glyphs,
                 artwork: artwork.as_ref(),
                 badge_format: self.badge_format.as_ref(),
@@ -368,22 +377,34 @@ impl Painter {
             minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
         let target = unsafe { self.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? };
-        let layer = unsafe { target.CreateLayer(None)? };
 
         self.frame = Some(Frame {
             width,
             height,
             bitmap,
             target,
-            layer,
         });
         Ok(())
+    }
+
+    /// Release offscreen WIC/D2D frame buffers while the bar is hidden.
+    pub fn release_frame(&mut self) {
+        if self.frame.take().is_some() {
+            self.artwork.clear();
+            self.brush = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     // -- text ---------------------------------------------------------------
 
     /// "Segoe UI Variable Text" is the Windows 11 face; plain "Segoe UI" is the
     /// fallback on 10. DirectWrite handles CJK fallback on its own.
+    /// Build a [`Content`] for `state` at `metrics`.
+    pub fn resolve_content(&self, state: &WidgetState, _metrics: &Metrics) -> Content {
+        state.content()
+    }
+
     /// Width of a lyric line at `scale`, for the caller to feed the layout.
     ///
     /// Goes through the same format and the same DirectWrite metrics as the
@@ -494,6 +515,10 @@ fn draw_scene(scene: &Scene<'_>) -> Result<()> {
     draw_pill(target, brush, scene);
     if scene.content.show_launcher {
         draw_launcher(target, brush, scene);
+    }
+
+    if let Some(airpods) = scene.layout.airpods.as_ref() {
+        draw_airpods_widget(target, brush, scene, airpods);
     }
 
     if let Some(audio) = scene.layout.audio.as_ref() {
@@ -608,6 +633,383 @@ fn draw_bento_glyph(
     }
 }
 
+fn draw_airpods_widget(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    scene: &Scene<'_>,
+    layout: &crate::layout::AirPodsLayout,
+) {
+    let airpods = &scene.state.airpods;
+    let hovered = scene.hover == Some(Hit::AirPods);
+    let fg = if hovered {
+        scene.theme.active
+    } else {
+        scene.theme.foreground
+    };
+
+    let hover_bg = if hovered || airpods.is_default_audio {
+        Some(if hovered {
+            scene.theme.active.with_alpha(0.14)
+        } else {
+            scene.theme.foreground.with_alpha(0.08)
+        })
+    } else {
+        None
+    };
+    if let Some(fill) = hover_bg {
+        canvas::set_brush(brush, fill);
+        unsafe {
+            target.FillRoundedRectangle(
+                &canvas::rounded(layout.bounds, layout.bounds.height() * 0.5),
+                brush,
+            );
+        }
+    }
+
+    for unit in layout.units.into_iter().flatten() {
+        let (pct, charging) = match unit.kind {
+            crate::layout::AirPodsSlotKind::Left => {
+                (airpods.left.battery, airpods.left.charging)
+            }
+            crate::layout::AirPodsSlotKind::Right => {
+                (airpods.right.battery, airpods.right.charging)
+            }
+            crate::layout::AirPodsSlotKind::Case => {
+                (airpods.case.battery, airpods.case.charging)
+            }
+            crate::layout::AirPodsSlotKind::Headset => {
+                (airpods.primary_battery(), airpods.any_charging())
+            }
+        };
+        let ring_color = if charging || pct.is_some_and(|p| p > 20) {
+            Rgba::new(0.20, 0.84, 0.47, 1.0)
+        } else if pct.is_some() {
+            Rgba::new(0.98, 0.36, 0.28, 1.0)
+        } else if airpods.connecting {
+            scene.theme.active
+        } else {
+            fg.with_alpha(0.45)
+        };
+        let fraction = if let Some(p) = pct {
+            if p == 0 {
+                None
+            } else {
+                Some((p as f32 / 100.0).clamp(0.04, 1.0))
+            }
+        } else if airpods.connecting {
+            Some(0.45)
+        } else {
+            None
+        };
+
+        let stroke =
+            crate::layout::battery_ring_stroke(unit.ring.width(), scene.metrics.scale);
+        draw_battery_ring(
+            target,
+            scene.factory,
+            brush,
+            scene.round_cap,
+            unit.ring,
+            stroke,
+            fraction,
+            fg.with_alpha(0.20),
+            ring_color,
+        );
+
+        draw_airpods_slot_icon(
+            target,
+            brush,
+            unit.icon,
+            fg,
+            airpods.model,
+            unit.kind,
+        );
+    }
+}
+
+fn draw_airpods_slot_icon(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    bounds: Rect,
+    color: Rgba,
+    model: beautify_core::model::AirPodsModel,
+    kind: crate::layout::AirPodsSlotKind,
+) {
+    match kind {
+        crate::layout::AirPodsSlotKind::Headset => {
+            draw_airpods_icon(target, brush, bounds, color, model, false);
+        }
+        crate::layout::AirPodsSlotKind::Left | crate::layout::AirPodsSlotKind::Right => {
+            let side = bounds.width().min(bounds.height()) * 0.90;
+            if side <= 2.0 {
+                return;
+            }
+            let cx = bounds.center_x();
+            let cy = bounds.center_y();
+            let head_w = side * 0.58;
+            let head_h = side * 0.44;
+            let stem_w = (side * 0.24).max(1.7);
+            let stem_h = side * 0.58;
+            let (head, stem) = if kind == crate::layout::AirPodsSlotKind::Left {
+                let h = Rect::new(
+                    cx - side * 0.34,
+                    cy - side * 0.42,
+                    cx - side * 0.34 + head_w,
+                    cy - side * 0.42 + head_h,
+                );
+                let s = Rect::new(
+                    h.right - stem_w,
+                    h.top + head_h * 0.45,
+                    h.right,
+                    (h.top + head_h * 0.45 + stem_h).min(cy + side * 0.46),
+                );
+                (h, s)
+            } else {
+                let h = Rect::new(
+                    cx + side * 0.34 - head_w,
+                    cy - side * 0.42,
+                    cx + side * 0.34,
+                    cy - side * 0.42 + head_h,
+                );
+                let s = Rect::new(
+                    h.left,
+                    h.top + head_h * 0.45,
+                    h.left + stem_w,
+                    (h.top + head_h * 0.45 + stem_h).min(cy + side * 0.46),
+                );
+                (h, s)
+            };
+            canvas::set_brush(brush, color);
+            unsafe {
+                target.FillRoundedRectangle(&canvas::rounded(head, head_h * 0.48), brush);
+                target.FillRoundedRectangle(&canvas::rounded(stem, stem_w * 0.48), brush);
+            }
+        }
+        crate::layout::AirPodsSlotKind::Case => {
+            let side = bounds.width().min(bounds.height()) * 0.88;
+            if side <= 2.0 {
+                return;
+            }
+            let cx = bounds.center_x();
+            let cy = bounds.center_y();
+            let w = side * 0.90;
+            let h = side * 0.82;
+            let body = Rect::new(cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5);
+            let r = w * 0.27;
+            let seam_gap = (h * 0.14).max(1.2);
+            let seam_top = body.top + h * 0.34;
+            let seam_bottom = (seam_top + seam_gap).min(body.bottom - 1.5);
+            let lid_clip = Rect::new(body.left - 0.5, body.top - 0.5, body.right + 0.5, seam_top);
+            let base_clip =
+                Rect::new(body.left - 0.5, seam_bottom, body.right + 0.5, body.bottom + 0.5);
+
+            canvas::set_brush(brush, color);
+            unsafe {
+                target.PushAxisAlignedClip(&canvas::rect_f(lid_clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.FillRoundedRectangle(&canvas::rounded(body, r), brush);
+                target.PopAxisAlignedClip();
+
+                target.PushAxisAlignedClip(&canvas::rect_f(base_clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.FillRoundedRectangle(&canvas::rounded(body, r), brush);
+                target.PopAxisAlignedClip();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_battery_ring(
+    target: &ID2D1RenderTarget,
+    factory: &ID2D1Factory,
+    brush: &ID2D1SolidColorBrush,
+    round_cap: &ID2D1StrokeStyle,
+    rect: Rect,
+    stroke_width: f32,
+    fraction: Option<f32>,
+    track_color: Rgba,
+    arc_color: Rgba,
+) {
+    let rx = ((rect.width() - stroke_width) * 0.5).max(1.0);
+    let ry = ((rect.height() - stroke_width) * 0.5).max(1.0);
+    let cx = rect.center_x();
+    let cy = rect.center_y();
+    let ellipse = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: rx,
+        radiusY: ry,
+    };
+
+    canvas::set_brush(brush, track_color);
+    unsafe {
+        target.DrawEllipse(&ellipse, brush, stroke_width, None);
+    }
+
+    let Some(frac) = fraction.map(|f| f.clamp(0.0, 1.0)) else {
+        return;
+    };
+    if frac <= 0.004 {
+        return;
+    }
+
+    canvas::set_brush(brush, arc_color);
+    if frac >= 0.995 {
+        unsafe {
+            target.DrawEllipse(&ellipse, brush, stroke_width, None);
+        }
+        return;
+    }
+
+    let start = Vector2 { X: cx, Y: cy - ry };
+    let angle = -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU;
+    let end = Vector2 {
+        X: cx + rx * angle.cos(),
+        Y: cy + ry * angle.sin(),
+    };
+    let arc_size = if frac > 0.5 {
+        D2D1_ARC_SIZE_LARGE
+    } else {
+        D2D1_ARC_SIZE_SMALL
+    };
+
+    if let Ok(geom) = unsafe { factory.CreatePathGeometry() } {
+        if let Ok(sink) = unsafe { geom.Open() } {
+            unsafe {
+                sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: end,
+                    size: D2D_SIZE_F {
+                        width: rx,
+                        height: ry,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: arc_size,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_ok() {
+                    target.DrawGeometry(&geom, brush, stroke_width, round_cap);
+                }
+            }
+        }
+    }
+}
+
+/// Draw crisp minimalist AirPods or AirPods Max vector silhouette inside `bounds`.
+pub(crate) fn draw_airpods_icon(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    bounds: Rect,
+    color: Rgba,
+    model: beautify_core::model::AirPodsModel,
+    charging: bool,
+) {
+    let side = bounds.width().min(bounds.height()) * 0.86;
+    if side <= 2.0 {
+        return;
+    }
+    let cx = bounds.center_x();
+    let cy = bounds.center_y();
+    canvas::set_brush(brush, color);
+
+    if model.is_over_ear() {
+        let arch = Rect::new(
+            cx - side * 0.38,
+            cy - side * 0.42,
+            cx + side * 0.38,
+            cy + side * 0.16,
+        );
+        unsafe {
+            target.DrawRoundedRectangle(
+                &canvas::rounded(arch, side * 0.34),
+                brush,
+                (side * 0.12).max(1.2),
+                None,
+            );
+        }
+        let cup_w = side * 0.22;
+        let cup_h = side * 0.44;
+        let left_cup = Rect::new(
+            cx - side * 0.44,
+            cy - side * 0.04,
+            cx - side * 0.44 + cup_w,
+            cy - side * 0.04 + cup_h,
+        );
+        let right_cup = Rect::new(
+            cx + side * 0.44 - cup_w,
+            cy - side * 0.04,
+            cx + side * 0.44,
+            cy - side * 0.04 + cup_h,
+        );
+        unsafe {
+            target.FillRoundedRectangle(&canvas::rounded(left_cup, cup_w * 0.48), brush);
+            target.FillRoundedRectangle(&canvas::rounded(right_cup, cup_w * 0.48), brush);
+        }
+    } else {
+        let is_pro = matches!(
+            model,
+            beautify_core::model::AirPodsModel::AirPodsPro1
+                | beautify_core::model::AirPodsModel::AirPodsPro2
+                | beautify_core::model::AirPodsModel::AirPodsPro2UsbC
+                | beautify_core::model::AirPodsModel::AirPodsPro3
+        );
+        let head_w = if is_pro { side * 0.36 } else { side * 0.31 };
+        let head_h = side * 0.32;
+        let stem_w = (side * 0.14).max(1.6);
+        let stem_h = side * 0.48;
+        let gap = side * 0.08;
+
+        let l_head = Rect::new(
+            cx - gap * 0.5 - head_w,
+            cy - side * 0.36,
+            cx - gap * 0.5,
+            cy - side * 0.36 + head_h,
+        );
+        let l_stem = Rect::new(
+            l_head.right - stem_w,
+            l_head.top + head_h * 0.52,
+            l_head.right,
+            (l_head.top + head_h * 0.52 + stem_h).min(cy + side * 0.44),
+        );
+        let r_head = Rect::new(
+            cx + gap * 0.5,
+            cy - side * 0.36,
+            cx + gap * 0.5 + head_w,
+            cy - side * 0.36 + head_h,
+        );
+        let r_stem = Rect::new(
+            r_head.left,
+            r_head.top + head_h * 0.52,
+            r_head.left + stem_w,
+            (r_head.top + head_h * 0.52 + stem_h).min(cy + side * 0.44),
+        );
+
+        unsafe {
+            target.FillRoundedRectangle(&canvas::rounded(l_head, head_h * 0.46), brush);
+            target.FillRoundedRectangle(&canvas::rounded(l_stem, stem_w * 0.48), brush);
+            target.FillRoundedRectangle(&canvas::rounded(r_head, head_h * 0.46), brush);
+            target.FillRoundedRectangle(&canvas::rounded(r_stem, stem_w * 0.48), brush);
+        }
+    }
+
+    if charging {
+        let dot_r = (side * 0.14).max(1.5);
+        canvas::set_brush(brush, Rgba::new(0.24, 0.88, 0.52, 1.0));
+        unsafe {
+            target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: bounds.right - dot_r * 1.1,
+                        Y: bounds.bottom - dot_r * 1.1,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                brush,
+            );
+        }
+    }
+}
+
 fn draw_badge(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -671,35 +1073,8 @@ fn draw_cover(
 
     match scene.artwork {
         Some(bitmap) => {
-            // Clip the artwork to the rounded tile. `geometry` is a local, so it
-            // outlives the layer and the `ManuallyDrop` in the parameters struct
-            // cannot leak it.
-            let geometry = unsafe { scene.factory.CreateRoundedRectangleGeometry(&shape)? };
-            let params = D2D1_LAYER_PARAMETERS {
-                contentBounds: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: scene.frame.width as f32,
-                    bottom: scene.frame.height as f32,
-                },
-                geometricMask: ManuallyDrop::new(Some(geometry.cast()?)),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
-            unsafe { target.PushLayer(&params, &scene.frame.layer) };
-            unsafe {
-                target.DrawBitmap(
-                    bitmap,
-                    Some(&canvas::rect_f(rect)),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                )
-            };
-            unsafe { target.PopLayer() };
+            let canvas = canvas::Canvas::with_brush(target, brush.clone());
+            canvas.fill_image_rounded(bitmap, rect, radius)?;
             // Hairline edge keeps bright or dark artwork edges visually crisp
             // against the taskbar backdrop so top/bottom align with icons.
             let border = (0.8 * scene.metrics.scale).max(0.75);
@@ -1500,6 +1875,137 @@ mod tests {
                         px
                     );
                     assert!(px[1] > px[0] && px[1] > px[2], "expected green foreground tint");
+                    Ok(())
+                },
+            )
+            .expect("render succeeds");
+    }
+
+    #[test]
+    fn airpods_taskbar_badge_renders_per_unit_battery_rings_at_unified_height() {
+        use beautify_core::config::{Config, Theme, WidgetColorMode};
+        use beautify_core::model::{AirPodsModel, AirPodsPodState, AirPodsSnapshot};
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let mut painter = Painter::new().expect("Direct2D/DirectWrite available");
+        let mut cfg = Config::default();
+        cfg.ui.theme = Theme::Dark;
+        cfg.widget.color_mode = WidgetColorMode::Custom;
+        cfg.widget.foreground = beautify_core::Color::rgb(255, 255, 255);
+        cfg.widget.opacity = 0.0;
+        cfg.media.enabled = false;
+        cfg.airpods.enabled = true;
+        cfg.airpods.show_in_widget = true;
+
+        let mut state = WidgetState::new(cfg);
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::AirPodsPro2,
+            connected: true,
+            paired: true,
+            left: AirPodsPodState {
+                battery: Some(50),
+                charging: false,
+            },
+            right: AirPodsPodState {
+                battery: Some(15),
+                charging: false,
+            },
+            case: AirPodsPodState {
+                battery: Some(90),
+                charging: true,
+            },
+            ..Default::default()
+        });
+
+        let metrics = Metrics::new(96);
+        let content = painter.resolve_content(&state, &metrics);
+        assert!(content.show_airpods);
+        assert_eq!(content.airpods_slot_count(), 3);
+        let limits = state.limits(&metrics);
+        let bar_w = layout::bar_width(&content, &limits, &metrics, 0.0, false);
+        let width = ((bar_w + 2.0 * metrics.inset()).ceil() as u32).max(200);
+        let height = 44u32;
+        let window = Rect::new(0.0, 0.0, width as f32, height as f32);
+        let lay = layout::layout(window, bar_w, Align::End, &content, &metrics);
+        let ap = lay.airpods.expect("airpods badge present");
+        assert!((ap.bounds.height() - lay.launcher.height()).abs() < 0.01);
+        assert!((ap.bounds.width() - layout::airpods_width_for(&metrics, 3)).abs() < 0.01);
+
+        let left_u = ap.units[0].expect("left unit");
+        let right_u = ap.units[1].expect("right unit");
+        let case_u = ap.units[2].expect("case unit");
+
+        painter
+            .render_with_metrics(
+                &state,
+                &[0.0; layout::SPECTRUM_BARS],
+                (width, height),
+                &metrics,
+                bar_w,
+                Align::End,
+                None,
+                |pixels, stride| {
+                    let count_alpha = |r: Rect| -> usize {
+                        let x0 = (r.left.floor() as usize).min(width as usize);
+                        let x1 = (r.right.ceil() as usize).min(width as usize);
+                        let y0 = (r.top.floor() as usize).min(height as usize);
+                        let y1 = (r.bottom.ceil() as usize).min(height as usize);
+                        let mut inked = 0usize;
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                if pixels[y * stride + x * 4 + 3] > 24 {
+                                    inked += 1;
+                                }
+                            }
+                        }
+                        inked
+                    };
+                    assert!(count_alpha(left_u.icon) > 10, "Left bud icon must render");
+                    assert!(count_alpha(right_u.icon) > 10, "Right bud icon must render");
+                    assert!(count_alpha(case_u.icon) > 10, "Case icon must render");
+
+                    // Verify Left (50% green arc at 3 o'clock, track at 9 o'clock),
+                    // Right (15% red arc near 1 o'clock), and Case (90% charging green arc at 9 o'clock).
+                    let stroke = layout::battery_ring_stroke(left_u.ring.width(), metrics.scale);
+                    let rx = (left_u.ring.width() - stroke) * 0.5;
+                    let mid_y = left_u.ring.center_y().round() as usize;
+                    let l_right_x = (left_u.ring.center_x() + rx).round() as usize;
+                    let l_left_x = (left_u.ring.center_x() - rx).round() as usize;
+                    let l_right_px = &pixels[mid_y * stride + l_right_x * 4..mid_y * stride + l_right_x * 4 + 4];
+                    let l_left_px = &pixels[mid_y * stride + l_left_x * 4..mid_y * stride + l_left_x * 4 + 4];
+                    assert!(
+                        l_right_px[3] > 180 && l_right_px[1] > l_right_px[2],
+                        "50% left bud ring at 3 o'clock must draw green, got bgra={:?}",
+                        l_right_px
+                    );
+                    assert!(
+                        l_left_px[3] > 20 && l_left_px[3] < 120,
+                        "50% unfilled left bud track at 9 o'clock must stay translucent, got bgra={:?}",
+                        l_left_px
+                    );
+
+                    // 15% low battery right bud: 45deg top-right should be coral-red (R > G, R > B).
+                    let ang15 = -std::f32::consts::FRAC_PI_2 + 0.12 * std::f32::consts::TAU;
+                    let r_red_x = (right_u.ring.center_x() + rx * ang15.cos()).round() as usize;
+                    let r_red_y = (right_u.ring.center_y() + rx * ang15.sin()).round() as usize;
+                    let r_px = &pixels[r_red_y * stride + r_red_x * 4..r_red_y * stride + r_red_x * 4 + 4];
+                    assert!(
+                        r_px[3] > 180 && r_px[2] > r_px[1] && r_px[2] > r_px[0],
+                        "15% right bud ring must draw coral-red, got bgra={:?}",
+                        r_px
+                    );
+
+                    // 90% charging case: 9 o'clock (75% point) must be opaque green.
+                    let c_left_x = (case_u.ring.center_x() - rx).round() as usize;
+                    let c_px = &pixels[mid_y * stride + c_left_x * 4..mid_y * stride + c_left_x * 4 + 4];
+                    assert!(
+                        c_px[3] > 180 && c_px[1] > c_px[2],
+                        "90% charging case ring at 9 o'clock must draw green, got bgra={:?}",
+                        c_px
+                    );
                     Ok(())
                 },
             )

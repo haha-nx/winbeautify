@@ -102,6 +102,65 @@ impl Drop for WakeInner {
     }
 }
 
+/// Short-lived anchor hold after issuing a WinRT `Seek` so an immediate
+/// pre-seek `GetTimelineProperties()` read does not snap the knob back before
+/// the player finishes updating its timeline.
+const SEEK_HOLD_GRACE_MS: u64 = 1_500;
+const SEEK_CONVERGE_TOLERANCE_MS: i64 = 2_000;
+const SEEK_STALE_TOLERANCE_MS: i64 = 1_500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingSeek {
+    pub pre_seek_ms: i64,
+    pub target_ms: i64,
+    pub issued_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeekRefreshAction {
+    /// Player timeline has caught up near `target_ms`; adopt reported position.
+    Confirm,
+    /// Player still reports pre-seek timeline within grace window; preserve seek anchor.
+    Hold,
+    /// Grace window elapsed without seek moving; fall back to live reported position.
+    Expire,
+}
+
+pub(crate) fn should_hold_pending_seek(
+    pending: &PendingSeek,
+    reported_ms: i64,
+    now: Instant,
+) -> SeekRefreshAction {
+    if now.saturating_duration_since(pending.issued_at).as_millis() as u64 >= SEEK_HOLD_GRACE_MS {
+        return SeekRefreshAction::Expire;
+    }
+    if (reported_ms - pending.target_ms).abs() <= SEEK_CONVERGE_TOLERANCE_MS {
+        return SeekRefreshAction::Confirm;
+    }
+    if (reported_ms - pending.pre_seek_ms).abs() <= SEEK_STALE_TOLERANCE_MS {
+        return SeekRefreshAction::Hold;
+    }
+    SeekRefreshAction::Confirm
+}
+
+pub(crate) fn normalize_timeline(
+    start_ticks: i64,
+    end_ticks: i64,
+    pos_ticks: i64,
+) -> (i64, i64, i64) {
+    let start_ms = start_ticks / 10_000;
+    let end_ms = end_ticks / 10_000;
+    let raw_pos_ms = pos_ticks / 10_000;
+    let duration_ms = (end_ms - start_ms).max(0);
+    let pos_ms = (raw_pos_ms - start_ms).max(0);
+    let pos_ms = if duration_ms > 0 {
+        pos_ms.min(duration_ms)
+    } else {
+        pos_ms
+    };
+    (start_ms, duration_ms, pos_ms)
+}
+
 /// Live connection to the Windows media session layer.
 ///
 /// Must be created, used and dropped on the same thread — it holds WinRT
@@ -124,6 +183,8 @@ pub struct GsmtcSession {
     /// interpolation on a repeat would pin the playhead to that stale value,
     /// which is exactly what stopped the lyric cursor from advancing.
     last_reported_ms: i64,
+    start_ms: i64,
+    pending_seek: Option<PendingSeek>,
     /// Artwork for the track it belongs to, so we only decode it once.
     artwork_key: String,
     artwork: Option<Arc<[u8]>>,
@@ -147,6 +208,8 @@ impl GsmtcSession {
             wake: None,
             anchor: None,
             last_reported_ms: 0,
+            start_ms: 0,
+            pending_seek: None,
             artwork_key: String::new(),
             artwork: None,
             artwork_attempts: 0,
@@ -252,6 +315,8 @@ impl GsmtcSession {
                     self.session = Some(session);
                     self.anchor = None;
                     self.last_reported_ms = 0;
+                    self.start_ms = 0;
+                    self.pending_seek = None;
                     self.artwork_key.clear();
                     self.artwork = None;
                     self.artwork_attempts = 0;
@@ -268,6 +333,8 @@ impl GsmtcSession {
                     self.session_id.clear();
                     self.anchor = None;
                     self.last_reported_ms = 0;
+                    self.start_ms = 0;
+                    self.pending_seek = None;
                     self.artwork_key.clear();
                     self.artwork = None;
                     self.artwork_attempts = 0;
@@ -322,27 +389,45 @@ impl GsmtcSession {
                 snapshot.can_pause = controls.IsPauseEnabled().unwrap_or(false);
                 snapshot.can_skip_next = controls.IsNextEnabled().unwrap_or(false);
                 snapshot.can_skip_previous = controls.IsPreviousEnabled().unwrap_or(false);
+                snapshot.can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
             }
         }
 
         // --- timeline, with interpolation ------------------------------------
         let mut reported_position = 0i64;
         if let Ok(timeline) = session.GetTimelineProperties() {
-            if let Ok(pos) = timeline.Position() {
-                reported_position = pos.Duration / 10_000;
-            }
-            if let Ok(end) = timeline.EndTime() {
-                snapshot.duration_ms = end.Duration / 10_000;
-            }
+            let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+            let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
+            let pos_ticks = timeline.Position().map(|t| t.Duration).unwrap_or(0);
+            let (start_ms, duration_ms, pos_ms) =
+                normalize_timeline(start_ticks, end_ticks, pos_ticks);
+            self.start_ms = start_ms;
+            snapshot.duration_ms = duration_ms;
+            reported_position = pos_ms;
         }
-        // Re-anchor only when Windows actually moved the playhead. A session
-        // repeats the same reported position for seconds at a time, and
-        // re-anchoring on every repeat would keep resetting the interpolated
-        // clock back to that stale value — the playhead would never advance.
-        if self.anchor.is_none() || reported_position != self.last_reported_ms {
-            self.anchor = Some((reported_position, Instant::now()));
+        // Hold the optimistic seek anchor briefly until the player's timeline catches
+        // up, preventing an immediate pre-seek refresh from snapping the playhead back.
+        let now = Instant::now();
+        let hold_seek = match self.pending_seek {
+            Some(pending) => match should_hold_pending_seek(&pending, reported_position, now) {
+                SeekRefreshAction::Hold => true,
+                SeekRefreshAction::Confirm | SeekRefreshAction::Expire => {
+                    self.pending_seek = None;
+                    false
+                }
+            },
+            None => false,
+        };
+        if !hold_seek {
+            // Re-anchor only when Windows actually moved the playhead. A session
+            // repeats the same reported position for seconds at a time, and
+            // re-anchoring on every repeat would keep resetting the interpolated
+            // clock back to that stale value — the playhead would never advance.
+            if self.anchor.is_none() || reported_position != self.last_reported_ms {
+                self.anchor = Some((reported_position, now));
+            }
+            self.last_reported_ms = reported_position;
         }
-        self.last_reported_ms = reported_position;
         snapshot.position_ms = self.position_now();
 
         // --- artwork, re-read only when the track changes ---------------------
@@ -513,19 +598,39 @@ impl GsmtcSession {
                     session.TryPlayAsync().and_then(|op| op.join())
                 }
             }
-            Command::Next => session.TrySkipNextAsync().and_then(|op| op.join()),
-            Command::Previous => session.TrySkipPreviousAsync().and_then(|op| op.join()),
+            Command::Next => {
+                self.pending_seek = None;
+                session.TrySkipNextAsync().and_then(|op| op.join())
+            }
+            Command::Previous => {
+                self.pending_seek = None;
+                session.TrySkipPreviousAsync().and_then(|op| op.join())
+            }
             Command::Seek(pos_ms) => {
                 let target_ms = clamp_seek_ms(pos_ms, self.last.duration_ms);
-                let ticks = target_ms.saturating_mul(10_000);
+                let ticks = self
+                    .start_ms
+                    .saturating_add(target_ms)
+                    .saturating_mul(10_000);
                 let res = session
                     .TryChangePlaybackPositionAsync(ticks)
                     .and_then(|op| op.join());
                 if matches!(res, Ok(true)) {
-                    self.anchor = Some((target_ms, Instant::now()));
-                    self.last_reported_ms = target_ms;
+                    let now = Instant::now();
+                    self.pending_seek = Some(PendingSeek {
+                        pre_seek_ms: self.last_reported_ms,
+                        target_ms,
+                        issued_at: now,
+                    });
+                    self.anchor = Some((target_ms, now));
                     self.last.position_ms = target_ms;
                 }
+                tracing::debug!(
+                    target_ms,
+                    can_seek = self.last.can_seek,
+                    ?res,
+                    "media seek command finished"
+                );
                 res
             }
         };
@@ -787,6 +892,46 @@ mod interpolation_tests {
         assert_eq!(super::clamp_seek_ms(180_000, 120_000), 120_000);
         assert_eq!(super::clamp_seek_ms(-10, 0), 0);
         assert_eq!(super::clamp_seek_ms(32_000, 0), 32_000);
+    }
+
+    #[test]
+    fn non_zero_start_time_normalizes_duration_and_position() {
+        let (start_ms, dur_ms, pos_ms) = super::normalize_timeline(
+            10_000 * 10_000,
+            190_000 * 10_000,
+            70_000 * 10_000,
+        );
+        assert_eq!(start_ms, 10_000);
+        assert_eq!(dur_ms, 180_000);
+        assert_eq!(pos_ms, 60_000);
+    }
+
+    #[test]
+    fn pending_seek_holds_against_stale_pre_seek_report_then_confirms_or_expires() {
+        use std::time::{Duration, Instant};
+        use super::{should_hold_pending_seek, PendingSeek, SeekRefreshAction};
+
+        let t0 = Instant::now();
+        let pending = PendingSeek {
+            pre_seek_ms: 40_000,
+            target_ms: 120_000,
+            issued_at: t0,
+        };
+        // Immediate refresh returning old pre-seek clock stays anchored on target.
+        assert_eq!(
+            should_hold_pending_seek(&pending, 40_200, t0 + Duration::from_millis(50)),
+            SeekRefreshAction::Hold
+        );
+        // Once player updates timeline near target, refresh adopts live position.
+        assert_eq!(
+            should_hold_pending_seek(&pending, 120_300, t0 + Duration::from_millis(200)),
+            SeekRefreshAction::Confirm
+        );
+        // If player never honors seek after grace timeout, fall back cleanly.
+        assert_eq!(
+            should_hold_pending_seek(&pending, 41_600, t0 + Duration::from_millis(1_600)),
+            SeekRefreshAction::Expire
+        );
     }
 }
 

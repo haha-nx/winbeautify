@@ -8,15 +8,16 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    GUID_WICPixelFormat32bppPBGRA, IWICBitmapLock, IWICImagingFactory, WICBitmapCacheOnLoad,
-    WICBitmapLockRead,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapLock, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapLockRead,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -141,12 +142,38 @@ impl PreviewOverlay {
     }
 }
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct CachedTarget {
+    width: u32,
+    height: u32,
+    bitmap: IWICBitmap,
+    target: ID2D1RenderTarget,
+    brush: ID2D1SolidColorBrush,
+}
+
 struct State {
     hwnd: HWND,
     pending: Arc<Mutex<Option<PreviewSpec>>>,
     d2d: ID2D1Factory,
     wic: IWICImagingFactory,
     surface: Option<LayeredSurface>,
+    cached: Option<CachedTarget>,
 }
 
 thread_local! {
@@ -183,8 +210,9 @@ impl State {
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        if let Err(e) = render_and_present(&self.d2d, &self.wic, surface, spec) {
+        if let Err(e) = render_and_present(&self.d2d, &self.wic, &mut self.cached, surface, spec) {
             tracing::warn!("flyout preview render failed: {e}");
+            self.cached = None;
             return;
         }
         unsafe {
@@ -197,32 +225,58 @@ impl State {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.surface = None;
+        self.cached = None;
     }
+}
+
+fn ensure_cached_target<'a>(
+    d2d: &ID2D1Factory,
+    wic: &IWICImagingFactory,
+    slot: &'a mut Option<CachedTarget>,
+    w: u32,
+    h: u32,
+) -> windows::core::Result<&'a CachedTarget> {
+    let matches = slot
+        .as_ref()
+        .map(|c| c.width == w && c.height == h)
+        .unwrap_or(false);
+    if !matches {
+        let bitmap = unsafe {
+            wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?
+        };
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let target = unsafe { d2d.CreateWicBitmapRenderTarget(&bitmap, &props)? };
+        let brush = unsafe { target.CreateSolidColorBrush(&Rgba::TRANSPARENT.to_d2d(), None)? };
+        *slot = Some(CachedTarget {
+            width: w,
+            height: h,
+            bitmap,
+            target,
+            brush,
+        });
+    }
+    Ok(slot.as_ref().expect("cached target populated"))
 }
 
 fn render_and_present(
     d2d: &ID2D1Factory,
     wic: &IWICImagingFactory,
+    cached_slot: &mut Option<CachedTarget>,
     surface: &mut LayeredSurface,
     spec: PreviewSpec,
 ) -> windows::core::Result<()> {
     let w = spec.width.max(1) as u32;
     let h = spec.height.max(1) as u32;
-    let bitmap = unsafe {
-        wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?
-    };
-    let props = D2D1_RENDER_TARGET_PROPERTIES {
-        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        ..Default::default()
-    };
-    let target = unsafe { d2d.CreateWicBitmapRenderTarget(&bitmap, &props)? };
-    let brush = unsafe { target.CreateSolidColorBrush(&Rgba::TRANSPARENT.to_d2d(), None)? };
+    let cached = ensure_cached_target(d2d, wic, cached_slot, w, h)?;
 
     let bounds = Rect::new(0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5);
     let max_radius = (bounds.width().min(bounds.height()) * 0.5).max(0.0);
@@ -230,18 +284,19 @@ fn render_and_present(
     let shape = canvas::rounded(bounds, radius);
 
     unsafe {
-        target.BeginDraw();
-        target.Clear(None);
-        canvas::set_brush(&brush, spec.fill);
-        target.FillRoundedRectangle(&shape, &brush);
+        cached.target.BeginDraw();
+        cached.target.Clear(None);
+        canvas::set_brush(&cached.brush, spec.fill);
+        cached.target.FillRoundedRectangle(&shape, &cached.brush);
         if spec.border.a > 0.0 {
-            canvas::set_brush(&brush, spec.border);
-            target.DrawRoundedRectangle(&shape, &brush, 1.0, None);
+            canvas::set_brush(&cached.brush, spec.border);
+            cached.target.DrawRoundedRectangle(&shape, &cached.brush, 1.0, None);
         }
-        target.EndDraw(None, None)?;
+        cached.target.EndDraw(None, None)?;
     }
 
-    let lock: IWICBitmapLock = unsafe { bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)? };
+    let lock: IWICBitmapLock =
+        unsafe { cached.bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)? };
     let stride = unsafe { lock.GetStride()? } as usize;
     let mut ptr = std::ptr::null_mut();
     let mut len = 0u32;
@@ -258,8 +313,8 @@ fn run_thread(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    let _com = ComGuard::init_sta();
 
     let instance = unsafe { GetModuleHandleW(None)? };
     let class = WNDCLASSEXW {
@@ -300,6 +355,7 @@ fn run_thread(
             d2d,
             wic,
             surface: None,
+            cached: None,
         });
     });
 
@@ -351,7 +407,7 @@ mod tests {
 
     #[test]
     fn flyout_preview_overlay_renders_translucent_rounded_pixels() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _com = ComGuard::init_sta();
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
                 .expect("d2d");
@@ -366,32 +422,18 @@ mod tests {
             border: Rgba::new(1.0, 1.0, 1.0, 0.22),
             radius: 8.0,
         };
-        let bitmap = unsafe {
-            wic.CreateBitmap(120, 80, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
-        }
-        .expect("bitmap");
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        let target = unsafe { d2d.CreateWicBitmapRenderTarget(&bitmap, &props) }.expect("target");
-        let brush = unsafe { target.CreateSolidColorBrush(&Rgba::TRANSPARENT.to_d2d(), None) }
-            .expect("brush");
+        let mut cached = None;
+        let entry = ensure_cached_target(&d2d, &wic, &mut cached, 120, 80).expect("target");
         let shape = canvas::rounded(Rect::new(0.5, 0.5, 119.5, 79.5), spec.radius);
         unsafe {
-            target.BeginDraw();
-            target.Clear(None);
-            canvas::set_brush(&brush, spec.fill);
-            target.FillRoundedRectangle(&shape, &brush);
-            target.EndDraw(None, None).expect("end draw");
+            entry.target.BeginDraw();
+            entry.target.Clear(None);
+            canvas::set_brush(&entry.brush, spec.fill);
+            entry.target.FillRoundedRectangle(&shape, &entry.brush);
+            entry.target.EndDraw(None, None).expect("end draw");
         }
         let lock: IWICBitmapLock =
-            unsafe { bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32) }.expect("lock");
+            unsafe { entry.bitmap.Lock(std::ptr::null(), WICBitmapLockRead.0 as u32) }.expect("lock");
         let stride = unsafe { lock.GetStride() }.expect("stride") as usize;
         let mut ptr = std::ptr::null_mut();
         let mut len = 0u32;

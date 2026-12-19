@@ -1,0 +1,11 @@
+LIBRARY beautify_taskbar_tap
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
+    tap_hook_proc
+    wbtap_callback_query_interface
+    wbtap_callback_add_ref
+    wbtap_callback_release
+    wbtap_callback_reserved
+    wbtap_callback_on_visual_tree_change
+    wbtap_callback_on_element_state_changed

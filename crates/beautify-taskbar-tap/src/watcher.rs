@@ -128,19 +128,23 @@ pub unsafe extern "system" fn wbtap_callback_query_interface(
     iid: *const windows::core::GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> windows::core::HRESULT {
-    unsafe { com::com_query_interface::<Watcher>(this, iid, out) }
+    com::guard(|| unsafe { com::com_query_interface::<Watcher>(this, iid, out) })
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn wbtap_callback_add_ref(this: *mut core::ffi::c_void) -> u32 {
-    crate::logging::debug_log_sync("callback: AddRef");
-    unsafe { com::com_add_ref::<Watcher>(this) }
+    com::guard_value(1, || {
+        crate::logging::debug_log_sync("callback: AddRef");
+        unsafe { com::com_add_ref::<Watcher>(this) }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn wbtap_callback_release(this: *mut core::ffi::c_void) -> u32 {
-    crate::logging::debug_log_sync("callback: Release");
-    unsafe { com::com_release::<Watcher>(this) }
+    com::guard_value(1, || {
+        crate::logging::debug_log_sync("callback: Release");
+        unsafe { com::com_release::<Watcher>(this) }
+    })
 }
 
 /// Target for the slots beyond the declared interface (see
@@ -166,6 +170,9 @@ pub unsafe extern "system" fn wbtap_callback_on_visual_tree_change(
     // Never unwind into the framework: an explorer-side panic would take the
     // whole shell down.
     com::guard(|| {
+        if this.is_null() || relation.is_null() || element.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
         crate::logging::debug_log_sync("visual tree callback entered");
         unsafe {
             Watcher::handle_tree_change(&*(this as *const Watcher), &*relation, &*element, mutation)

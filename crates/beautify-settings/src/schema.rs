@@ -38,6 +38,8 @@ pub enum Format {
     Seconds,
     /// `500` → `500 条`
     Items,
+    /// `-68` → `-68 dBm`
+    Decibels,
 }
 
 impl Format {
@@ -66,6 +68,7 @@ impl Format {
             Format::Pixels => format!("{} px", value.round() as i64),
             Format::Seconds => format!("{} 秒", value.round() as i64),
             Format::Items => format!("{} 条", value.round() as i64),
+            Format::Decibels => format!("{} dBm", value.round() as i64),
         }
     }
 }
@@ -105,6 +108,7 @@ pub enum ActionId {
     CloseAllPins,
     InstallAgentHooks,
     RemoveAgentHooks,
+    AirPodsSwitchAudio,
     CheckUpdate,
     InstallUpdate,
     Quit,
@@ -123,6 +127,7 @@ pub enum InfoKey {
     ConfigPath,
     DataDir,
     LogsDir,
+    AirPodsStatus,
     /// What the last action row did, so a button that reports a result has
     /// somewhere to report it.
     LastAction,
@@ -483,6 +488,15 @@ fn audio_speakers(c: &Config) -> bool {
 /// The recording list; see [`audio_speakers`].
 fn audio_microphones(c: &Config) -> bool {
     c.audio_switch.enabled && c.audio_switch.mode.covers_microphones()
+}
+fn airpods_on(c: &Config) -> bool {
+    c.airpods.enabled
+}
+fn airpods_island_on(c: &Config) -> bool {
+    c.airpods.enabled && c.airpods.show_in_island
+}
+fn airpods_popup_on(c: &Config) -> bool {
+    c.airpods.enabled && c.airpods.show_in_island && c.airpods.lid_open_popup
 }
 
 /// A checkbox list row for one side of the audio stack.
@@ -963,6 +977,69 @@ const CLIPBOARD: &[Card] = &[
     },
 ];
 
+const AIRPODS: &[Card] = &[
+    Card {
+        title: None,
+        fields: &[switch("airpods.enabled", "启用 AirPods 适配")],
+    },
+    Card {
+        title: Some("显示与弹窗"),
+        fields: &[
+            when(switch("airpods.show_in_widget", "任务栏小组件常驻显示电量"), airpods_on),
+            when(switch("airpods.show_in_island", "灵动岛显示开盖连接卡片"), airpods_on),
+            when(switch("airpods.lid_open_popup", "开盖时自动展开灵动岛"), airpods_island_on),
+            when(
+                slider(
+                    "airpods.popup_seconds",
+                    "开盖弹窗停留",
+                    2.0,
+                    30.0,
+                    1.0,
+                    Format::Seconds,
+                ),
+                airpods_popup_on,
+            ),
+        ],
+    },
+    Card {
+        title: Some("蓝牙与自动联动"),
+        fields: &[
+            when(switch("airpods.paired_only", "仅显示系统已配对设备"), airpods_on),
+            when(
+                slider(
+                    "airpods.rssi_threshold",
+                    "近场触发信号强度",
+                    -90.0,
+                    -40.0,
+                    2.0,
+                    Format::Decibels,
+                ),
+                airpods_on,
+            ),
+            when(
+                switch("airpods.auto_switch_audio", "连接后自动切换音频输出"),
+                airpods_on,
+            ),
+            when(info(InfoKey::AirPodsStatus, "设备状态"), airpods_on),
+            when(
+                Field {
+                    path: "",
+                    label: "快捷操作",
+                    hint: None,
+                    kind: Kind::Action(&[Button {
+                        label: "切到 AirPods 输出",
+                        action: ActionId::AirPodsSwitchAudio,
+                        danger: false,
+                    }]),
+                    when: None,
+                    badge: None,
+                },
+                airpods_on,
+            ),
+        ],
+    },
+];
+
 const TODO: &[Card] = &[
     Card {
         title: None,
@@ -1205,6 +1282,13 @@ pub const SECTIONS: &[Section] = &[
         title: "音频切换",
         description: "",
         cards: AUDIO,
+        is_about: false,
+    },
+    Section {
+        id: "airpods",
+        title: "AirPods",
+        description: "",
+        cards: AIRPODS,
         is_about: false,
     },
     Section {
@@ -1491,6 +1575,7 @@ mod tests {
         disabled.todo.enabled = false;
         disabled.snip.enabled = false;
         disabled.audio_switch.enabled = false;
+        disabled.airpods.enabled = false;
 
         for (id, expected_path) in [
             ("taskbar", "taskbar.enabled"),
@@ -1501,6 +1586,7 @@ mod tests {
             ("todo", "todo.enabled"),
             ("snip", "snip.enabled"),
             ("audio", "audio_switch.enabled"),
+            ("airpods", "airpods.enabled"),
         ] {
             let sec = section(id).unwrap();
             let visible: Vec<&str> = sec.visible_fields(&disabled).map(|(_, f)| f.path).collect();
@@ -1559,6 +1645,7 @@ mod tests {
         assert_eq!(Format::PixelsOrSquare.render(0.0), "直角");
         assert_eq!(Format::Pixels.render(120.0), "120 px");
         assert_eq!(Format::Items.render(500.0), "500 条");
+        assert_eq!(Format::Decibels.render(-68.0), "-68 dBm");
     }
 
     #[test]
@@ -1805,5 +1892,34 @@ mod tests {
                 Ok(colour)
             );
         }
+    }
+
+    #[test]
+    fn airpods_ble_controls_exist_and_collapse_when_disabled() {
+        let airpods = section("airpods").expect("airpods section exists");
+        let enabled = Config::default();
+        let info_keys: Vec<InfoKey> = airpods
+            .visible_fields(&enabled)
+            .filter_map(|(_, f)| match f.kind {
+                Kind::Info(k) => Some(k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(info_keys, vec![InfoKey::AirPodsStatus]);
+
+        let action_ids: Vec<ActionId> = airpods
+            .visible_fields(&enabled)
+            .filter_map(|(_, f)| match f.kind {
+                Kind::Action(btns) => Some(btns),
+                _ => None,
+            })
+            .flatten()
+            .map(|b| b.action)
+            .collect();
+        assert_eq!(action_ids, vec![ActionId::AirPodsSwitchAudio]);
+
+        let mut disabled = Config::default();
+        disabled.airpods.enabled = false;
+        assert_eq!(airpods.visible_fields(&disabled).count(), 1);
     }
 }

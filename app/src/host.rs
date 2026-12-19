@@ -12,12 +12,20 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{
+    SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HMENU, MSG, PM_REMOVE, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSEXW,
-    WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetForegroundWindow, GetWindowLongPtrW, KillTimer, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, CHILDID_SELF, CREATESTRUCTW,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HC_ACTION, HHOOK, HMENU, MSG, MSLLHOOKSTRUCT,
+    OBJID_WINDOW, PM_REMOVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::state::AppState;
@@ -25,6 +33,143 @@ use crate::state::AppState;
 const WINDOW_CLASS: PCWSTR = w!("WinBeautify.Host");
 const WM_APP_DISPATCH: u32 = WM_APP + 201;
 const WM_APP_QUIT: u32 = WM_APP + 202;
+const WM_APP_WIN_EVENT_IMMEDIATE: u32 = WM_APP + 203;
+const WM_APP_WIN_EVENT_LOCATION: u32 = WM_APP + 204;
+const WM_APP_OUTSIDE_HOOK: u32 = WM_APP + 205;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const TIMER_RESUMED: usize = 1;
+const TIMER_DISPLAY_CHANGED: usize = 2;
+const TIMER_WIN_EVENT_DEBOUNCE: usize = 3;
+const TOPOLOGY_DEBOUNCE_MS: u32 = 500;
+const WIN_EVENT_DEBOUNCE_MS: u32 = 40;
+
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static ISLAND_OUTSIDE_TARGET: AtomicIsize = AtomicIsize::new(0);
+static ISLAND_OUTSIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+/// Install the island's `WH_MOUSE_LL` hook on the lightweight host message thread.
+pub fn request_island_outside_hook_install(target_hwnd: isize) {
+    ISLAND_OUTSIDE_TARGET.store(target_hwnd, Ordering::Release);
+    let host = HOST_HWND.load(Ordering::Acquire);
+    if host != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(host as *mut core::ffi::c_void)),
+                WM_APP_OUTSIDE_HOOK,
+                WPARAM(1),
+                LPARAM(target_hwnd),
+            );
+        }
+    }
+}
+
+/// Remove the island's `WH_MOUSE_LL` hook from the lightweight host message thread.
+pub fn request_island_outside_hook_uninstall() {
+    ISLAND_OUTSIDE_TARGET.store(0, Ordering::Release);
+    let host = HOST_HWND.load(Ordering::Acquire);
+    if host != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(host as *mut core::ffi::c_void)),
+                WM_APP_OUTSIDE_HOOK,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn host_outside_mouse_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32
+        && matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_NCLBUTTONDOWN
+                | WM_NCRBUTTONDOWN
+        )
+    {
+        let raw = ISLAND_OUTSIDE_TARGET.load(Ordering::Acquire);
+        if raw != 0 && lparam.0 != 0 {
+            let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    beautify_widget::island::window::WM_APP_OUTSIDE_CLICK,
+                    WPARAM(pt.x as isize as usize),
+                    LPARAM(pt.y as isize),
+                );
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn host_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    event_hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    let host_raw = HOST_HWND.load(Ordering::Acquire);
+    if host_raw == 0 {
+        return;
+    }
+    let host = HWND(host_raw as *mut core::ffi::c_void);
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if event_hwnd != unsafe { GetForegroundWindow() } {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(Some(host), WM_APP_WIN_EVENT_LOCATION, WPARAM(0), LPARAM(0));
+        }
+    } else if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+    ) {
+        unsafe {
+            let _ = PostMessageW(Some(host), WM_APP_WIN_EVENT_IMMEDIATE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn install_host_win_event_hooks() -> Vec<HWINEVENTHOOK> {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let mut hooks = Vec::with_capacity(2);
+    for (min, max) in [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    ] {
+        let h = unsafe { SetWinEventHook(min, max, None, Some(host_win_event_proc), 0, 0, flags) };
+        if !h.is_invalid() {
+            hooks.push(h);
+        }
+    }
+    hooks
+}
+
+fn uninstall_host_outside_hook() {
+    let raw = ISLAND_OUTSIDE_HOOK.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+        }
+    }
+}
 
 type DispatchFn = Box<dyn FnOnce(&AppContext) + Send + 'static>;
 
@@ -133,6 +278,8 @@ impl AppContext {
         };
 
         self.inner.hwnd.store(hwnd.0 as isize, Ordering::Release);
+        HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
+        let win_event_hooks = install_host_win_event_hooks();
         on_ready(self);
 
         let mut msg = MSG::default();
@@ -165,6 +312,18 @@ impl AppContext {
         }
 
         self.inner.hwnd.store(0, Ordering::Release);
+        HOST_HWND.store(0, Ordering::Release);
+        uninstall_host_outside_hook();
+        for hook in win_event_hooks {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        unsafe {
+            KillTimer(Some(hwnd), TIMER_RESUMED).ok();
+            KillTimer(Some(hwnd), TIMER_DISPLAY_CHANGED).ok();
+            KillTimer(Some(hwnd), TIMER_WIN_EVENT_DEBOUNCE).ok();
+        }
         crate::tray::uninstall();
         // `DestroyWindow` synchronously dispatches `WM_DESTROY`, which reclaims
         // `GWLP_USERDATA`; never query a destroyed `HWND` afterward.
@@ -201,13 +360,91 @@ unsafe extern "system" fn wndproc(
                 let task = unsafe { Box::from_raw(ptr) };
                 if !ctx_ptr.is_null() {
                     let ctx = unsafe { &*ctx_ptr };
-                    task(ctx);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(ctx))).is_err()
+                    {
+                        tracing::error!("UI dispatch callback panicked and was contained");
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_APP_QUIT | WM_CLOSE => {
             unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_RESUMED, TOPOLOGY_DEBOUNCE_MS, None);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => {
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_DISPLAY_CHANGED, TOPOLOGY_DEBOUNCE_MS, None);
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_EVENT_IMMEDIATE => {
+            unsafe { KillTimer(Some(hwnd), TIMER_WIN_EVENT_DEBOUNCE).ok() };
+            if !ctx_ptr.is_null() {
+                let ctx = unsafe { &*ctx_ptr };
+                ctx.state().taskbar.notify_window_event(true);
+                ctx.state().widget.notify_window_event(true);
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_EVENT_LOCATION => {
+            unsafe {
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_WIN_EVENT_DEBOUNCE,
+                    WIN_EVENT_DEBOUNCE_MS,
+                    None,
+                );
+            }
+            LRESULT(0)
+        }
+        WM_APP_OUTSIDE_HOOK => {
+            if wparam.0 != 0 && lparam.0 != 0 {
+                if ISLAND_OUTSIDE_HOOK.load(Ordering::Acquire) == 0 {
+                    if let Ok(hook) = unsafe {
+                        SetWindowsHookExW(WH_MOUSE_LL, Some(host_outside_mouse_hook), None, 0)
+                    } {
+                        ISLAND_OUTSIDE_HOOK.store(hook.0 as isize, Ordering::Release);
+                    }
+                }
+            } else {
+                uninstall_host_outside_hook();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            if matches!(id, TIMER_RESUMED | TIMER_DISPLAY_CHANGED) {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), id);
+                }
+                if !ctx_ptr.is_null() {
+                    let ctx = unsafe { &*ctx_ptr };
+                    let ev = if id == TIMER_RESUMED {
+                        beautify_core::Event::SystemResumed
+                    } else {
+                        beautify_core::Event::DisplayTopologyChanged
+                    };
+                    ctx.state().bus.publish(&ev);
+                }
+            } else if id == TIMER_WIN_EVENT_DEBOUNCE {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), id);
+                }
+                if !ctx_ptr.is_null() {
+                    let ctx = unsafe { &*ctx_ptr };
+                    ctx.state().taskbar.notify_window_event(false);
+                    ctx.state().widget.notify_window_event(false);
+                }
+            }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),

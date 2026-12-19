@@ -8,7 +8,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_BUSY, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
@@ -37,10 +38,6 @@ pub struct AgentEventPayload {
     pub detail: String,
     #[serde(default)]
     pub pid: u32,
-}
-
-fn wide_pipe_name() -> Vec<u16> {
-    PIPE_NAME.encode_utf16().chain(Some(0)).collect()
 }
 
 /// Handle `winbeautify --agent-hook <source>` or `winbeautify agent-notify ...`
@@ -192,11 +189,23 @@ impl WorkStateExt for AgentWorkState {
 
 /// Non-blocking pipe send (<5ms): silently drops if the daemon is not running.
 pub fn send_event(payload: &AgentEventPayload) -> bool {
+    send_event_named(PIPE_NAME, payload)
+}
+
+pub fn run_pipe_server(stop: Arc<AtomicBool>, on_event: Arc<dyn Fn(AgentEventPayload) + Send + Sync>) {
+    run_pipe_server_named(PIPE_NAME, stop, on_event);
+}
+
+fn wide_name(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain(Some(0)).collect()
+}
+
+fn send_event_named(pipe_name: &str, payload: &AgentEventPayload) -> bool {
     let bytes = match serde_json::to_vec(payload) {
         Ok(b) => b,
         Err(_) => return false,
     };
-    let name = wide_pipe_name();
+    let name = wide_name(pipe_name);
     let mut handle = unsafe {
         CreateFileW(
             PCWSTR(name.as_ptr()),
@@ -236,38 +245,62 @@ pub fn send_event(payload: &AgentEventPayload) -> bool {
     ok
 }
 
-pub fn run_pipe_server(stop: Arc<AtomicBool>, on_event: Arc<dyn Fn(AgentEventPayload) + Send + Sync>) {
-    let name = wide_pipe_name();
+pub(crate) fn run_pipe_server_named(
+    pipe_name: &str,
+    stop: Arc<AtomicBool>,
+    on_event: Arc<dyn Fn(AgentEventPayload) + Send + Sync>,
+) {
+    let name = wide_name(pipe_name);
+    let mut pipe = INVALID_HANDLE_VALUE;
+    let mut buf = vec![0u8; MAX_PAYLOAD_BYTES];
+
     while !stop.load(Ordering::Acquire) {
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(name.as_ptr()),
-                FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND),
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                8,
-                0,
-                MAX_PAYLOAD_BYTES as u32,
-                200,
-                None,
-            )
-        };
         if pipe == INVALID_HANDLE_VALUE {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            continue;
+            pipe = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(name.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND),
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    8,
+                    0,
+                    MAX_PAYLOAD_BYTES as u32,
+                    200,
+                    None,
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
         }
-        let connected = unsafe { ConnectNamedPipe(pipe, None) }.is_ok();
+
+        // Win32 quirk: if a client connects between CreateNamedPipeW/DisconnectNamedPipe
+        // and ConnectNamedPipe, ConnectNamedPipe returns FALSE with ERROR_PIPE_CONNECTED.
+        let connect_res = unsafe { ConnectNamedPipe(pipe, None) };
+        let connected = connect_res.is_ok()
+            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+
         if stop.load(Ordering::Acquire) {
             unsafe {
                 let _ = DisconnectNamedPipe(pipe);
                 let _ = CloseHandle(pipe);
             }
+            pipe = INVALID_HANDLE_VALUE;
             break;
         }
+
         if connected {
-            let mut buf = vec![0u8; MAX_PAYLOAD_BYTES];
-            let mut read = 0u32;
-            if unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok() && read > 0 {
-                if let Ok(text) = std::str::from_utf8(&buf[..read as usize]) {
+            let mut total = 0usize;
+            while total < buf.len() {
+                let mut read = 0u32;
+                let ok = unsafe { ReadFile(pipe, Some(&mut buf[total..]), Some(&mut read), None) }.is_ok();
+                if !ok || read == 0 {
+                    break;
+                }
+                total += read as usize;
+            }
+            if total > 0 {
+                if let Ok(text) = std::str::from_utf8(&buf[..total]) {
                     for line in text.lines() {
                         if let Ok(payload) = serde_json::from_str::<AgentEventPayload>(line) {
                             on_event(payload);
@@ -275,9 +308,19 @@ pub fn run_pipe_server(stop: Arc<AtomicBool>, on_event: Arc<dyn Fn(AgentEventPay
                     }
                 }
             }
+            let _ = unsafe { DisconnectNamedPipe(pipe) };
+        } else {
+            // Unexpected pipe error — recreate handle on next loop.
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+            pipe = INVALID_HANDLE_VALUE;
         }
+    }
+
+    if pipe != INVALID_HANDLE_VALUE {
         unsafe {
-            let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
         }
     }
@@ -285,7 +328,11 @@ pub fn run_pipe_server(stop: Arc<AtomicBool>, on_event: Arc<dyn Fn(AgentEventPay
 
 /// Wake the blocking `ConnectNamedPipe` loop during shutdown.
 pub fn poke_pipe_for_shutdown() {
-    let name = wide_pipe_name();
+    poke_pipe_named(PIPE_NAME);
+}
+
+fn poke_pipe_named(pipe_name: &str) {
+    let name = wide_name(pipe_name);
     if let Ok(h) = unsafe {
         CreateFileW(
             PCWSTR(name.as_ptr()),
@@ -339,5 +386,64 @@ mod tests {
         assert_eq!(ev.source, "dsh");
         assert_eq!(ev.state, "done");
         assert_eq!(ev.title, "部署完成");
+    }
+
+    #[test]
+    fn pipe_server_handles_burst_events_and_stops_promptly() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        let pipe_name = format!(
+            r"\\.\pipe\winbeautify-agent-test-{}",
+            std::process::id()
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(AtomicUsize::new(0));
+        let srv_stop = Arc::clone(&stop);
+        let srv_rx = Arc::clone(&received);
+        let srv_name = pipe_name.clone();
+        let server = std::thread::spawn(move || {
+            run_pipe_server_named(
+                &srv_name,
+                srv_stop,
+                Arc::new(move |_| {
+                    srv_rx.fetch_add(1, Ordering::Relaxed);
+                }),
+            );
+        });
+        std::thread::sleep(Duration::from_millis(40));
+
+        let total = 100usize;
+        for i in 0..total {
+            let payload = AgentEventPayload {
+                source: "claude".into(),
+                session_id: format!("s{i}"),
+                state: "working".into(),
+                title: "test".into(),
+                detail: String::new(),
+                pid: 0,
+            };
+            let mut sent = false;
+            for _ in 0..5 {
+                if send_event_named(&pipe_name, &payload) {
+                    sent = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(sent, "failed to send event {i}");
+        }
+
+        let wait_start = Instant::now();
+        while received.load(Ordering::Relaxed) < total && wait_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(received.load(Ordering::Relaxed), total);
+
+        let stop_start = Instant::now();
+        stop.store(true, Ordering::Release);
+        poke_pipe_named(&pipe_name);
+        server.join().expect("server thread panicked");
+        assert!(stop_start.elapsed() < Duration::from_millis(500));
     }
 }

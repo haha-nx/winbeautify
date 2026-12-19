@@ -229,6 +229,10 @@ pub struct Content {
     pub show_launcher: bool,
     /// A media session exists and the media module is enabled.
     pub audio: bool,
+    /// Connected or nearby AirPods compact badge is shown.
+    pub show_airpods: bool,
+    /// Ordered battery units shown in the taskbar AirPods strip (Left / Right / Case or Headset).
+    pub airpods_slots: [Option<AirPodsSlotKind>; 3],
     pub show_spectrum: bool,
     pub show_lyrics: bool,
     /// Always render transport controls in the slot instead of lyrics.
@@ -247,6 +251,10 @@ pub struct Content {
 impl Content {
     pub const fn has_slot(&self) -> bool {
         self.show_lyrics || self.show_controls
+    }
+
+    pub fn airpods_slot_count(&self) -> usize {
+        self.airpods_slots.iter().filter(|s| s.is_some()).count()
     }
 }
 
@@ -293,8 +301,31 @@ pub struct Layout {
     /// The pill itself, inside the window.
     pub pill: Rect,
     pub launcher: Rect,
+    /// Compact AirPods status badge when connected/visible.
+    pub airpods: Option<AirPodsLayout>,
     /// Present only when there is an audio session to show.
     pub audio: Option<AudioLayout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirPodsSlotKind {
+    Left,
+    Right,
+    Case,
+    Headset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AirPodsUnitLayout {
+    pub kind: AirPodsSlotKind,
+    pub ring: Rect,
+    pub icon: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AirPodsLayout {
+    pub bounds: Rect,
+    pub units: [Option<AirPodsUnitLayout>; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -359,6 +390,11 @@ impl Layout {
         if self.launcher.contains(x, y) {
             return Some(Hit::Launcher);
         }
+        if let Some(airpods) = self.airpods {
+            if airpods.bounds.contains(x, y) {
+                return Some(Hit::AirPods);
+            }
+        }
         let audio = self.audio?;
         if let Some(controls) = self.controls(metrics) {
             if controls.previous.contains(x, y) {
@@ -387,6 +423,7 @@ impl Layout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Launcher,
+    AirPods,
     Cover,
     Slot,
     Spectrum,
@@ -479,6 +516,31 @@ pub fn spectrum_band(metrics: &Metrics) -> (f32, f32) {
     )
 }
 
+/// Width of one compact unit (`Left`, `Right`, `Case`, or `Headset`) in the
+/// taskbar AirPods battery strip (`element_height × element_height`).
+pub const AIRPODS_SLOT_GAP: f32 = 3.0;
+
+/// Width occupied by `slot_count` circular AirPods battery gauges side by side.
+pub fn airpods_width_for(metrics: &Metrics, slot_count: usize) -> f32 {
+    if slot_count == 0 {
+        return 0.0;
+    }
+    let count = slot_count.min(3);
+    let unit = metrics.element_height();
+    let gap = AIRPODS_SLOT_GAP * metrics.scale;
+    count as f32 * unit + (count.saturating_sub(1) as f32) * gap
+}
+
+/// Worst-case width reserved for 3 circular AirPods gauges (`Left + Right + Case`).
+pub fn airpods_max_width(metrics: &Metrics) -> f32 {
+    airpods_width_for(metrics, 3)
+}
+
+/// Battery ring stroke thickness scaled against the circular ring diameter.
+pub fn battery_ring_stroke(diameter: f32, scale: f32) -> f32 {
+    (diameter * 0.10).clamp(1.6 * scale.max(0.5), 2.8 * scale.max(0.5))
+}
+
 /// Total bar width, in physical pixels, for the current content.
 pub fn bar_width(
     content: &Content,
@@ -501,13 +563,26 @@ pub fn bar_width(
         0.0
     };
 
+    let airpods_count = if content.show_airpods {
+        content.airpods_slot_count().max(1)
+    } else {
+        0
+    };
+    let airpods_w = airpods_width_for(metrics, airpods_count);
+
     if content.show_launcher {
         width += metrics.launcher();
-        if content.audio {
+    }
+    if content.show_airpods {
+        if content.show_launcher {
             width += metrics.gap();
         }
+        width += airpods_w;
     }
     if content.audio {
+        if content.show_launcher || content.show_airpods {
+            width += metrics.gap();
+        }
         width += audio;
     }
     width
@@ -523,9 +598,18 @@ pub fn max_bar_width(content: &Content, limits: &Limits, metrics: &Metrics) -> f
     let h_pad = metrics.pad();
     let mut audio_room = 2.0 * h_pad;
     if content.show_launcher {
-        audio_room += metrics.launcher() + metrics.gap();
+        audio_room += metrics.launcher();
+    }
+    if content.show_airpods {
+        if content.show_launcher {
+            audio_room += metrics.gap();
+        }
+        audio_room += airpods_max_width(metrics);
     }
     if content.audio {
+        if content.show_launcher || content.show_airpods {
+            audio_room += metrics.gap();
+        }
         audio_room += limits.audio_max;
     }
     audio_room
@@ -588,26 +672,98 @@ pub fn layout(
         )
     };
 
+    let elem_h = metrics.element_height();
+    let airpods = if !content.show_airpods {
+        None
+    } else {
+        let mut active_slots = [None; 3];
+        let mut slot_count = 0usize;
+        for slot in content.airpods_slots.into_iter().flatten() {
+            if slot_count < 3 {
+                active_slots[slot_count] = Some(slot);
+                slot_count += 1;
+            }
+        }
+        if slot_count == 0 {
+            active_slots[0] = Some(AirPodsSlotKind::Headset);
+            slot_count = 1;
+        }
+        let ap_w = airpods_width_for(metrics, slot_count);
+        let slot_gap = AIRPODS_SLOT_GAP * metrics.scale;
+        let (ap_left, ap_right) = if content.launcher_trailing {
+            let right = if content.show_launcher {
+                launcher.left - metrics.gap()
+            } else {
+                pill.right - h_pad
+            };
+            ((right - ap_w).max(pill.left + h_pad), right)
+        } else {
+            let left = if content.show_launcher {
+                launcher.right + metrics.gap()
+            } else {
+                pill.left + h_pad
+            };
+            (left, (left + ap_w).min(pill.right - h_pad))
+        };
+        let bounds = Rect::new(
+            ap_left,
+            pill.center_y() - elem_h * 0.5,
+            ap_right,
+            pill.center_y() + elem_h * 0.5,
+        );
+        let ring_pad = (0.8 * metrics.scale).min(elem_h * 0.10);
+        let ring_sample = elem_h - 2.0 * ring_pad;
+        let stroke = battery_ring_stroke(ring_sample, metrics.scale);
+        let icon_inset = stroke * 0.8 + 1.8 * metrics.scale;
+        let mut units = [None; 3];
+        for (idx, maybe_kind) in active_slots.into_iter().enumerate() {
+            let Some(kind) = maybe_kind else { continue };
+            let cx_left = bounds.left + idx as f32 * (elem_h + slot_gap);
+            let cx_right = (cx_left + elem_h).min(bounds.right);
+            if cx_right - cx_left <= 2.0 {
+                continue;
+            }
+            let cell = Rect::new(cx_left, bounds.top, cx_right, bounds.bottom);
+            let ring = cell.inset_by(ring_pad, ring_pad);
+            let icon = ring.inset_by(icon_inset, icon_inset);
+            units[idx] = Some(AirPodsUnitLayout { kind, ring, icon });
+        }
+        Some(AirPodsLayout { bounds, units })
+    };
+
     if !content.audio {
         return Layout {
             pill,
             launcher,
+            airpods,
             audio: None,
         };
     }
 
-    // Whatever the launcher left behind, on the opposite side of it.
-    let (audio_left, audio_right) = if !content.show_launcher {
-        (pill.left + h_pad, (pill.right - h_pad).max(pill.left + h_pad))
-    } else if content.launcher_trailing {
+    // Whatever launcher + airpods left behind, on the opposite side of the anchor end.
+    let (audio_left, audio_right) = if content.launcher_trailing {
+        let trailing_limit = if let Some(ap) = airpods {
+            ap.bounds.left - metrics.gap()
+        } else if content.show_launcher {
+            launcher.left - metrics.gap()
+        } else {
+            pill.right - h_pad
+        };
         (
             pill.left + h_pad,
-            (launcher.left - metrics.gap()).max(pill.left + h_pad),
+            trailing_limit.max(pill.left + h_pad),
         )
     } else {
+        let leading_limit = if let Some(ap) = airpods {
+            ap.bounds.right + metrics.gap()
+        } else if content.show_launcher {
+            launcher.right + metrics.gap()
+        } else {
+            pill.left + h_pad
+        };
         (
-            launcher.right + metrics.gap(),
-            (pill.right - h_pad).max(launcher.right + metrics.gap()),
+            leading_limit,
+            (pill.right - h_pad).max(leading_limit),
         )
     };
     let audio_width = (audio_right - audio_left).max(0.0);
@@ -670,6 +826,7 @@ pub fn layout(
     Layout {
         pill,
         launcher,
+        airpods,
         audio: Some(AudioLayout {
             cover,
             slot: Rect::new(slot_left, slot_top, slot_right, slot_bottom),
@@ -697,6 +854,8 @@ mod tests {
         Content {
             show_launcher: true,
             audio,
+            show_airpods: false,
+            airpods_slots: [None; 3],
             show_spectrum: true,
             show_lyrics: true,
             show_controls: false,
@@ -1213,6 +1372,41 @@ mod tests {
         assert!(
             (off_audio.spectrum.left - (off_audio.cover.right + AUDIO_GAP)).abs() < 0.01,
             "off mode places spectrum one AUDIO_GAP after cover"
+        );
+    }
+
+    #[test]
+    fn airpods_badge_aligns_beside_launcher_and_hit_tests() {
+        let m = metrics();
+        let l = limits();
+        let c = Content {
+            show_airpods: true,
+            airpods_slots: [
+                Some(AirPodsSlotKind::Left),
+                Some(AirPodsSlotKind::Right),
+                Some(AirPodsSlotKind::Case),
+            ],
+            ..content_trailing(true)
+        };
+        let w = bar_width(&c, &l, &m, 100.0, false);
+        let lay = layout(Rect::new(0.0, 0.0, 600.0, 44.0), w, Align::End, &c, &m);
+        let ap = lay.airpods.expect("airpods badge laid out");
+        assert!((ap.bounds.height() - m.element_height()).abs() < 0.01);
+        assert!((ap.bounds.width() - airpods_width_for(&m, 3)).abs() < 0.01);
+        let u0 = ap.units[0].expect("left unit laid out");
+        let u1 = ap.units[1].expect("right unit laid out");
+        let u2 = ap.units[2].expect("case unit laid out");
+        assert_eq!(u0.kind, AirPodsSlotKind::Left);
+        assert_eq!(u1.kind, AirPodsSlotKind::Right);
+        assert_eq!(u2.kind, AirPodsSlotKind::Case);
+        assert!(u0.ring.right < u1.ring.left && u1.ring.right < u2.ring.left);
+        assert!(u0.icon.width() < u0.ring.width());
+        assert!(ap.bounds.right <= lay.launcher.left - m.gap() + 0.01);
+        let audio = lay.audio.expect("audio laid out");
+        assert!(audio.cover.right <= ap.bounds.left - m.gap() + 0.01);
+        assert_eq!(
+            lay.hit(&m, ap.bounds.center_x(), ap.bounds.center_y()),
+            Some(Hit::AirPods)
         );
     }
 

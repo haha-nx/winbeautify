@@ -2,6 +2,38 @@
 
 本文件记录 WinBeautify 每个版本的显著变更。
 
+## [0.3.3] - 2026-12-19
+
+> **升级提示**：自本版本起停止发布 `.zip` 压缩包，仅保留 `WinBeautify_<ver>_x64-setup.exe` 安装包与 `.sha256` 校验文件。`v0.3.2` 及更早版本用户请手动下载本次安装包覆盖安装一次，后续即可直接走单 `.exe` 静默自更新。
+
+### 新增
+- **AirPods BLE 适配（任务栏 + 灵动岛 + 设置页）**：基于 Apple Continuity `0x004C` BLE 广播监听（无需伴生桥接或额外驱动），支持检测左右耳与充电盒独立电量；任务栏小组件改为耳机图标 + 圆环电量显示，点击可展开专属 AirPods 浮窗卡片（支持连接、切到 AirPods 输出与点击外部关闭）；开盖时灵动岛自动展开展示名称、电量及连接/忽略按钮；新增独立「AirPods」设置分组（总开关、常驻显示、开盖弹窗与停留时长、仅显示已配对设备、RSSI 阈值、连接后自动切换音频输出及快捷切换）。
+- **通知统一上岛（液态分离）**：原左上角确认/状态 Toast 通知全部迁移至灵动岛展示，采用与 Agent 状态统一的「图标 + 简短状态文字」风格；当前已有灵动岛时从右侧以液态分离动效出现，支持悬停展开详情并在过期后液态收回。
+- **剪贴板全文检索与隐私防护**：剪贴板搜索升级 SQLite `FTS5` + `trigram` 全文索引（支持 3 字符及以上中英文/OCR 极速检索，短词自动回退 `LIKE`，触发器自动同步）；新增来源进程名黑名单（默认包含 KeePass / KeePassXC / 1Password / Bitwarden）、启动清理孤儿图片文件及批量清空后 `incremental_vacuum` 空间回收。
+- **稳定性自愈与回归保障**：`beautify-core` 新增工作线程 Panic 监督重启（`spawn_supervised` 指数退避 + 滑窗熔断与故障 Toast 提示），接入 `wb-agent-watch`、`wb-airpods`、`wb-clipboard-ocr`、`wb-media`；宿主监听 `WM_POWERBROADCAST` 休眠唤醒与 `WM_DISPLAYCHANGE` 多屏热插拔并防抖自愈；新增 `tools/bench-memory.ps1` 内存/句柄/DLL 回归脚本与 `.github/workflows/ci.yml` 日常 CI 门禁。
+
+### 修复
+- **灵动岛媒体进度拖拽修复**：修复在灵动岛内拖动歌曲进度条时卡死闪退，以及松手后播放进度不生效或被旧时间轴拉回的问题（引入时间轴归一化与 `PendingSeek` 宽限锚定）。
+- **AirPods 交互与界面修复**：修复音乐播放期间 AirPods 弹窗消失后灵动岛不会自动缩小的问题，以及任务栏 AirPods 展开浮窗文字重叠的问题。
+- **严重资源泄漏与安全边界修复**：
+  - 修复 Direct2D `ManuallyDrop` 圆角几何对象每帧持续泄漏的问题，并移除多余离屏裁剪层；
+  - 修复 `beautify-taskbar-tap` 中 `taskbar_subclass` 每次 `WM_PAINT` 调用 `GetDCEx` 未调用 `ReleaseDC` 的 GDI DC 泄漏，补齐多处空指针检查与 `catch_unwind` 防护，通过 `.def` 模块定义文件消除 `LNK4104` 链接警告并补充协议 ABI 断言；
+  - 修复 `beautify-agent` 命名管道遗漏 `ERROR_PIPE_CONNECTED` 导致偶发丢事件与 `stop()` 退出竞态，复用单句柄与读缓冲；
+  - 修复 `beautify-flyout` 尺寸预览窗口未使用软件渲染及未配对 `CoUninitialize` 的问题；
+  - 修复 `beautify-snip` 多贴图在 `with_pin` 借用期内调用 `DestroyWindow` 的悬空引用隐患，以及单测唤醒事件与桌面运行实例冲突的问题。
+
+### 优化
+- **内存与线程占用大幅降低**（保持内嵌 `MiSans` 零拷贝加载不变）：
+  - `MiSans` 字体通过 `IAgileObject` 零拷贝借用静态 `.rdata`，消除约 12.5 MB 私有堆拷贝；专辑封面经 WIC 下采样限制最大边 `256 px`；增加字体光学基线全局缓存；
+  - 设置页、浮窗面板与尺寸预览窗口切换为 `D2D1_RENDER_TARGET_TYPE_SOFTWARE`，消除 GPU D3D11 驱动常驻线程；浮窗隐藏 `8s` 后、设置页最小化 `10s` 后自动释放渲染目标与缓存；
+  - 灵动岛引入紧凑双档窗口表面（收起 `2s` 缩容、隐藏 `3s` 释放），任务栏小组件隐藏 `3s` 释放表面并按配置动态启停线程，单屏跳过光标轮询；剪贴板 OCR 延迟至首张图片入队再初始化（空闲不加载 `Windows.Globalization.dll`）；SQLite 限制页缓存为 `512 KB` 与 WAL 上限 `1 MB`；
+  - 实机 Release 压测任务管理器内存（`PrivWS`）由约 `63.8 MB`（长时泄漏至 `128.8 MB`）降至约 **`16 ~ 17 MB`**，线程数由 `78 ~ 101` 降至 **`36 ~ 37`**，句柄数由 `1131 ~ 1348` 降至 **`650 ~ 658`**。
+- **钩子、调度与资源收口**：将 3 条线程共 8 个全局 `SetWinEventHook` 合并为宿主线程统一的 **2 个**；移除浮窗冗余 `WH_MOUSE_LL` 并将灵动岛低级鼠标钩子移出渲染线程；灵动岛定时刷新合并为统一 `TIMER_TICK`；AirPods 重连探测改为 `Condvar` + `AudioDeviceChanged` 事件驱动；`beautify-snip` 多贴图共享按需启停的单线程 `wb-snip-pins`；`EventBus::publish()` 改写时复制 `Arc<Vec<_>>` 实现零堆分配；`poll_dsh` 跳过未变更磁盘解析、`NotificationWatcher` 接入事件驱动；`panic.log` 限制 `1 MB` 滚动。
+- **依赖与基础设施清理**：移除未使用的 `tokio` 工作区依赖，统一收口 `windows-core` 工作区版本，清理日志过滤表中的历史废弃 crate 名，新增 `beautify-ui::win32` 公共 RAII 守卫。
+
+### 工程化与发布
+- **单安装包发布与静默自更新**：取消 `.zip` 压缩包构建与上传，GitHub Release 仅发布 `WinBeautify_<ver>_x64-setup.exe` 与 `.sha256` 校验文件；客户端自更新直接下载校验安装包 `.exe` 后以 `/S /R /D=<install_dir>` 静默升级并在下次启动自动清扫暂存目录；NSIS 脚本优化温和关闭等待、多后缀 `.old` 腾挪，并在静默更新时跳过重建桌面快捷方式。
+
 ## [0.3.2] - 2026-12-18
 
 ### 修复

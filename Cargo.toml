@@ -16,11 +16,12 @@ members = [
     "crates/beautify-toast",
     "crates/beautify-update",
     "crates/beautify-agent",
+    "crates/beautify-airpods",
     "app",
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -43,12 +44,13 @@ beautify-ui = { path = "crates/beautify-ui" }
 beautify-toast = { path = "crates/beautify-toast" }
 beautify-update = { path = "crates/beautify-update" }
 beautify-agent = { path = "crates/beautify-agent" }
+beautify-airpods = { path = "crates/beautify-airpods" }
 
 windows = "0.62"
+windows-core = "0.62"
 # Direct2D takes windows_numerics::Vector2 / Matrix3x2 for points and
 # transforms; the `windows` crate uses them but does not re-export them.
 windows-numerics = "0.3.1"
-tokio = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"

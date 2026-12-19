@@ -27,7 +27,11 @@ pub mod window;
 
 use std::sync::Arc;
 
-pub use layout::{Hit, Metrics, Row, RowTarget, Rows, Scene, Segment, DEFAULT_SIZE};
+pub use beautify_core::model::{AirPodsModel, AirPodsSnapshot};
+pub use layout::{
+    AirPodsControl, AirPodsPanelLayout, FooterAction, Hit, Metrics, Row, RowTarget, Scene,
+    Segment, DEFAULT_SIZE,
+};
 pub use paint::{Interaction, Palette};
 pub use preview::{PreviewOverlay, PreviewSpec};
 pub use window::{scaled_size, FlyoutWindow};
@@ -38,17 +42,34 @@ pub enum Tab {
     #[default]
     Todo,
     Clipboard,
+    AirPods,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 2] = [Tab::Todo, Tab::Clipboard];
+    pub const ALL: [Tab; 3] = [Tab::Todo, Tab::Clipboard, Tab::AirPods];
 
     pub const fn label(self) -> &'static str {
         match self {
             Tab::Todo => "任务清单",
             Tab::Clipboard => "剪贴板",
+            Tab::AirPods => "AirPods",
         }
     }
+}
+
+/// Interactive AirPods feature toggles surfaced inside the AirPods flyout tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirPodsToggle {
+    LidOpenPopup,
+    AutoSwitchAudio,
+}
+
+/// Data model for rendering the AirPods tab inside the taskbar flyout panel.
+#[derive(Debug, Clone, Default)]
+pub struct AirPodsView {
+    pub snapshot: AirPodsSnapshot,
+    pub lid_open_popup: bool,
+    pub auto_switch_audio: bool,
 }
 
 /// What an entry in the clipboard list is.
@@ -205,10 +226,21 @@ pub trait Host: Send + Sync {
     fn remembered_tab(&self) -> Tab;
     fn remember_tab(&self, tab: Tab);
 
-    /// Which tabs are currently enabled: `(todo, clipboard)`.
-    fn enabled_tabs(&self) -> (bool, bool) {
-        (true, true)
+    /// Which tabs are currently enabled: `(todo, clipboard, airpods)`.
+    fn enabled_tabs(&self) -> (bool, bool, bool) {
+        (true, true, false)
     }
+
+    /// Snapshot and preference flags for the AirPods flyout tab.
+    fn airpods_view(&self) -> AirPodsView {
+        AirPodsView::default()
+    }
+
+    fn connect_airpods(&self) {}
+    fn disconnect_airpods(&self) {}
+    fn switch_airpods_audio(&self) {}
+    fn toggle_airpods_setting(&self, _toggle: AirPodsToggle) {}
+    fn open_airpods_settings(&self) {}
 
     /// The colours to draw with: resolved from the Windows system theme.
     fn palette(&self) -> Palette;

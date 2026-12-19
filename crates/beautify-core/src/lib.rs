@@ -19,8 +19,8 @@ pub use config::{Config, ConfigManager, TaskbarMode, WidgetAnchor};
 pub use event::{Event, EventBus, Subscription};
 pub use geometry::{Color, Rect};
 pub use model::{
-    FlyoutTab, LyricLine, Lyrics, MediaSnapshot, PlaybackStatus, SpectrumFrame, TaskbarState,
-    TaskbarVisualState,
+    AirPodsModel, AirPodsPodState, AirPodsSnapshot, FlyoutTab, LyricLine, Lyrics, MediaSnapshot,
+    PlaybackStatus, SpectrumFrame, TaskbarState, TaskbarVisualState,
 };
 pub use module::{Module, ModuleContext, ModuleResult, Registry};
 

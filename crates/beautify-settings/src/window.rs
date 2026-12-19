@@ -109,6 +109,10 @@ const DEFAULT_HEIGHT: i32 = 620;
 
 /// The id of the timer that beats a scrollbar glide after a fast release.
 const SCROLL_TIMER_ID: usize = 1;
+/// Release the Direct2D render target after the settings window stays minimized.
+const IDLE_DETACH_TIMER_ID: usize = 2;
+const IDLE_DETACH_DELAY_MS: u32 = 10_000;
+const SIZE_MINIMIZED_FLAG: usize = 1;
 
 /// Everything the window needs from the application.
 ///
@@ -1564,6 +1568,20 @@ impl Window {
                 None
             }
             WM_SIZE => {
+                if wparam.0 == SIZE_MINIMIZED_FLAG {
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(self.hwnd),
+                            IDLE_DETACH_TIMER_ID,
+                            IDLE_DETACH_DELAY_MS,
+                            None,
+                        );
+                    }
+                    return Some(LRESULT(0));
+                }
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), IDLE_DETACH_TIMER_ID);
+                }
                 // The render target is resized and the page re-laid out; the
                 // paint that follows draws it.
                 self.repaint();
@@ -1665,6 +1683,16 @@ impl Window {
             WM_TIMER => {
                 if wparam.0 == SCROLL_TIMER_ID {
                     self.scroll_glide_tick();
+                    Some(LRESULT(0))
+                } else if wparam.0 == IDLE_DETACH_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), IDLE_DETACH_TIMER_ID);
+                    }
+                    if unsafe { IsIconic(self.hwnd).as_bool() } {
+                        if let Some(painter) = self.painter.as_mut() {
+                            painter.detach();
+                        }
+                    }
                     Some(LRESULT(0))
                 } else {
                     None

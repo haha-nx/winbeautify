@@ -126,10 +126,15 @@ fn should_exclude(
 
 /// Should this clip be ignored because its source asked us to?
 pub fn is_excluded(capture_sensitive: bool) -> bool {
-    // Registering is idempotent and returns the same id the source used.
-    let exclude = unsafe { RegisterClipboardFormatW(EXCLUDE_FORMAT) };
-    let can_include = unsafe { RegisterClipboardFormatW(CAN_INCLUDE_FORMAT) };
-    let viewer_ignore = unsafe { RegisterClipboardFormatW(VIEWER_IGNORE_FORMAT) };
+    // RegisterClipboardFormatW is idempotent and process-stable; cache the IDs once.
+    static FORMATS: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+    let &(exclude, can_include, viewer_ignore) = FORMATS.get_or_init(|| unsafe {
+        (
+            RegisterClipboardFormatW(EXCLUDE_FORMAT),
+            RegisterClipboardFormatW(CAN_INCLUDE_FORMAT),
+            RegisterClipboardFormatW(VIEWER_IGNORE_FORMAT),
+        )
+    });
 
     should_exclude(
         format_present(viewer_ignore),
@@ -137,6 +142,64 @@ pub fn is_excluded(capture_sensitive: bool) -> bool {
         format_dword(can_include),
         capture_sensitive,
     )
+}
+
+/// Return the lowercase executable filename of the current clipboard owner, if accessible.
+pub fn clipboard_owner_exe_name() -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::DataExchange::GetClipboardOwner;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let owner = unsafe { GetClipboardOwner() }.ok()?;
+    if owner.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(owner, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    let proc_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(proc_handle);
+    }
+    if !ok || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())?;
+    Some(name.to_ascii_lowercase())
+}
+
+/// Pure helper checking whether a source executable matches the exclusion list.
+pub fn is_process_excluded(exe_name: &str, excluded: &[String]) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    excluded
+        .iter()
+        .any(|p| p.trim().eq_ignore_ascii_case(&lower))
 }
 
 fn read_text() -> Option<String> {
@@ -323,5 +386,14 @@ mod tests {
     fn viewer_ignore_beats_even_sensitive_capture() {
         assert!(should_exclude(true, false, None, true));
         assert!(should_exclude(true, true, Some(1), true));
+    }
+
+    #[test]
+    fn process_exclusion_matches_case_insensitively() {
+        let list = vec!["KeePassXC.exe".to_string(), "1Password.exe".to_string()];
+        assert!(super::is_process_excluded("keepassxc.exe", &list));
+        assert!(super::is_process_excluded("1PASSWORD.EXE", &list));
+        assert!(!super::is_process_excluded("notepad.exe", &list));
+        assert!(!super::is_process_excluded("", &list));
     }
 }

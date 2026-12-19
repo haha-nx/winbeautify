@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -149,6 +149,11 @@ impl Painter {
         }
 
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
+            // Software WARP shares the exact D3D10Warp runtime already loaded
+            // by the taskbar widget & Dynamic Island and avoids pulling the
+            // GPU vendor's D3D11 driver/shader-compiler stack (~25–35 MB +
+            // driver worker threads) into a long-running tray process.
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             // The layout is already in physical pixels, so the target must not
             // scale anything itself.
             dpiX: 96.0,

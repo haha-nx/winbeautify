@@ -59,6 +59,14 @@ pub enum WidgetAction {
     Seek(i64),
     /// Focus / handle an AI coding agent task row from the Dynamic Island.
     ActivateAgent(String),
+    /// Toggle the native taskbar flyout directly onto the AirPods control tab.
+    ToggleAirPodsFlyout,
+    /// Connect paired AirPods Bluetooth audio (or open system BT pairing settings if unpaired).
+    ConnectAirPods,
+    /// Route default Windows audio playback to the detected AirPods headset.
+    SwitchAudioToAirPods,
+    /// Dismiss transient AirPods lid-open banner until the next lid flip.
+    DismissAirPodsPopup,
 }
 
 impl From<Transport> for TransportAction {
@@ -85,6 +93,9 @@ pub struct Shared {
     pub rect: RwLock<Option<Rect>>,
     /// True while hidden due to a foreground fullscreen app/video or empty standby.
     pub hidden: AtomicBool,
+    /// When true, the host owns the shared `SetWinEventHook` pair and pushes events
+    /// via [`WidgetModule::notify_window_event`] so widget and island skip duplicate hooks.
+    pub(crate) external_window_events: AtomicBool,
     action: RwLock<Option<ActionHandler>>,
     position_provider: RwLock<Option<PositionProvider>>,
     /// Bus subscriptions; kept alive here because dropping one unsubscribes.
@@ -159,6 +170,7 @@ impl WidgetModule {
                 island_hwnd: AtomicIsize::new(0),
                 rect: RwLock::new(None),
                 hidden: AtomicBool::new(false),
+                external_window_events: AtomicBool::new(false),
                 action: RwLock::new(None),
                 position_provider: RwLock::new(None),
                 subscriptions: Mutex::new(Vec::new()),
@@ -182,6 +194,48 @@ impl WidgetModule {
         *self.shared.position_provider.write() = Some(Arc::new(provider));
     }
 
+    /// Delegate global `SetWinEventHook` listening to the host's shared hub.
+    pub fn set_external_window_events(&self, external: bool) {
+        self.shared
+            .external_window_events
+            .store(external, Ordering::Release);
+    }
+
+    /// Forward a shared window event to both the taskbar widget and Dynamic Island pumps.
+    pub fn notify_window_event(&self, immediate: bool) {
+        let targets = [
+            (
+                self.shared.hwnd.load(Ordering::Acquire),
+                if immediate {
+                    window::WM_APP_FOREGROUND
+                } else {
+                    window::WM_APP_LOCATION_CHANGE
+                },
+            ),
+            (
+                self.shared.island_hwnd.load(Ordering::Acquire),
+                if immediate {
+                    island::window::WM_APP_FOREGROUND
+                } else {
+                    island::window::WM_APP_LOCATION_CHANGE
+                },
+            ),
+        ];
+        for (raw, msg) in targets {
+            if raw != 0 {
+                let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd),
+                        msg,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
     /// Where the bar is right now, in physical screen pixels.
     ///
     /// `None` while the bar is not on screen.
@@ -203,6 +257,16 @@ impl WidgetModule {
         }
         update(&self.shared, |state| {
             state.agents = agents;
+        });
+    }
+
+    /// Replace the active AirPods snapshot (used on startup to sync initial headset state).
+    pub fn set_airpods(&self, airpods: Arc<beautify_core::model::AirPodsSnapshot>) {
+        if *self.shared.state.read().airpods == *airpods {
+            return;
+        }
+        update(&self.shared, |state| {
+            state.airpods = airpods;
         });
     }
 
@@ -237,6 +301,53 @@ impl WidgetModule {
             return;
         }
         update(&self.shared, |state| state.lyric_width_preview = preview);
+    }
+
+    /// Post a transient notification into the Dynamic Island.
+    ///
+    /// Replaces any prior notice and restarts the auto-dismiss timer. Safe and
+    /// non-blocking from any thread (including Win32 message pumps / hotkey hooks).
+    pub fn show_notice(&self, title: &str, detail: &str) {
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        let trimmed_title = title.trim();
+        let trimmed_detail = detail.trim();
+        if trimmed_title.is_empty() && trimmed_detail.is_empty() {
+            return;
+        }
+        let display_title = if trimmed_title.is_empty() {
+            trimmed_detail
+        } else {
+            trimmed_title
+        };
+        let icon = crate::state::NoticeIconKind::classify(display_title);
+        update(&self.shared, |state| {
+            state.notice_seq = state.notice_seq.saturating_add(1);
+            let seq = state.notice_seq;
+            state.notice = Some(crate::state::IslandNotice {
+                seq,
+                title: display_title.to_string(),
+                detail: trimmed_detail.to_string(),
+                icon,
+                expires_at_ms: now_ms.saturating_add(crate::state::NOTICE_DURATION_MS),
+                paused_remaining_ms: None,
+            });
+        });
+    }
+
+    /// Clear any active Dynamic Island notice immediately.
+    pub fn clear_notice(&self) {
+        let changed = {
+            let mut state = self.shared.state.write();
+            state.notice.take().is_some()
+        };
+        if changed {
+            self.shared.invalidate();
+        }
+    }
+
+    /// True while the Dynamic Island window pump thread is alive and accepting messages.
+    pub fn is_island_running(&self) -> bool {
+        self.shared.island_hwnd.load(Ordering::Acquire) != 0
     }
 
     /// True if the widget window is currently hidden (e.g., foreground fullscreen).
@@ -275,6 +386,20 @@ impl WidgetModule {
                 }
                 Event::AgentChanged(snapshot) => {
                     update(&shared, |state| state.agents = Arc::clone(snapshot));
+                }
+                Event::AirPodsChanged(snapshot) => {
+                    let changed = {
+                        let mut state = shared.state.write();
+                        if *state.airpods == **snapshot {
+                            false
+                        } else {
+                            state.airpods = Arc::clone(snapshot);
+                            true
+                        }
+                    };
+                    if changed {
+                        shared.invalidate();
+                    }
                 }
                 Event::LyricsChanged(lyrics) => {
                     let changed = {
@@ -351,78 +476,104 @@ fn update(shared: &Arc<Shared>, f: impl FnOnce(&mut WidgetState)) {
     shared.invalidate();
 }
 
+impl WidgetModule {
+    fn want_widget(config: &Config) -> bool {
+        config.widget.enabled && config.any_widget_source()
+    }
+
+    fn want_island(config: &Config) -> bool {
+        config.island.enabled
+    }
+
+    fn stop_window(
+        slot: &Mutex<Option<std::thread::JoinHandle<()>>>,
+        hwnd_slot: &AtomicIsize,
+    ) {
+        let handle = slot.lock().take();
+        let raw = hwnd_slot.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    window::WM_APP_SHUTDOWN,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    fn sync_threads(&self, config: &Config) -> ModuleResult {
+        if Self::want_widget(config) {
+            let mut guard = self.thread.lock();
+            if guard.is_none() {
+                let shared = Arc::clone(&self.shared);
+                *guard = Some(
+                    std::thread::Builder::new()
+                        .name("wb-widget".into())
+                        .spawn(move || {
+                            if let Err(e) = window::run(shared) {
+                                tracing::error!("widget window exited: {e}");
+                            }
+                        })?,
+                );
+            }
+        } else {
+            Self::stop_window(&self.thread, &self.shared.hwnd);
+            *self.shared.rect.write() = None;
+        }
+
+        if Self::want_island(config) {
+            let mut guard = self.island_thread.lock();
+            if guard.is_none() {
+                let shared_island = Arc::clone(&self.shared);
+                *guard = Some(
+                    std::thread::Builder::new()
+                        .name("wb-island".into())
+                        .spawn(move || {
+                            if let Err(e) = island::run(shared_island) {
+                                tracing::error!("dynamic island window exited: {e}");
+                            }
+                        })?,
+                );
+            }
+        } else {
+            Self::stop_window(&self.island_thread, &self.shared.island_hwnd);
+        }
+        Ok(())
+    }
+}
+
 impl Module for WidgetModule {
     fn name(&self) -> &'static str {
         "widget"
     }
 
     fn is_enabled(&self, config: &Config) -> bool {
-        (config.widget.enabled && config.any_widget_source()) || config.island.enabled
+        Self::want_widget(config) || Self::want_island(config)
     }
 
     fn start(&self, ctx: ModuleContext) -> ModuleResult {
-        let mut guard = self.thread.lock();
-        if guard.is_some() {
-            return Ok(());
-        }
-        *self.shared.state.write() = WidgetState::new(ctx.config.get());
+        let cfg = ctx.config.get();
+        *self.shared.state.write() = WidgetState::new(cfg.clone());
         self.subscribe(&ctx.bus);
-
-        let shared = Arc::clone(&self.shared);
-        *guard = Some(
-            std::thread::Builder::new()
-                .name("wb-widget".into())
-                .spawn(move || {
-                    if let Err(e) = window::run(shared) {
-                        tracing::error!("widget window exited: {e}");
-                    }
-                })?,
-        );
-        let shared_island = Arc::clone(&self.shared);
-        *self.island_thread.lock() = Some(
-            std::thread::Builder::new()
-                .name("wb-island".into())
-                .spawn(move || {
-                    if let Err(e) = island::run(shared_island) {
-                        tracing::error!("dynamic island window exited: {e}");
-                    }
-                })?,
-        );
-        Ok(())
+        self.sync_threads(&cfg)
     }
 
     fn apply(&self, config: &Config) -> ModuleResult {
         update(&self.shared, |state| {
             state.config = Arc::new(config.clone());
         });
-        Ok(())
+        self.sync_threads(config)
     }
 
     fn stop(&self) -> ModuleResult {
-        let handle = self.thread.lock().take();
-        let island_handle = self.island_thread.lock().take();
-        for raw in [
-            self.shared.hwnd.load(Ordering::Acquire),
-            self.shared.island_hwnd.load(Ordering::Acquire),
-        ] {
-            if raw != 0 {
-                let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        window::WM_APP_SHUTDOWN,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                }
-            }
-        }
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        if let Some(ih) = island_handle {
-            let _ = ih.join();
-        }
+        Self::stop_window(&self.thread, &self.shared.hwnd);
+        Self::stop_window(&self.island_thread, &self.shared.island_hwnd);
         self.shared.subscriptions.lock().clear();
         *self.shared.rect.write() = None;
         Ok(())
@@ -446,6 +597,7 @@ mod tests {
             island_hwnd: AtomicIsize::new(0),
             rect: RwLock::new(None),
             hidden: AtomicBool::new(false),
+            external_window_events: AtomicBool::new(false),
             action: RwLock::new(None),
             position_provider: RwLock::new(None),
             subscriptions: Mutex::new(Vec::new()),

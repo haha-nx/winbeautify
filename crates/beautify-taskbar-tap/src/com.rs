@@ -475,7 +475,7 @@ pub unsafe extern "system" fn com_query_interface<T: ComObj>(
     iid: *const GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    if iid.is_null() || out.is_null() {
+    if this.is_null() || iid.is_null() || out.is_null() {
         return E_FAIL;
     }
     let requested = unsafe { &*iid };
@@ -582,61 +582,85 @@ unsafe extern "system" fn shim_qi_delegate(
     iid: *const GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    let shim = &*(this as *const WeakSourceShim);
-    match qi_from_raw(shim.owner.as_raw(), unsafe { &*iid }) {
-        Some(raw) => {
-            unsafe { *out = raw };
-            S_OK
+    guard(|| {
+        if this.is_null() || iid.is_null() || out.is_null() {
+            return E_FAIL;
         }
-        None => E_NOINTERFACE,
-    }
+        let shim = &*(this as *const WeakSourceShim);
+        match qi_from_raw(shim.owner.as_raw(), unsafe { &*iid }) {
+            Some(raw) => {
+                unsafe { *out = raw };
+                S_OK
+            }
+            None => E_NOINTERFACE,
+        }
+    })
 }
 
 unsafe extern "system" fn shim_add_ref(this: *mut core::ffi::c_void) -> u32 {
-    let shim = &*(this as *const WeakSourceShim);
-    shim.ref_count.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+    guard_value(1, || {
+        if this.is_null() {
+            return 0;
+        }
+        let shim = &*(this as *const WeakSourceShim);
+        shim.ref_count.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+    })
 }
 
 unsafe extern "system" fn weak_source_release(this: *mut core::ffi::c_void) -> u32 {
-    let shim = &*(this as *mut WeakSourceShim);
-    let left = shim
-        .ref_count
-        .fetch_sub(1, core::sync::atomic::Ordering::Release);
-    if left == 1 {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this as *mut WeakSourceShim) });
-    }
-    left
+    guard_value(1, || {
+        if this.is_null() {
+            return 0;
+        }
+        let left = {
+            let shim = &*(this as *const WeakSourceShim);
+            shim.ref_count
+                .fetch_sub(1, core::sync::atomic::Ordering::Release)
+        };
+        if left == 1 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            drop(unsafe { Box::from_raw(this as *mut WeakSourceShim) });
+        }
+        left
+    })
 }
 
 unsafe extern "system" fn weak_source_get_weak_reference(
     this: *mut core::ffi::c_void,
     out: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    let shim = &*(this as *const WeakSourceShim);
-    // The weak reference holds a strong reference to the owner; when the
-    // owner dies the owner pointer below dangles, but owner death also means
-    // no one can still be calling Resolve through us.
-    let owner = shim.owner.clone();
-    let weak = Box::new(WeakRefShim {
-        vtable: &WEAK_REF_VTABLE as *const WeakRefVtbl as *const core::ffi::c_void,
-        ref_count: AtomicU32::new(1),
-        owner,
-    });
-    unsafe { *out = Box::into_raw(weak) as *mut core::ffi::c_void };
-    S_OK
+    guard(|| {
+        if this.is_null() || out.is_null() {
+            return E_FAIL;
+        }
+        let shim = &*(this as *const WeakSourceShim);
+        let owner = shim.owner.clone();
+        let weak = Box::new(WeakRefShim {
+            vtable: &WEAK_REF_VTABLE as *const WeakRefVtbl as *const core::ffi::c_void,
+            ref_count: AtomicU32::new(1),
+            owner,
+        });
+        unsafe { *out = Box::into_raw(weak) as *mut core::ffi::c_void };
+        S_OK
+    })
 }
 
 unsafe extern "system" fn weak_ref_release(this: *mut core::ffi::c_void) -> u32 {
-    let shim = &*(this as *mut WeakRefShim);
-    let left = shim
-        .ref_count
-        .fetch_sub(1, core::sync::atomic::Ordering::Release);
-    if left == 1 {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this as *mut WeakRefShim) });
-    }
-    left
+    guard_value(1, || {
+        if this.is_null() {
+            return 0;
+        }
+        let left = {
+            let shim = &*(this as *const WeakRefShim);
+            shim.ref_count
+                .fetch_sub(1, core::sync::atomic::Ordering::Release)
+        };
+        if left == 1 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            drop(unsafe { Box::from_raw(this as *mut WeakRefShim) });
+        }
+        left
+    })
 }
 
 unsafe extern "system" fn weak_ref_resolve(
@@ -644,14 +668,19 @@ unsafe extern "system" fn weak_ref_resolve(
     riid: *const GUID,
     out: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    let shim = &*(this as *const WeakRefShim);
-    match qi_from_raw(shim.owner.as_raw(), unsafe { &*riid }) {
-        Some(raw) => {
-            unsafe { *out = raw };
-            S_OK
+    guard(|| {
+        if this.is_null() || riid.is_null() || out.is_null() {
+            return E_FAIL;
         }
-        None => E_NOINTERFACE,
-    }
+        let shim = &*(this as *const WeakRefShim);
+        match qi_from_raw(shim.owner.as_raw(), unsafe { &*riid }) {
+            Some(raw) => {
+                unsafe { *out = raw };
+                S_OK
+            }
+            None => E_NOINTERFACE,
+        }
+    })
 }
 
 #[repr(C)]
@@ -704,6 +733,9 @@ unsafe fn weak_source_shim_for<T: ComObj>(owner: &T) -> *mut core::ffi::c_void {
 }
 
 pub unsafe extern "system" fn com_add_ref<T: ComObj>(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     com_cell::<T>(this)
         .ref_count()
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
@@ -711,10 +743,14 @@ pub unsafe extern "system" fn com_add_ref<T: ComObj>(this: *mut core::ffi::c_voi
 }
 
 pub unsafe extern "system" fn com_release<T: ComObj>(this: *mut core::ffi::c_void) -> u32 {
-    let cell = com_cell::<T>(this);
-    let left = cell
-        .ref_count()
-        .fetch_sub(1, core::sync::atomic::Ordering::Release);
+    if this.is_null() {
+        return 0;
+    }
+    let left = {
+        let cell = com_cell::<T>(this);
+        cell.ref_count()
+            .fetch_sub(1, core::sync::atomic::Ordering::Release)
+    };
     if left == 1 {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         drop(unsafe { Box::from_raw(this as *mut T) });

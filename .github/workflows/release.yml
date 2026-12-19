@@ -104,7 +104,7 @@ jobs:
           "MAKENSIS=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Using NSIS: $nsis"
 
-      - name: Build installer & self-update zip via tools/make-release.ps1
+      - name: Build installer via tools/make-release.ps1
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/make-release.ps1
 
@@ -139,9 +139,7 @@ jobs:
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $assets = @(
             "target/release/dist/WinBeautify_${ver}_x64-setup.exe",
-            "target/release/dist/WinBeautify_${ver}_x64-setup.exe.sha256",
-            "target/release/dist/WinBeautify-v${ver}-x64.zip",
-            "target/release/dist/WinBeautify-v${ver}-x64.zip.sha256"
+            "target/release/dist/WinBeautify_${ver}_x64-setup.exe.sha256"
           )
           foreach ($asset in $assets) {
             if (-not (Test-Path $asset)) { throw "Missing release asset: $asset" }

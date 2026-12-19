@@ -358,12 +358,11 @@ impl Module for MediaModule {
         }
 
         let shared = Arc::clone(&self.shared);
+        let stop_check = Arc::clone(&self.shared);
         let wake_for_thread = wake.clone();
-        let resolver = LyricsResolver::new(
-            paths::lyrics_dir(),
-            cfg.media.lyric_provider,
-            cfg.media.online_api.clone(),
-        );
+        let lyrics_dir = paths::lyrics_dir();
+        let provider = cfg.media.lyric_provider;
+        let online_api = cfg.media.online_api.clone();
         {
             let shared_fetch = Arc::clone(&self.shared);
             *self.fetch_thread.lock() = std::thread::Builder::new()
@@ -371,15 +370,21 @@ impl Module for MediaModule {
                 .spawn(move || run_lyrics_fetch_thread(shared_fetch))
                 .ok();
         }
-        *thread_guard = Some(
-            std::thread::Builder::new()
-                .name("wb-media".into())
-                .spawn(move || {
-                    if let Err(e) = run_media_thread(shared, wake_for_thread, resolver) {
-                        tracing::error!("media thread exited: {e}");
-                    }
-                })?,
-        );
+        *thread_guard = Some(beautify_core::module::spawn_supervised(
+            "wb-media",
+            move || stop_check.stop.load(Ordering::Acquire),
+            Some(ctx.bus.clone()),
+            Default::default(),
+            move || {
+                let resolver =
+                    LyricsResolver::new(lyrics_dir.clone(), provider, online_api.clone());
+                if let Err(e) =
+                    run_media_thread(Arc::clone(&shared), wake_for_thread.clone(), resolver)
+                {
+                    tracing::error!("media thread exited: {e}");
+                }
+            },
+        )?);
         Ok(())
     }
 
@@ -473,9 +478,15 @@ fn run_media_thread(
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     // MTA, not STA: WinRT delivers completion callbacks on RPC threads, and an
     // STA would need this thread to pump messages for `join()` to ever return.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
 
     let mut session = GsmtcSession::new().ok();
     if session.is_none() {
@@ -483,6 +494,7 @@ fn run_media_thread(
     }
     let mut last_refresh = std::time::Instant::now() - std::time::Duration::from_secs(60);
     let demo_clock = std::time::Instant::now();
+    let mut demo_seek_offset_ms: i64 = 0;
 
     while !shared.stop.load(Ordering::Acquire) {
         let options = shared.options.read().clone();
@@ -490,16 +502,26 @@ fn run_media_thread(
         // --- transport commands ------------------------------------------
         let commands: Vec<Command> = std::mem::take(&mut *shared.commands.lock());
         if !commands.is_empty() {
-            if session.is_none() {
-                session = GsmtcSession::new().ok();
-            }
-            if let Some(s) = session.as_mut() {
+            if options.demo_mode {
                 for command in commands {
-                    s.control(command);
+                    if let Command::Seek(pos_ms) = command {
+                        let base = demo_clock.elapsed().as_millis() as i64;
+                        let target = session::clamp_seek_ms(pos_ms, DEMO_LOOP_MS);
+                        demo_seek_offset_ms = target - base;
+                    }
                 }
-                s.refresh(ARTWORK_BUDGET);
-                shared.set_snapshot(s.snapshot().clone());
-                update_spectrum_target(&shared, Some(s), options.demo_mode);
+            } else {
+                if session.is_none() {
+                    session = GsmtcSession::new().ok();
+                }
+                if let Some(s) = session.as_mut() {
+                    for command in commands {
+                        s.control(command);
+                    }
+                    s.refresh(ARTWORK_BUDGET);
+                    shared.set_snapshot(s.snapshot().clone());
+                    update_spectrum_target(&shared, Some(s), options.demo_mode);
+                }
             }
             last_refresh = std::time::Instant::now();
         }
@@ -515,7 +537,8 @@ fn run_media_thread(
         // --- demo mode short-circuits the real session ---------------------
         if options.demo_mode {
             shared.spectrum_target.set_target(None);
-            let snapshot = demo_snapshot(demo_clock.elapsed().as_millis() as i64);
+            let elapsed = (demo_clock.elapsed().as_millis() as i64 + demo_seek_offset_ms).max(0);
+            let snapshot = demo_snapshot(elapsed);
             let lyrics = demo_lyrics();
             let index = lyrics.index_at(snapshot.position_ms + options.lyric_offset_ms as i64);
             shared.set_snapshot(snapshot);
@@ -554,7 +577,6 @@ fn run_media_thread(
 
     drop(session);
     shared.spectrum_target.set_target(None);
-    unsafe { CoUninitialize() };
     Ok(())
 }
 
@@ -750,10 +772,10 @@ fn advance_cursor(
 const DEMO_TRACK: &str = "夜航西飞";
 const DEMO_ARTIST: &str = "WinBeautify";
 const DEMO_ALBUM: &str = "Preview";
+const DEMO_LOOP_MS: i64 = 48_000;
 
 fn demo_snapshot(elapsed_ms: i64) -> MediaSnapshot {
-    const LOOP_MS: i64 = 48_000;
-    let position = elapsed_ms % LOOP_MS;
+    let position = elapsed_ms.rem_euclid(DEMO_LOOP_MS);
     MediaSnapshot {
         has_session: true,
         title: DEMO_TRACK.to_string(),
@@ -762,11 +784,12 @@ fn demo_snapshot(elapsed_ms: i64) -> MediaSnapshot {
         source_app: "WinBeautify.Preview".to_string(),
         status: PlaybackStatus::Playing,
         position_ms: position,
-        duration_ms: LOOP_MS,
+        duration_ms: DEMO_LOOP_MS,
         can_play: true,
         can_pause: true,
         can_skip_next: true,
         can_skip_previous: true,
+        can_seek: true,
         artwork: None,
     }
 }

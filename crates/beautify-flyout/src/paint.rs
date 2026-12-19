@@ -6,15 +6,18 @@
 
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Layer,
-    ID2D1SolidColorBrush, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_TEXT_ALIGNMENT_CENTER,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
@@ -25,8 +28,10 @@ use beautify_ui::canvas::{Canvas, TextEngine};
 use beautify_ui::theme::Rgba;
 use beautify_ui::Rect;
 
-use crate::layout::{FooterAction, Metrics, Row, RowTarget, Scene, Segment, LINE_SPACING};
-use crate::{ClipKind, ClipRow, Tab, TodoRow};
+use crate::layout::{
+    AirPodsControl, FooterAction, Metrics, Row, RowTarget, Scene, Segment, LINE_SPACING,
+};
+use crate::{AirPodsModel, AirPodsView, ClipKind, ClipRow, Tab, TodoRow};
 
 const LABEL_WEIGHT: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_NORMAL;
 const TITLE_WEIGHT: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_SEMI_BOLD;
@@ -67,6 +72,8 @@ pub struct Interaction {
     pub hover_checkbox: Option<usize>,
     /// The pointer is over the scrollbar thumb.
     pub hover_scrollbar: bool,
+    /// Hovering an AirPods panel button or toggle.
+    pub hover_airpods: Option<AirPodsControl>,
     /// The scrollbar thumb is being dragged.
     pub scrollbar_pressed: bool,
     /// The field has focus and is being typed into.
@@ -156,7 +163,6 @@ pub struct Painter {
     wic: IWICImagingFactory,
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
-    layer: Option<ID2D1Layer>,
     pub text: TextEngine,
     /// Decoded thumbnails `(path, target_w, target_h, bitmap)`, oldest first.
     thumbnails: Vec<(String, u32, u32, ID2D1Bitmap)>,
@@ -171,7 +177,6 @@ impl Painter {
             wic: beautify_ui::images::create_wic_factory()?,
             target: None,
             brush: None,
-            layer: None,
             text: TextEngine::new()?,
             thumbnails: Vec::new(),
         })
@@ -189,6 +194,14 @@ impl Painter {
         }
 
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
+            // Software WARP reuses the runtime already loaded by widget/island
+            // and keeps GPU vendor D3D11 drivers out of the tray process while
+            // preserving premultiplied alpha for the DWM transient backdrop.
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
             // The layout is already in physical pixels.
             dpiX: 96.0,
             dpiY: 96.0,
@@ -206,7 +219,6 @@ impl Painter {
         let brush = unsafe { target.CreateSolidColorBrush(&Rgba::TRANSPARENT.to_d2d(), None)? };
         self.target = Some(target);
         self.brush = Some(brush);
-        self.layer = None;
         // A bitmap belongs to the device that made it.
         self.thumbnails.clear();
         Ok(())
@@ -215,7 +227,6 @@ impl Painter {
     pub fn detach(&mut self) {
         self.target = None;
         self.brush = None;
-        self.layer = None;
         self.thumbnails.clear();
     }
 
@@ -229,6 +240,7 @@ impl Painter {
         scene: &Scene,
         clips: &[ClipRow],
         todos: &[TodoRow],
+        airpods: Option<&AirPodsView>,
         metrics: &Metrics,
         palette: &Palette,
         interaction: &Interaction,
@@ -248,6 +260,7 @@ impl Painter {
             scene,
             clips,
             todos,
+            airpods,
             metrics,
             palette,
             interaction,
@@ -267,6 +280,7 @@ impl Painter {
         scene: &Scene,
         clips: &[ClipRow],
         todos: &[TodoRow],
+        airpods: Option<&AirPodsView>,
         metrics: &Metrics,
         palette: &Palette,
         interaction: &Interaction,
@@ -278,6 +292,27 @@ impl Painter {
         canvas.fill_rect(scene.header, palette.header);
 
         self.draw_header(canvas, scene, metrics, palette, interaction)?;
+        if scene.tab == Tab::AirPods {
+            if let (Some(ap_layout), Some(view)) = (scene.airpods.as_ref(), airpods) {
+                canvas.clipped(scene.list, || {
+                    self.draw_airpods_page(
+                        canvas,
+                        scene,
+                        ap_layout,
+                        view,
+                        metrics,
+                        palette,
+                        interaction,
+                    )
+                })?;
+                self.draw_footer(canvas, scene, metrics, palette, interaction, stats);
+                self.draw_airpods_footer_button(canvas, ap_layout, metrics, palette, interaction)?;
+            } else {
+                self.draw_footer(canvas, scene, metrics, palette, interaction, stats);
+            }
+            self.draw_scrollbar(canvas, scene, metrics, palette, interaction);
+            return Ok(());
+        }
         self.draw_field(canvas, scene, metrics, palette, interaction, placeholder);
         self.draw_segments(canvas, scene, metrics, palette, interaction)?;
 
@@ -782,6 +817,7 @@ impl Painter {
             // The task tab's state is in its two pages; the footer holds the
             // button that clears the finished ones.
             Tab::Todo => String::new(),
+            Tab::AirPods => "BLE 实时监测".to_string(),
         };
         self.text_in(
             canvas,
@@ -1044,6 +1080,280 @@ impl Painter {
         canvas.text(text, format, rect, colour, offset);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_airpods_page(
+        &self,
+        canvas: &Canvas<'_>,
+        _scene: &Scene,
+        ap: &crate::layout::AirPodsPanelLayout,
+        view: &AirPodsView,
+        metrics: &Metrics,
+        palette: &Palette,
+        interaction: &Interaction,
+    ) -> Result<()> {
+        let snap = &view.snapshot;
+        let card_r = metrics.px(10.0);
+        let pad = metrics.px(12.0);
+        let title_fmt = self.text.format_aligned(
+            metrics.px(14.0),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let sub_fmt = self.text.format_aligned(
+            metrics.px(11.5),
+            LABEL_WEIGHT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let btn_fmt = self.text.format_aligned(
+            metrics.px(12.0),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let metric_val_fmt = self.text.format_aligned(
+            metrics.px(16.0),
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+
+        // 1. Device Status Card
+        canvas.fill_rounded(ap.status_card, card_r, palette.control);
+        canvas.stroke_rounded(ap.status_card, card_r, palette.control_border, 1.0);
+        let icon_box = Rect::new(
+            ap.status_card.left + pad,
+            ap.status_card.top + metrics.px(9.0),
+            ap.status_card.left + pad + metrics.px(28.0),
+            ap.status_card.top + metrics.px(37.0),
+        );
+        let icon_color = if snap.any_charging() {
+            rgba(0x2E, 0xCC, 0x71, 1.0)
+        } else if snap.connected {
+            palette.accent
+        } else {
+            palette.text_dim
+        };
+        draw_flyout_airpods_icon(canvas, icon_box, icon_color, snap.model);
+
+        let name = if snap.is_active() || snap.paired {
+            snap.display_name().to_string()
+        } else {
+            "未检测到耳机".to_string()
+        };
+        let status_line = {
+            if snap.connecting {
+                "正在连接蓝牙音频…".to_string()
+            } else if snap.connected && snap.is_default_audio {
+                format!("{} · 已连接 · 当前默认音频输出", snap.model.short_name())
+            } else if snap.connected {
+                format!("{} · 蓝牙已连接", snap.model.short_name())
+            } else if snap.ble_visible && snap.paired {
+                format!("{} · 已配对 · 在附近打开", snap.model.short_name())
+            } else if snap.ble_visible {
+                format!("{} · 在附近打开（尚未配对）", snap.model.short_name())
+            } else if snap.paired {
+                format!("{} · 已配对（未连接）", snap.model.short_name())
+            } else {
+                "请打开耳机盒靠近电脑或先在系统蓝牙中配对".to_string()
+            }
+        };
+        let info_l = icon_box.right + metrics.px(10.0);
+        let info_r = ap.status_card.right - pad;
+        let name_r = Rect::new(
+            info_l,
+            ap.status_card.top + metrics.px(7.0),
+            info_r,
+            ap.status_card.top + metrics.px(25.0),
+        );
+        let sub_r = Rect::new(
+            info_l,
+            name_r.bottom,
+            info_r,
+            name_r.bottom + metrics.px(15.0),
+        );
+        self.text_in(canvas, name_r, &name, &title_fmt, palette.text);
+        self.text_in(canvas, sub_r, &status_line, &sub_fmt, palette.text_dim);
+
+        let conn_hover = interaction.hover_airpods == Some(AirPodsControl::ConnectOrDisconnect);
+        let conn_bg = if snap.connecting {
+            palette.accent.with_alpha(0.55)
+        } else if snap.connected {
+            palette.danger.with_alpha(if conn_hover { 0.22 } else { 0.12 })
+        } else {
+            palette.accent.with_alpha(if conn_hover { 0.96 } else { 0.86 })
+        };
+        let conn_fg = if snap.connected { palette.danger } else { palette.on_accent };
+        let conn_label = if snap.connecting {
+            "连接中…"
+        } else if snap.connected {
+            "断开连接"
+        } else if snap.paired {
+            "连接耳机"
+        } else {
+            "去系统配对"
+        };
+        canvas.fill_rounded(ap.connect_btn, metrics.px(6.0), conn_bg);
+        self.text_in(canvas, ap.connect_btn, conn_label, &btn_fmt, conn_fg);
+
+        let audio_hover = interaction.hover_airpods == Some(AirPodsControl::SwitchAudio);
+        let audio_bg = if snap.is_default_audio {
+            rgba(0x2E, 0xCC, 0x71, if audio_hover { 0.28 } else { 0.18 })
+        } else if audio_hover {
+            palette.hover
+        } else {
+            palette.control
+        };
+        let audio_fg = if snap.is_default_audio {
+            rgba(0x2E, 0xCC, 0x71, 1.0)
+        } else if snap.audio_endpoint_id.is_some() {
+            palette.text
+        } else {
+            palette.text_faint
+        };
+        let audio_label = if snap.is_default_audio {
+            "✓ 当前输出"
+        } else if snap.audio_endpoint_id.is_some() {
+            "切至此音频"
+        } else {
+            "等待音频就绪"
+        };
+        canvas.fill_rounded(ap.audio_btn, metrics.px(6.0), audio_bg);
+        if !snap.is_default_audio {
+            canvas.stroke_rounded(ap.audio_btn, metrics.px(6.0), palette.control_border, 1.0);
+        }
+        self.text_in(canvas, ap.audio_btn, audio_label, &btn_fmt, audio_fg);
+
+        // 2. Battery Meters Row
+        let labels = if snap.model.is_over_ear() {
+            [snap.model.short_name(), "", ""]
+        } else {
+            ["左耳", "右耳", "充电盒"]
+        };
+        let pods = [snap.left, snap.right, snap.case];
+        for i in 0..3 {
+            let Some(cell) = ap.meters[i] else {
+                continue;
+            };
+            canvas.fill_rounded(cell, card_r, palette.control);
+            canvas.stroke_rounded(cell, card_r, palette.control_border, 1.0);
+            let pod = pods[i];
+            let lbl_r = Rect::new(
+                cell.left + metrics.px(10.0),
+                cell.top + metrics.px(5.0),
+                cell.right - metrics.px(10.0),
+                cell.top + metrics.px(20.0),
+            );
+            let val_r = Rect::new(
+                cell.left + metrics.px(10.0),
+                lbl_r.bottom + metrics.px(1.0),
+                cell.right - metrics.px(10.0),
+                cell.bottom - metrics.px(12.0),
+            );
+            self.text_in(canvas, lbl_r, labels[i], &sub_fmt, palette.text_dim);
+
+            let val_color = if pod.charging {
+                rgba(0x2E, 0xCC, 0x71, 1.0)
+            } else if pod.battery.is_some_and(|p| p <= 20) {
+                palette.danger
+            } else {
+                palette.text
+            };
+            let val_str = pod
+                .battery
+                .map(|p| if pod.charging { format!("{p}% ⚡") } else { format!("{p}%") })
+                .unwrap_or_else(|| "--".to_string());
+            self.text_in(canvas, val_r, &val_str, &metric_val_fmt, val_color);
+
+            let bar_track = Rect::new(
+                cell.left + metrics.px(10.0),
+                cell.bottom - metrics.px(9.0),
+                cell.right - metrics.px(10.0),
+                cell.bottom - metrics.px(4.0),
+            );
+            canvas.fill_rounded(
+                bar_track,
+                bar_track.height() * 0.5,
+                palette.text.with_alpha(0.12),
+            );
+            if let Some(pct) = pod.battery {
+                let fw = (bar_track.width() * (pct.min(100) as f32 / 100.0)).max(bar_track.height());
+                let fill = Rect::new(
+                    bar_track.left,
+                    bar_track.top,
+                    (bar_track.left + fw).min(bar_track.right),
+                    bar_track.bottom,
+                );
+                canvas.fill_rounded(fill, bar_track.height() * 0.5, val_color);
+            }
+        }
+
+        // 3. Quick Toggles Card
+        canvas.fill_rounded(ap.toggles_card, card_r, palette.control);
+        canvas.stroke_rounded(ap.toggles_card, card_r, palette.control_border, 1.0);
+        let toggle_values = [view.lid_open_popup, view.auto_switch_audio];
+        for (idx, (kind, label, row_rect, sw_rect)) in ap.toggle_rows.into_iter().enumerate() {
+            let on = toggle_values[idx];
+            let hovered = interaction.hover_airpods == Some(AirPodsControl::Toggle(kind));
+            if hovered {
+                canvas.fill_rounded(row_rect, metrics.px(6.0), palette.hover);
+            }
+            let lbl_rect = Rect::new(
+                row_rect.left + metrics.px(4.0),
+                row_rect.top,
+                sw_rect.left - metrics.px(8.0),
+                row_rect.bottom,
+            );
+            self.text_in(canvas, lbl_rect, label, &sub_fmt, palette.text);
+            let sw_r = sw_rect.height() * 0.5;
+            let track_fill = if on {
+                palette.accent
+            } else {
+                palette.text.with_alpha(0.18)
+            };
+            canvas.fill_rounded(sw_rect, sw_r, track_fill);
+            let knob_d = sw_rect.height() - metrics.px(4.0);
+            let kx = if on {
+                sw_rect.right - metrics.px(2.0) - knob_d
+            } else {
+                sw_rect.left + metrics.px(2.0)
+            };
+            let knob = Rect::new(
+                kx,
+                sw_rect.center_y() - knob_d * 0.5,
+                kx + knob_d,
+                sw_rect.center_y() + knob_d * 0.5,
+            );
+            canvas.fill_rounded(
+                knob,
+                knob_d * 0.5,
+                if on { palette.on_accent } else { palette.panel.with_alpha(0.95) },
+            );
+        }
+
+        Ok(())
+    }
+
+    fn draw_airpods_footer_button(
+        &self,
+        canvas: &Canvas<'_>,
+        ap: &crate::layout::AirPodsPanelLayout,
+        metrics: &Metrics,
+        palette: &Palette,
+        interaction: &Interaction,
+    ) -> Result<()> {
+        let btn_fmt = self.text.format_aligned(
+            metrics.meta_size(),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let s_hover = interaction.hover_airpods == Some(AirPodsControl::OpenSettings);
+        canvas.fill_rounded(
+            ap.settings_btn,
+            metrics.px(5.0),
+            palette.accent.with_alpha(if s_hover { 0.22 } else { 0.12 }),
+        );
+        self.text_in(canvas, ap.settings_btn, "耳机设置", &btn_fmt, palette.accent);
+        Ok(())
+    }
+
     /// The downsampled thumbnail for a stored image, loading it on first use.
     fn thumbnail(&mut self, path: &str, max_w: u32, max_h: u32) -> Option<ID2D1Bitmap> {
         if path.is_empty() {
@@ -1074,21 +1384,10 @@ impl Painter {
         canvas: &Canvas<'_>,
         bitmap: &ID2D1Bitmap,
         rect: Rect,
-        bounds: Rect,
+        _bounds: Rect,
         radius: f32,
     ) -> Result<()> {
-        if self.layer.is_none() {
-            // Layers are created by the render target, not the factory.
-            let target = self
-                .target
-                .clone()
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-            self.layer = Some(unsafe { target.CreateLayer(None) }?);
-        }
-        let Some(layer) = self.layer.clone() else {
-            return Ok(());
-        };
-        canvas.image_rounded(&self.factory, &layer, bitmap, rect, radius, bounds)
+        canvas.fill_image_rounded(bitmap, rect, radius)
     }
 }
 
@@ -1247,6 +1546,47 @@ const PIN_HOLE: [(f32, f32); 38] = [
     (0.4102, 0.099),
 ];
 
+fn draw_flyout_airpods_icon(canvas: &Canvas<'_>, bounds: Rect, color: Rgba, model: AirPodsModel) {
+    let side = bounds.width().min(bounds.height()) * 0.88;
+    let cx = bounds.center_x();
+    let cy = bounds.center_y();
+    if model.is_over_ear() {
+        let arch = Rect::new(
+            cx - side * 0.36,
+            cy - side * 0.40,
+            cx + side * 0.36,
+            cy + side * 0.16,
+        );
+        canvas.stroke_rounded(arch, side * 0.34, color, (side * 0.12).max(1.4));
+        let cw = side * 0.22;
+        let ch = side * 0.42;
+        canvas.fill_rounded(
+            Rect::new(cx - side * 0.44, cy - side * 0.04, cx - side * 0.44 + cw, cy - side * 0.04 + ch),
+            cw * 0.46,
+            color,
+        );
+        canvas.fill_rounded(
+            Rect::new(cx + side * 0.44 - cw, cy - side * 0.04, cx + side * 0.44, cy - side * 0.04 + ch),
+            cw * 0.46,
+            color,
+        );
+    } else {
+        let hw = side * 0.34;
+        let hh = side * 0.31;
+        let sw = (side * 0.14).max(1.6);
+        let sh = side * 0.46;
+        let gap = side * 0.08;
+        let lh = Rect::new(cx - gap * 0.5 - hw, cy - side * 0.35, cx - gap * 0.5, cy - side * 0.35 + hh);
+        let ls = Rect::new(lh.right - sw, lh.top + hh * 0.5, lh.right, (lh.top + hh * 0.5 + sh).min(cy + side * 0.44));
+        let rh = Rect::new(cx + gap * 0.5, cy - side * 0.35, cx + gap * 0.5 + hw, cy - side * 0.35 + hh);
+        let rs = Rect::new(rh.left, rh.top + hh * 0.5, rh.left + sw, (rh.top + hh * 0.5 + sh).min(cy + side * 0.44));
+        canvas.fill_rounded(lh, hh * 0.46, color);
+        canvas.fill_rounded(ls, sw * 0.48, color);
+        canvas.fill_rounded(rh, hh * 0.46, color);
+        canvas.fill_rounded(rs, sw * 0.48, color);
+    }
+}
+
 /// The four corners of a thin bar through `centre`, tilted by `tilt`.
 fn bar_points(centre: (f32, f32), arm: f32, thickness: f32, tilt: f32) -> [(f32, f32); 4] {
     let half = thickness * 0.5;
@@ -1399,5 +1739,50 @@ mod tests {
         assert_eq!(fit_thumbnail_size(100, 50, 160, 90), (100, 50));
         assert_eq!(fit_thumbnail_size(400, 800, 160, 90), (45, 90));
         assert_eq!(fit_thumbnail_size(0, 100, 160, 90), (0, 0));
+    }
+
+    #[test]
+    fn software_hwnd_render_target_attaches_without_loading_gpu_driver() {
+        use windows::core::w;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("wb-test-flyout"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden test hwnd");
+
+            let mut painter = Painter::new().expect("painter init");
+            painter
+                .attach(hwnd, 320, 240)
+                .expect("software premultiplied HwndRenderTarget must attach");
+            painter.detach();
+            let _ = DestroyWindow(hwnd);
+
+            assert!(
+                GetModuleHandleW(w!("nvwgf2umx.dll")).is_err(),
+                "software HwndRenderTarget should not load NVIDIA D3D11 driver"
+            );
+            assert!(
+                GetModuleHandleW(w!("nvgpucomp64.dll")).is_err(),
+                "software HwndRenderTarget should not load NVIDIA shader compiler"
+            );
+        }
     }
 }

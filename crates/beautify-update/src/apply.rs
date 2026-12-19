@@ -26,7 +26,10 @@ pub const EXE_FILE_NAME: &str = "winbeautify.exe";
 
 /// Every file that a valid payload contains. Used by the release script and
 /// by [`cleanup_old_files`]'s callers to name the `.old` leftovers precisely.
-pub const PAYLOAD_FILES: &[&str] = &[EXE_FILE_NAME, "beautify_taskbar_tap.dll"];
+pub const PAYLOAD_FILES: &[&str] = &[
+    EXE_FILE_NAME,
+    "beautify_taskbar_tap.dll",
+];
 
 /// Does `payload` contain the files an apply needs? Call this *before* any
 /// file on the install side is touched: a half-valid payload must be rejected

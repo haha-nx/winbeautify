@@ -1,32 +1,21 @@
-//! Downloading, verifying and unpacking an update payload.
+//! Downloading and verifying the NSIS installer update payload.
 //!
-//! [`stage`] turns a [`Release`] into a ready-to-apply payload directory:
+//! [`stage`] turns a [`Release`] into a verified installer executable:
 //!
 //! ```text
-//! <staging_root>/0.2.1/
-//! ├── update.zip           the downloaded release zip
-//! ├── update.zip.sha256    the sidecar it is verified against
-//! └── payload/             the unpacked files, ready to copy over the install
+//! <staging_root>/0.3.3/
+//! ├── setup.exe           the downloaded NSIS installer
+//! └── setup.exe.sha256    the sidecar it is verified against
 //! ```
 //!
 //! # Why the hash is checked
 //!
 //! The download rides plain HTTPS to GitHub, which authenticates the
 //! transport but not the artifact. The `.sha256` sidecar — produced by the
-//! same release script as the zip — is fetched over a *separate request*, so
-//! a truncated or corrupted zip is caught by a mismatch rather than by the
-//! installer half-applying it. This is integrity, not signing: it defends
-//! against bad downloads, not against a compromised release feed. If that
-//! ever matters, the sidecar is the place to hang a signature off.
-//!
-//! # Why extraction is `tar.exe`
-//!
-//! Windows ships bsdtar in System32 (10 1803+, and this app targets 22H2+),
-//! and it unpacks zip archives natively. That is zero extraction code and
-//! zero extraction dependencies; bsdtar also refuses `..` components and
-//! absolute paths unless asked for them (we never ask), which is the
-//! zip-slip story. A dedicated `zip` crate would be several dependencies and
-//! a fourth place to get entry-name handling wrong.
+//! same release script as the installer — is fetched over a *separate request*,
+//! so a truncated or corrupted download is caught before anything is executed.
+//! This is integrity, not signing: it defends against bad downloads, not
+//! against a compromised release feed.
 
 use std::fs::File;
 use std::io::Read;
@@ -36,35 +25,48 @@ use sha2::{Digest, Sha256};
 
 use crate::release::Release;
 
-/// Download the release zip and its `.sha256` sidecar, verify the hash, and
-/// unpack the zip into a `payload/` directory. Returns that directory.
+/// Download the release NSIS installer and its `.sha256` sidecar, verify the
+/// hash and PE header magic, and return the path to `setup.exe`.
 ///
 /// Old staging for *other* versions is swept here too: an abandoned
-/// `0.1.9/` directory from an update that never got applied would otherwise
+/// `0.1.9/` directory from an update that never completed would otherwise
 /// sit in the user's `%LOCALAPPDATA%` forever.
 pub fn stage(release: &Release, staging_root: &Path) -> Result<PathBuf, String> {
     let dir = staging_root.join(&release.version);
     // A previous attempt at this same version may have left a half-written
-    // zip or a half-unpacked payload; the cleanest recovery is a fresh dir.
+    // installer; the cleanest recovery is a fresh directory.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新暂存目录: {e}"))?;
 
     sweep_other_versions(staging_root, &release.version);
 
-    let zip_path = dir.join("update.zip");
-    download(&release.zip_url, &zip_path)?;
+    let setup_path = dir.join("setup.exe");
+    download(&release.setup_url, &setup_path)?;
 
-    let sidecar_path = dir.join("update.zip.sha256");
+    let sidecar_path = dir.join("setup.exe.sha256");
     download(&release.sha256_url, &sidecar_path)?;
 
-    verify_hash(&zip_path, &sidecar_path)?;
+    verify_hash(&setup_path, &sidecar_path)?;
+    verify_pe_header(&setup_path)?;
+    tracing::info!(installer = %setup_path.display(), "update installer staged");
 
-    let payload = dir.join("payload");
-    std::fs::create_dir_all(&payload).map_err(|e| format!("无法创建 payload 目录: {e}"))?;
-    extract_zip(&zip_path, &payload)?;
-    tracing::info!(payload = %payload.display(), "update payload staged");
+    Ok(setup_path)
+}
 
-    Ok(payload)
+/// Remove all completed version staging directories under `staging_root`.
+/// Called on startup once an installer has finished launching the new binary.
+pub fn sweep_staging(staging_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(staging_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if crate::version::parse_version(name).is_none() {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
 }
 
 /// Fetch `url` into `dest` (streamed — the release zip is tens of megabytes
@@ -88,7 +90,20 @@ fn verify_hash(zip: &Path, sidecar: &Path) -> Result<(), String> {
             "更新包校验失败（下载不完整或被篡改）：期望 {expected}，实际 {actual}"
         ));
     }
-    tracing::info!(zip = %zip.display(), "update zip hash verified");
+    tracing::info!(installer = %zip.display(), "update installer hash verified");
+    Ok(())
+}
+
+/// Basic sanity check ensuring the downloaded artifact starts with the PE `MZ`
+/// magic before spawning it.
+fn verify_pe_header(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("无法打开安装包 {}: {e}", path.display()))?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic)
+        .map_err(|_| "下载的安装包文件不完整".to_string())?;
+    if &magic != b"MZ" {
+        return Err("下载的安装包格式无效（非 Windows 可执行程序）".to_string());
+    }
     Ok(())
 }
 
@@ -114,34 +129,6 @@ pub fn sha256_hex(path: &Path) -> Result<String, String> {
     }
     let digest = hasher.finalize();
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Unpack the zip with the system's bsdtar. Fails loudly on a non-zero exit:
-/// a silently half-extracted payload would fail later, further from the cause.
-///
-/// `tar.exe` is resolved from the Windows directory rather than `PATH`: the
-/// app can inherit a developer's PATH (where a GNU tar that cannot read zip
-/// may shadow the system one), and this one location is fixed on every
-/// Windows 10 1803+ install.
-fn extract_zip(zip: &Path, into: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-    let tar = Path::new(&windir).join("System32").join("tar.exe");
-    let output = std::process::Command::new(&tar)
-        .arg("-xf")
-        .arg(zip)
-        .arg("-C")
-        .arg(into)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("无法运行 tar.exe 解压更新包: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("; ");
-        return Err(format!("解压更新包失败: {tail}"));
-    }
-    Ok(())
 }
 
 /// Remove staging directories left behind by versions that never got applied.
@@ -214,6 +201,23 @@ mod tests {
         assert!(!root.join("0.2.0").exists(), "older staging must be swept");
         assert!(root.join("not-a-version").exists(), "non-version dirs are not ours to delete");
         assert!(root.join("0.3.0").exists(), "the version being staged must survive");
+        sweep_staging(&root);
+        assert!(!root.join("0.3.0").exists(), "completed staging must be swept");
+        assert!(root.join("not-a-version").exists(), "non-version dirs must stay");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pe_header_check_accepts_mz_and_rejects_html() {
+        let dir = std::env::temp_dir().join(format!("wb-pe-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.exe");
+        let bad = dir.join("bad.exe");
+        std::fs::write(&good, b"MZ\x90\x00").unwrap();
+        std::fs::write(&bad, b"<!DOCTYPE html>").unwrap();
+        assert!(verify_pe_header(&good).is_ok());
+        assert!(verify_pe_header(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

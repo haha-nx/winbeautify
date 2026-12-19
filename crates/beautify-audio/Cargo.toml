@@ -10,12 +10,13 @@ license.workspace = true
 beautify-core.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
-windows-core = "0.62"
+windows-core.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Media_Audio",
     "Win32_System_Com",

@@ -54,30 +54,22 @@ if ([string]::IsNullOrWhiteSpace($body)) {
 }
 
 $setupName = "WinBeautify_${ver}_x64-setup.exe"
-$zipName = "WinBeautify-v${ver}-x64.zip"
 
 $notes = @"
 $body
 
 ## 下载说明
 
-- **首次安装 / 覆盖安装**：下载 ``$setupName``
-- **应用内自更新**：用于软件自动检测/单次重启更新（``$zipName`` + ``.sha256``）
+- **安装 / 覆盖升级 / 应用内自更新**：下载 ``$setupName``（含 ``.sha256`` 校验文件）
 "@
 
 if ($DistDir -and (Test-Path $DistDir)) {
-    $checksumLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($asset in @($setupName, $zipName)) {
-        $shaFile = Join-Path $DistDir "$asset.sha256"
-        if (Test-Path $shaFile) {
-            $raw = ([System.IO.File]::ReadAllText((Resolve-Path $shaFile).Path, $utf8NoBom)).Trim()
-            if ($raw) {
-                $checksumLines.Add($raw)
-            }
+    $shaFile = Join-Path $DistDir "$setupName.sha256"
+    if (Test-Path $shaFile) {
+        $raw = ([System.IO.File]::ReadAllText((Resolve-Path $shaFile).Path, $utf8NoBom)).Trim()
+        if ($raw) {
+            $notes += "`n`n## 校验信息 (SHA-256)`n`n``````text`n$raw`n``````"
         }
-    }
-    if ($checksumLines.Count -gt 0) {
-        $notes += "`n`n## 校验信息 (SHA-256)`n`n``````text`n$($checksumLines -join "`n")`n``````"
     }
 }
 

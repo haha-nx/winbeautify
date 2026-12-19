@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use beautify_flyout::{ClipFilter, ClipKind, ClipRow, Host, Panel, Tab, TodoRow};
+use beautify_flyout::{
+    AirPodsToggle, AirPodsView, ClipFilter, ClipKind, ClipRow, Host, Panel, Tab, TodoRow,
+};
 use beautify_todo::{TaskFilter, TaskPatch};
 use parking_lot::Mutex;
 use crate::host::AppContext;
@@ -31,10 +33,11 @@ pub fn is_tab_enabled(
         && match tab {
             beautify_core::model::FlyoutTab::Todo => config.todo.enabled,
             beautify_core::model::FlyoutTab::Clipboard => config.clipboard.enabled,
+            beautify_core::model::FlyoutTab::AirPods => config.airpods.enabled,
         }
 }
 
-/// Resolve the active flyout tab onto an enabled tab, or `None` if neither is active.
+/// Resolve the active flyout tab onto an enabled tab, or `None` if none are active.
 pub fn resolve_tab(
     config: &beautify_core::Config,
     preferred: beautify_core::model::FlyoutTab,
@@ -46,8 +49,61 @@ pub fn resolve_tab(
         Some(FlyoutTab::Todo)
     } else if is_tab_enabled(config, FlyoutTab::Clipboard) {
         Some(FlyoutTab::Clipboard)
+    } else if is_tab_enabled(config, FlyoutTab::AirPods) {
+        Some(FlyoutTab::AirPods)
     } else {
         None
+    }
+}
+
+pub fn connect_airpods(app: &AppContext) {
+    let state = app.state();
+    let dispatch_ctx = app.clone();
+    match state.airpods.connect_airpods(move |result| {
+        dispatch_ctx.dispatch(move |c| {
+            match result {
+                Ok(name) => c.state().notify("AirPods 已连接", &name),
+                Err(err) => c.state().notify("AirPods 连接失败", &err),
+            }
+            refresh(c);
+            crate::settings::refresh(c);
+        });
+    }) {
+        Ok(beautify_airpods::ConnectOutcome::ConnectedAudio(name)) => {
+            state.notify("AirPods 已连接", &name);
+            refresh(app);
+        }
+        Ok(beautify_airpods::ConnectOutcome::Connecting(name)) => {
+            state.notify("正在连接 AirPods", &name);
+            refresh(app);
+        }
+        Ok(beautify_airpods::ConnectOutcome::OpenedPairingSettings) => {
+            state.notify("请先配对 AirPods", "已打开系统蓝牙设置，请完成配对");
+        }
+        Err(err) => state.notify("AirPods 连接提示", &err),
+    }
+}
+
+pub fn disconnect_airpods(app: &AppContext) {
+    let state = app.state();
+    match state.airpods.disconnect_airpods() {
+        Ok(()) => {
+            state.notify("AirPods", "已断开蓝牙音频连接");
+            refresh(app);
+            crate::settings::refresh(app);
+        }
+        Err(err) => state.notify("AirPods 断开提示", &err),
+    }
+}
+
+pub fn switch_airpods_audio(app: &AppContext) {
+    let state = app.state();
+    match state.airpods.switch_audio_to_airpods() {
+        Ok(name) => {
+            state.notify("已切换默认音频输出", &name);
+            refresh(app);
+        }
+        Err(err) => state.notify("音频切换提示", &err),
     }
 }
 
@@ -458,14 +514,16 @@ impl Host for FlyoutHost {
         match *self.state().flyout_tab.read() {
             beautify_core::model::FlyoutTab::Clipboard => Tab::Clipboard,
             beautify_core::model::FlyoutTab::Todo => Tab::Todo,
+            beautify_core::model::FlyoutTab::AirPods => Tab::AirPods,
         }
     }
 
-    fn enabled_tabs(&self) -> (bool, bool) {
+    fn enabled_tabs(&self) -> (bool, bool, bool) {
         self.state().config.read(|c| {
             (
                 c.widget.enabled && c.todo.enabled,
                 c.widget.enabled && c.clipboard.enabled,
+                c.widget.enabled && c.airpods.enabled,
             )
         })
     }
@@ -475,7 +533,55 @@ impl Host for FlyoutHost {
         *state.flyout_tab.write() = match tab {
             Tab::Clipboard => beautify_core::model::FlyoutTab::Clipboard,
             Tab::Todo => beautify_core::model::FlyoutTab::Todo,
+            Tab::AirPods => beautify_core::model::FlyoutTab::AirPods,
         };
+    }
+
+    fn airpods_view(&self) -> AirPodsView {
+        let state = self.state();
+        let cfg = state.config.get();
+        let snapshot = (*state.airpods.snapshot()).clone();
+        AirPodsView {
+            snapshot,
+            lid_open_popup: cfg.airpods.lid_open_popup,
+            auto_switch_audio: cfg.airpods.auto_switch_audio,
+        }
+    }
+
+    fn connect_airpods(&self) {
+        connect_airpods(&self.app);
+    }
+
+    fn disconnect_airpods(&self) {
+        disconnect_airpods(&self.app);
+    }
+
+    fn switch_airpods_audio(&self) {
+        switch_airpods_audio(&self.app);
+    }
+
+    fn toggle_airpods_setting(&self, toggle: AirPodsToggle) {
+        let state = self.state();
+        let applied = match state.config.update(|c| match toggle {
+            AirPodsToggle::LidOpenPopup => c.airpods.lid_open_popup = !c.airpods.lid_open_popup,
+            AirPodsToggle::AutoSwitchAudio => {
+                c.airpods.auto_switch_audio = !c.airpods.auto_switch_audio;
+            }
+        }) {
+            Ok(applied) => applied,
+            Err(e) => {
+                tracing::error!("saving airpods setting: {e}");
+                return;
+            }
+        };
+        state.apply_config(&applied);
+        crate::sync_side_effects(&self.app, &applied);
+        refresh(&self.app);
+        crate::settings::refresh(&self.app);
+    }
+
+    fn open_airpods_settings(&self) {
+        crate::settings::open(&self.app);
     }
 
     /// The colours the panel draws with: resolved from the Windows system theme
@@ -585,16 +691,29 @@ mod tests {
         cfg.widget.enabled = true;
         cfg.todo.enabled = false;
         cfg.clipboard.enabled = true;
+        cfg.airpods.enabled = true;
         assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), Some(FlyoutTab::Clipboard));
         assert!(!is_tab_enabled(&cfg, FlyoutTab::Todo));
         assert!(is_tab_enabled(&cfg, FlyoutTab::Clipboard));
+        assert!(is_tab_enabled(&cfg, FlyoutTab::AirPods));
 
         cfg.todo.enabled = true;
         cfg.clipboard.enabled = false;
         assert_eq!(resolve_tab(&cfg, FlyoutTab::Clipboard), Some(FlyoutTab::Todo));
 
+        cfg.todo.enabled = false;
+        cfg.clipboard.enabled = false;
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), Some(FlyoutTab::AirPods));
+
+        cfg.airpods.enabled = false;
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), None);
+
         cfg.widget.enabled = false;
+        cfg.todo.enabled = true;
+        cfg.clipboard.enabled = true;
+        cfg.airpods.enabled = true;
         assert_eq!(resolve_tab(&cfg, FlyoutTab::Todo), None);
         assert_eq!(resolve_tab(&cfg, FlyoutTab::Clipboard), None);
+        assert_eq!(resolve_tab(&cfg, FlyoutTab::AirPods), None);
     }
 }

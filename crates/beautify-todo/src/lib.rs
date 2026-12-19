@@ -206,6 +206,10 @@ impl TaskStore {
         conn.busy_timeout(std::time::Duration::from_millis(3000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Keep per-connection SQLite page cache and WAL file compact.
+        let _ = conn.pragma_update(None, "cache_size", -512i64);
+        let _ = conn.pragma_update(None, "journal_size_limit", 1_048_576i64);
+        let _ = conn.pragma_update(None, "wal_autocheckpoint", 200i64);
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS tasks (

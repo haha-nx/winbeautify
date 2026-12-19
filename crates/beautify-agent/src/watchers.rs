@@ -310,7 +310,10 @@ impl FileAgentWatcher {
 
     fn poll_dsh(&mut self, now: u64) -> Vec<AgentTask> {
         let mut updates = Vec::new();
-        let (hwnd_raw, pid) = find_window_for_source(AgentSource::Dsh);
+        let mut cached_window: Option<(isize, u32)> = None;
+        let mut dsh_window = || {
+            *cached_window.get_or_insert_with(|| find_window_for_source(AgentSource::Dsh))
+        };
 
         // 1) Check structured `session_projcache/sessions/session-*.json` files first:
         //    they contain explicit `turnOpen`, `openTurnStartSeq`, and `userQuestions.active`.
@@ -320,6 +323,26 @@ impl FileAgentWatcher {
                 continue;
             };
             let changed = self.stamps.insert(path.clone(), st.clone()).as_ref() != Some(&st);
+            if !changed {
+                if let Some(sid) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(act) = self.dsh_sessions.get_mut(sid) {
+                        if act.active && now.saturating_sub(act.last_emit_ms) >= HEARTBEAT_REFRESH_MS
+                        {
+                            act.last_emit_ms = now;
+                            let (hwnd_raw, pid) = dsh_window();
+                            updates.push(make_dsh_task(
+                                sid,
+                                &act.title,
+                                act.state,
+                                now,
+                                hwnd_raw,
+                                pid,
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
             let parsed = parse_dsh_projcache(&path);
             let Some(info) = parsed else {
                 continue;
@@ -332,30 +355,19 @@ impl FileAgentWatcher {
                 } else {
                     AgentWorkState::Working
                 };
-                let should_emit = changed
-                    || self
-                        .dsh_sessions
-                        .get(&info.sid)
-                        .map(|a| {
-                            !a.active
-                                || a.state != target_state
-                                || now.saturating_sub(a.last_emit_ms) >= HEARTBEAT_REFRESH_MS
-                        })
-                        .unwrap_or(false);
-                if should_emit {
-                    self.dsh_sessions.insert(
-                        info.sid.clone(),
-                        DshActivity {
-                            last_change_ms: now,
-                            last_emit_ms: now,
-                            state: target_state,
-                            title: info.title.clone(),
-                            active: true,
-                        },
-                    );
-                    updates.push(make_dsh_task(&info.sid, &info.title, target_state, now, hwnd_raw, pid));
-                }
-            } else if changed {
+                self.dsh_sessions.insert(
+                    info.sid.clone(),
+                    DshActivity {
+                        last_change_ms: now,
+                        last_emit_ms: now,
+                        state: target_state,
+                        title: info.title.clone(),
+                        active: true,
+                    },
+                );
+                let (hwnd_raw, pid) = dsh_window();
+                updates.push(make_dsh_task(&info.sid, &info.title, target_state, now, hwnd_raw, pid));
+            } else {
                 explicit_closed_sids.insert(info.sid.clone());
                 let was_active = self
                     .dsh_sessions
@@ -372,6 +384,7 @@ impl FileAgentWatcher {
                             active: false,
                         },
                     );
+                    let (hwnd_raw, pid) = dsh_window();
                     updates.push(make_dsh_task(
                         &info.sid,
                         &info.title,
@@ -403,6 +416,7 @@ impl FileAgentWatcher {
                                 active: true,
                             },
                         );
+                        let (hwnd_raw, pid) = dsh_window();
                         updates.push(make_dsh_task(
                             &sid,
                             &title,
@@ -439,6 +453,7 @@ impl FileAgentWatcher {
                         active: true,
                     },
                 );
+                let (hwnd_raw, pid) = dsh_window();
                 updates.push(make_dsh_task(
                     &sid,
                     &title,
@@ -455,7 +470,11 @@ impl FileAgentWatcher {
         let turn_file_changed = file_stamp(&turn_path)
             .map(|st| self.stamps.insert(turn_path.clone(), st.clone()).as_ref() != Some(&st))
             .unwrap_or(false);
-        let new_seq = read_dsh_turn_seq(&turn_path);
+        let new_seq = if turn_file_changed || self.dsh_seq.is_none() {
+            read_dsh_turn_seq(&turn_path)
+        } else {
+            self.dsh_seq
+        };
         let seq_bumped = new_seq.is_some() && new_seq != self.dsh_seq;
         if let Some(seq) = new_seq {
             self.dsh_seq = Some(seq);
@@ -470,6 +489,7 @@ impl FileAgentWatcher {
             if active_sids.is_empty() {
                 // Only synthesize fallback completed event when seq genuinely bumped.
                 if seq_bumped {
+                    let (hwnd_raw, pid) = dsh_window();
                     updates.push(make_dsh_task(
                         "default",
                         "DeepSeek Harness",
@@ -480,6 +500,7 @@ impl FileAgentWatcher {
                     ));
                 }
             } else {
+                let (hwnd_raw, pid) = dsh_window();
                 for sid in active_sids {
                     if let Some(act) = self.dsh_sessions.get_mut(&sid) {
                         act.active = false;
@@ -516,6 +537,7 @@ impl FileAgentWatcher {
                 act.active = false;
                 act.state = AgentWorkState::Completed;
                 act.last_emit_ms = now;
+                let (hwnd_raw, pid) = dsh_window();
                 updates.push(make_dsh_task(
                     sid,
                     &act.title,
@@ -525,6 +547,10 @@ impl FileAgentWatcher {
                     pid,
                 ));
             }
+        }
+        // Bound stamp cache size across long-running sessions.
+        if self.stamps.len() > 256 {
+            self.stamps.retain(|p, _| p.exists());
         }
         updates
     }

@@ -11,15 +11,9 @@ use crate::paths;
 /// `beautify_settings` and `beautify_flyout` each lost their warnings and errors
 /// (including the one that would have explained why a window never appeared).
 /// Listing what to *silence* means a new crate is covered the day it is added.
-const QUIET: [&str; 8] = [
-    "winit",
-    "tao",
-    "wry",
-    "tauri",
+const QUIET: [&str; 2] = [
     "muda",
     "tray_icon",
-    "hyper",
-    "mio",
 ];
 
 /// The default filter directives for `level`.
@@ -177,7 +171,7 @@ mod tests {
         );
         assert!(text.starts_with("debug,"), "the level leads: {text}");
         // …and the noisy ones are quietened.
-        for krate in ["winit", "tauri", "wry"] {
+        for krate in ["muda", "tray_icon"] {
             assert!(
                 text.contains(&format!("{krate}=warn")),
                 "{krate} should be quietened: {text}"

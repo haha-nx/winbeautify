@@ -12,7 +12,7 @@ RequestExecutionLevel user
 !include "x64.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.3.2"
+  !define VERSION "0.3.3"
 !endif
 !ifndef BINARY_DIR
   !define BINARY_DIR "..\target\release"
@@ -90,11 +90,21 @@ FunctionEnd
 Section "Install"
   SetOutPath "$INSTDIR"
 
-  ; Gracefully ask a running instance to close before overwriting binaries.
+  ; Gracefully ask a running instance to close and give it up to ~4s to finish
+  ; flushing config/SQLite WAL before falling back to a forced kill.
   nsExec::ExecToStack 'taskkill /IM "${MAINBINARYNAME}.exe"'
   Pop $0
   ${If} $0 == "0"
-    Sleep 800
+    StrCpy $R3 0
+    ${DoWhile} $R3 < 8
+      Sleep 500
+      nsExec::ExecToStack 'cmd /C tasklist /NH /FI "IMAGENAME eq ${MAINBINARYNAME}.exe" | find /I "${MAINBINARYNAME}.exe" >nul'
+      Pop $1
+      ${If} $1 != "0"
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
   ${EndIf}
   nsExec::ExecToStack 'taskkill /F /IM "${MAINBINARYNAME}.exe"'
   Pop $0
@@ -102,14 +112,26 @@ Section "Install"
     Sleep 300
   ${EndIf}
 
-  ; Sweep stale leftovers when unlocked; rename locked TAP DLL aside instead of
-  ; restarting explorer.exe.
+  ; Sweep stale leftovers when unlocked; rename locked TAP DLL aside using a
+  ; free suffix (.old, .old.1, ...) instead of restarting explorer.exe.
   Delete "$INSTDIR\${TAPDLLNAME}.old*"
   ${If} ${FileExists} "$INSTDIR\${TAPDLLNAME}"
     ClearErrors
     Delete "$INSTDIR\${TAPDLLNAME}"
     ${If} ${Errors}
-      Rename "$INSTDIR\${TAPDLLNAME}" "$INSTDIR\${TAPDLLNAME}.old"
+      StrCpy $R2 0
+      ${DoWhile} $R2 < 10
+        ClearErrors
+        ${If} $R2 == 0
+          Rename "$INSTDIR\${TAPDLLNAME}" "$INSTDIR\${TAPDLLNAME}.old"
+        ${Else}
+          Rename "$INSTDIR\${TAPDLLNAME}" "$INSTDIR\${TAPDLLNAME}.old.$R2"
+        ${EndIf}
+        ${IfNot} ${Errors}
+          ${ExitDo}
+        ${EndIf}
+        IntOp $R2 $R2 + 1
+      ${Loop}
     ${EndIf}
   ${EndIf}
 
@@ -138,7 +160,9 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" "$0"
 
   CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-  CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${IfNot} ${Silent}
+    CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${EndIf}
 SectionEnd
 
 Function .onInstSuccess

@@ -53,6 +53,8 @@ pub const WM_APP_DIRTY: u32 = WM_APP + 41;
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 42;
 /// Posted immediately from our foreground/minimize hook for instant fullscreen auto-hide.
 pub(crate) const WM_APP_FOREGROUND: u32 = WM_APP + 43;
+/// Posted by the shared host `WindowEventHub` when the foreground window moves/resizes.
+pub(crate) const WM_APP_LOCATION_CHANGE: u32 = WM_APP + 44;
 
 /// `WM_MOUSELEAVE` from `winuser.h`. Declared here because `windows-rs` files it
 /// under the controls module, which this crate otherwise has no use for.
@@ -65,9 +67,12 @@ const TIMER_ANIMATE: usize = 1;
 const TIMER_SAFETY: usize = 2;
 /// Coalesce foreground window resize/location events before checking fullscreen.
 const TIMER_FULLSCREEN: usize = 3;
+/// Drop offscreen DIB/WIC buffers once the taskbar widget stays hidden.
+const TIMER_IDLE_RELEASE: usize = 4;
 const ANIMATE_MS: u32 = 16;
 const SAFETY_MS: u32 = 1500;
 const FULLSCREEN_DEBOUNCE_MS: u32 = 80;
+const IDLE_RELEASE_DELAY_MS: u32 = 3000;
 /// How much of the width transition is still left after `animation_ms`.
 /// Used to derive the per-tick easing from the configured duration.
 const ANIMATE_REMAINDER: f32 = 0.05;
@@ -375,7 +380,7 @@ impl Pump {
         let monitor = shell::primary_taskbar().and_then(shell::monitor_rect_of);
         let fullscreen = monitor.is_some_and(shell::is_fullscreen_foreground);
         let content = state.content();
-        let empty_bar = !content.show_launcher && !content.audio;
+        let empty_bar = !content.show_launcher && !content.audio && !content.show_airpods;
         let should_hide = !state.config.widget.enabled || fullscreen || empty_bar;
 
         if should_hide {
@@ -384,6 +389,12 @@ impl Pump {
                 self.shared.hidden.store(true, Ordering::Release);
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    SetTimer(
+                        Some(self.hwnd),
+                        TIMER_IDLE_RELEASE,
+                        IDLE_RELEASE_DELAY_MS,
+                        None,
+                    );
                 }
                 self.shared.set_rect(None);
                 self.set_hover(None);
@@ -394,6 +405,7 @@ impl Pump {
             return false;
         }
 
+        unsafe { KillTimer(Some(self.hwnd), TIMER_IDLE_RELEASE).ok() };
         if self.hidden {
             self.hidden = false;
             self.shared.hidden.store(false, Ordering::Release);
@@ -402,6 +414,15 @@ impl Pump {
             }
         }
         true
+    }
+
+    fn release_hidden_surface(&mut self) {
+        unsafe { KillTimer(Some(self.hwnd), TIMER_IDLE_RELEASE).ok() };
+        if !self.hidden {
+            return;
+        }
+        self.surface = None;
+        self.painter.release_frame();
     }
 
     fn sync_ownership(&mut self, state: &WidgetState) {
@@ -475,7 +496,7 @@ impl Pump {
         // what asks to see them. On the way out (see WM_MOUSELEAVE) the bar
         // re-adapts to the text.
         let metrics = metrics_for(&state, geometry.dpi, geometry.bar_height);
-        let content = state.content();
+        let content = self.painter.resolve_content(&state, &metrics);
         let limits = state.limits(&metrics);
         if state.lyric_width_preview && content.show_lyrics {
             self.target_width =
@@ -518,7 +539,7 @@ impl Pump {
     fn layout_for(&self, state: &WidgetState) -> Option<layout::Layout> {
         let geometry = self.geometry?;
         let metrics = metrics_for(state, geometry.dpi, geometry.bar_height);
-        let content = state.content();
+        let content = self.painter.resolve_content(state, &metrics);
         Some(layout::layout(
             geometry.window(),
             self.bar_width,
@@ -838,47 +859,49 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
     });
 
     let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
-    let fg_hook = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if !fg_hook.is_invalid() {
-        hooks.push(fg_hook);
-    }
-    let min_hook = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_MINIMIZESTART,
-            EVENT_SYSTEM_MINIMIZEEND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if !min_hook.is_invalid() {
-        hooks.push(min_hook);
-    }
-    let loc_hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if !loc_hook.is_invalid() {
-        hooks.push(loc_hook);
+    if !shared.external_window_events.load(Ordering::Acquire) {
+        let fg_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !fg_hook.is_invalid() {
+            hooks.push(fg_hook);
+        }
+        let min_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !min_hook.is_invalid() {
+            hooks.push(min_hook);
+        }
+        let loc_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !loc_hook.is_invalid() {
+            hooks.push(loc_hook);
+        }
     }
 
     unsafe {
@@ -908,6 +931,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         KillTimer(Some(hwnd), TIMER_ANIMATE).ok();
         KillTimer(Some(hwnd), TIMER_SAFETY).ok();
         KillTimer(Some(hwnd), TIMER_FULLSCREEN).ok();
+        KillTimer(Some(hwnd), TIMER_IDLE_RELEASE).ok();
     }
     // Release the surface before the window goes away.
     PUMP.with(|slot| {
@@ -957,9 +981,20 @@ thread_local! {
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WIDGET_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Borrow the thread-local pump.
+/// Borrow the thread-local pump safely, ignoring synchronous Win32 re-entry
+/// (e.g. `WM_WINDOWPOSCHANGED` / `WM_ACTIVATE` sent inside `ShowWindow`).
 fn with_pump<R>(f: impl FnOnce(&mut Pump) -> R) -> Option<R> {
-    PUMP.with(|slot| slot.borrow_mut().as_mut().map(f))
+    PUMP.with(|slot| {
+        let mut guard = slot.try_borrow_mut().ok()?;
+        let pump = guard.as_mut()?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(pump))) {
+            Ok(result) => Some(result),
+            Err(_) => {
+                tracing::error!("widget bar pump panicked while handling window message");
+                None
+            }
+        }
+    })
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -1043,7 +1078,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     });
                 }
+                TIMER_IDLE_RELEASE => {
+                    with_pump(|pump| pump.release_hidden_surface());
+                }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_LOCATION_CHANGE => {
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_FULLSCREEN, FULLSCREEN_DEBOUNCE_MS, None);
             }
             LRESULT(0)
         }
@@ -1161,7 +1205,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let state = pump.shared.snapshot();
                 matches!(
                     state.hover,
-                    Some(Hit::Launcher) | Some(Hit::Transport(_))
+                    Some(Hit::Launcher) | Some(Hit::AirPods) | Some(Hit::Transport(_))
                 )
             })
             .unwrap_or(false)
@@ -1199,6 +1243,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             tracing::debug!(?action, "widget click");
             let action = match action {
                 Some(Hit::Launcher) => WidgetAction::ToggleFlyout,
+                Some(Hit::AirPods) => WidgetAction::ToggleAirPodsFlyout,
                 Some(Hit::Transport(Transport::Previous)) => {
                     WidgetAction::Transport(TransportAction::Previous)
                 }
@@ -1213,6 +1258,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 _ => WidgetAction::HideFlyout,
             };
             with_pump(|pump| pump.shared.dispatch(action));
+            LRESULT(0)
+        }
+        0x0205 /* WM_RBUTTONUP */ => {
+            let hit_airpods = with_pump(|pump| {
+                let mut point = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut point);
+                }
+                let geometry = pump.geometry?;
+                let state = pump.shared.snapshot();
+                pump.hit_test(
+                    (point.x - geometry.x) as f32,
+                    (point.y - geometry.y) as f32,
+                    &state,
+                )
+            })
+            .flatten()
+                == Some(Hit::AirPods);
+            if hit_airpods {
+                with_pump(|pump| pump.shared.dispatch(WidgetAction::SwitchAudioToAirPods));
+            }
             LRESULT(0)
         }
         WM_APP_SHUTDOWN | WM_CLOSE => {
@@ -1278,6 +1344,8 @@ mod tests {
         let lyrics_content = layout::Content {
             show_launcher: true,
             audio: true,
+            show_airpods: false,
+            airpods_slots: [None; 3],
             show_spectrum: true,
             show_lyrics: true,
             show_controls: false,

@@ -259,6 +259,11 @@ impl ClipStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Cap per-connection page cache (512 KB instead of SQLite's 2 MB default)
+        // and bound WAL file growth so long-running sessions stay lean.
+        let _ = conn.pragma_update(None, "cache_size", -512i64);
+        let _ = conn.pragma_update(None, "journal_size_limit", 1_048_576i64);
+        let _ = conn.pragma_update(None, "wal_autocheckpoint", 200i64);
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS clips (
@@ -364,7 +369,41 @@ impl ClipStore {
             )?;
         }
 
-        conn.pragma_update(None, "user_version", 4i64)?;
+        if version < 5 {
+            // FTS5 trigram index accelerates Chinese, English, and symbol substring
+            // queries of >= 3 chars without requiring an external tokenizer.
+            let has_fts: bool = conn
+                .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'clips_fts'")?
+                .exists([])?;
+            if !has_fts {
+                conn.execute_batch(
+                    r#"
+                    CREATE VIRTUAL TABLE clips_fts USING fts5(
+                        preview, text, ocr_text,
+                        content='clips', content_rowid='id',
+                        tokenize='trigram'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS clips_ai AFTER INSERT ON clips BEGIN
+                        INSERT INTO clips_fts(rowid, preview, text, ocr_text)
+                        VALUES (new.id, new.preview, new.text, new.ocr_text);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS clips_ad AFTER DELETE ON clips BEGIN
+                        INSERT INTO clips_fts(clips_fts, rowid, preview, text, ocr_text)
+                        VALUES ('delete', old.id, old.preview, old.text, old.ocr_text);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS clips_au AFTER UPDATE OF preview, text, ocr_text ON clips BEGIN
+                        INSERT INTO clips_fts(clips_fts, rowid, preview, text, ocr_text)
+                        VALUES ('delete', old.id, old.preview, old.text, old.ocr_text);
+                        INSERT INTO clips_fts(rowid, preview, text, ocr_text)
+                        VALUES (new.id, new.preview, new.text, new.ocr_text);
+                    END;
+                    INSERT INTO clips_fts(clips_fts) VALUES('rebuild');
+                    "#,
+                )?;
+            }
+        }
+
+        conn.pragma_update(None, "user_version", 5i64)?;
         Ok(())
     }
 
@@ -563,13 +602,25 @@ impl ClipStore {
             conditions.push(clause.to_string());
         }
         // An implicit AND over the individual words reads better than a single
-        // substring match for multi-word queries.
+        // substring match for multi-word queries. Terms >= 3 chars use the
+        // FTS5 trigram index; shorter terms fall back to LIKE.
+        let mut fts_terms: Vec<String> = Vec::new();
         for term in query.split_whitespace() {
-            values.push(Box::new(format!("%{}%", escape_like(term))));
-            // One parameter, two columns: a screenshot is found by either
-            // the words drawn in it or the label we generated for it.
+            if term.chars().count() >= 3 {
+                let escaped = term.replace('"', "\"\"");
+                fts_terms.push(format!("\"{escaped}\""));
+            } else {
+                values.push(Box::new(format!("%{}%", escape_like(term))));
+                conditions.push(format!(
+                    "(preview LIKE ?{index} ESCAPE '\\' OR text LIKE ?{index} ESCAPE '\\' OR ocr_text LIKE ?{index} ESCAPE '\\')",
+                    index = values.len(),
+                ));
+            }
+        }
+        if !fts_terms.is_empty() {
+            values.push(Box::new(fts_terms.join(" ")));
             conditions.push(format!(
-                "(preview LIKE ?{index} ESCAPE '\\' OR text LIKE ?{index} ESCAPE '\\' OR ocr_text LIKE ?{index} ESCAPE '\\')",
+                "id IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?{index})",
                 index = values.len(),
             ));
         }
@@ -653,7 +704,54 @@ impl ClipStore {
         for p in paths {
             let _ = std::fs::remove_file(p);
         }
+        if removed >= 50 {
+            let conn = self.conn.lock();
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA optimize;");
+        }
         Ok(removed)
+    }
+
+    /// Remove blob files on disk that are no longer referenced by any row in `clips`
+    /// and are older than `min_age`, reclaiming disk leaks left by crashes.
+    pub fn cleanup_orphan_blobs(&self, min_age: std::time::Duration) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.blob_dir) else {
+            return 0;
+        };
+        let referenced: std::collections::HashSet<std::ffi::OsString> = {
+            let conn = self.conn.lock();
+            let Ok(mut stmt) = conn.prepare("SELECT blob_path FROM clips WHERE blob_path <> ''")
+            else {
+                return 0;
+            };
+            let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+                return 0;
+            };
+            rows.filter_map(|r| r.ok())
+                .filter_map(|p| std::path::Path::new(&p).file_name().map(|n| n.to_os_string()))
+                .collect()
+        };
+        let now = std::time::SystemTime::now();
+        let mut deleted = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if referenced.contains(&entry.file_name()) {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= min_age)
+                .unwrap_or(false);
+            if old_enough && std::fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
     }
 
     /// Drop the oldest unpinned rows past `max_entries`, deleting their blobs.
@@ -1113,6 +1211,44 @@ and more"));
             .unwrap();
         let rows = store.list("NEEDLE_TAIL", ClipFilter::All, 10, 0).unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn fts5_trigram_search_handles_cjk_short_terms_and_updates() {
+        let store = ClipStore::open_in_memory().unwrap();
+        let id = store
+            .insert_with_quota(&text_clip("WinBeautify 剪贴板全文索引测试项目"), 50, u64::MAX)
+            .unwrap();
+        // >= 3 chars hits FTS5 trigram
+        assert_eq!(store.list("剪贴板全文", ClipFilter::All, 10, 0).unwrap().len(), 1);
+        assert_eq!(store.list("WinBeautify", ClipFilter::All, 10, 0).unwrap().len(), 1);
+        // < 3 chars falls back to LIKE
+        assert_eq!(store.list("全文", ClipFilter::All, 10, 0).unwrap().len(), 1);
+        // OCR update trigger syncs into clips_fts
+        store.mark_ocr_done(id, Some("屏幕截图识别结果ABC")).unwrap();
+        assert_eq!(store.list("截图识别", ClipFilter::All, 10, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cleanup_orphan_blobs_removes_only_unreferenced_old_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-clip-orphan-test-{}-{}",
+            std::process::id(),
+            beautify_core::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = ClipStore::open_in_memory().unwrap();
+        store.blob_dir = dir.clone();
+
+        let orphan = dir.join("orphan.png");
+        std::fs::write(&orphan, b"stale").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let deleted = store.cleanup_orphan_blobs(std::time::Duration::from_millis(5));
+        assert_eq!(deleted, 1);
+        assert!(!orphan.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

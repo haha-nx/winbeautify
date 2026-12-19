@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    FillRect, GetDCEx, GetStockObject, HBRUSH, BLACK_BRUSH, DCX_CACHE, DCX_WINDOW,
+    FillRect, GetDCEx, GetStockObject, ReleaseDC, HBRUSH, BLACK_BRUSH, DCX_CACHE, DCX_WINDOW,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1238,6 +1238,9 @@ unsafe extern "system" fn tap_wndproc(
 
 /// `Some(1)` when the command was applied, `Some(0)` when not.
 fn handle_copydata(_wparam: WPARAM, lparam: LPARAM) -> Option<u32> {
+    if lparam.0 == 0 {
+        return Some(0);
+    }
     unsafe {
         let data = &*(lparam.0 as *const COPYDATASTRUCT);
         if data.dwData != COPYDATA_MAGIC as usize
@@ -1268,13 +1271,18 @@ unsafe extern "system" fn taskbar_subclass(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if msg == WM_PAINT {
-        let mut client = Default::default();
-        if GetClientRect(hwnd, &mut client).is_ok() {
-            let dc = GetDCEx(Some(hwnd), None, DCX_WINDOW | DCX_CACHE);
-            FillRect(dc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    com::guard_value((), || {
+        if msg == WM_PAINT {
+            let mut client = Default::default();
+            if GetClientRect(hwnd, &mut client).is_ok() {
+                let dc = GetDCEx(Some(hwnd), None, DCX_WINDOW | DCX_CACHE);
+                if !dc.is_invalid() {
+                    FillRect(dc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                    let _ = ReleaseDC(Some(hwnd), dc);
+                }
+            }
         }
-    }
+    });
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 

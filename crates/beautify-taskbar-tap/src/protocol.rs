@@ -103,8 +103,20 @@ mod tests {
         // `taskbar` field makes the struct 32 bytes with 8-byte alignment.
         assert_eq!(std::mem::size_of::<TapCommand>(), 32);
         assert_eq!(std::mem::align_of::<TapCommand>(), 8);
+        assert_eq!(std::mem::offset_of!(TapCommand, version), 0);
+        assert_eq!(std::mem::offset_of!(TapCommand, command), 4);
         assert_eq!(std::mem::offset_of!(TapCommand, taskbar), 8);
+        assert_eq!(std::mem::offset_of!(TapCommand, brush), 16);
+        assert_eq!(std::mem::offset_of!(TapCommand, argb), 20);
+        assert_eq!(std::mem::offset_of!(TapCommand, blur_amount), 24);
         assert_eq!(std::mem::offset_of!(TapCommand, worker_pid), 28);
+        assert_eq!(CommandKind::Set as u32, 1);
+        assert_eq!(CommandKind::Restore as u32, 2);
+        assert_eq!(CommandKind::RestoreAll as u32, 3);
+        assert_eq!(CommandKind::SetHairline as u32, 4);
+        assert_eq!(BrushKind::Solid as u32, 0);
+        assert_eq!(BrushKind::Acrylic as u32, 1);
+        assert_eq!(BrushKind::Blur as u32, 2);
     }
 
     #[test]

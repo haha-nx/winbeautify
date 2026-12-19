@@ -109,6 +109,9 @@ impl Host for SettingsHost {
             if state.media.is_enabled(&applied) {
                 let _ = state.media.apply(&applied);
             }
+            if state.airpods.is_enabled(&applied) {
+                let _ = state.airpods.apply(&applied);
+            }
         }
         crate::flyout::sync_with_config(&self.app, &applied);
         applied
@@ -165,6 +168,15 @@ impl Host for SettingsHost {
         status.set_info(InfoKey::ConfigPath, state.config.path().display().to_string());
         status.set_info(InfoKey::DataDir, beautify_core::paths::data_dir().display().to_string());
         status.set_info(InfoKey::LogsDir, beautify_core::paths::logs_dir().display().to_string());
+
+        let ap = state.airpods.snapshot();
+        let ap_summary = if ap.is_active() {
+            let conn = if ap.connected { "已连接" } else { "BLE 附近" };
+            format!("{} · {conn} · {}", ap.display_name(), ap.compact_label())
+        } else {
+            "未检测到活跃耳机（BLE 监听中）".to_string()
+        };
+        status.set_info(InfoKey::AirPodsStatus, ap_summary);
 
         let last = state.last_action.read().clone();
         status.set_info(
@@ -247,6 +259,12 @@ impl Host for SettingsHost {
                 match beautify_agent::hooks::remove_for_current_user() {
                     Ok(report) => self.note(&report.summary(false)),
                     Err(err) => self.note(&format!("清理钩子失败：{err}")),
+                }
+            }
+            ActionId::AirPodsSwitchAudio => {
+                match state.airpods.switch_audio_to_airpods() {
+                    Ok(name) => self.note(format!("已切换输出至：{name}")),
+                    Err(err) => self.note(err),
                 }
             }
             ActionId::CheckUpdate => {

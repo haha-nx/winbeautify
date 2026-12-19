@@ -43,19 +43,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::layout::{self, FooterAction, Hit, Metrics, RowTarget, Scene, Segment};
+use crate::layout::{self, AirPodsControl, FooterAction, Hit, Metrics, RowTarget, Scene, Segment};
 use crate::paint::{Icon, Interaction, Painter, Palette};
-use crate::{ClipFilter, ClipRow, Host, Tab, TodoPage, TodoRow};
+use crate::{AirPodsView, ClipFilter, ClipRow, Host, Tab, TodoPage, TodoRow};
 use beautify_ui::scrollbar::ScrollDrag;
 
 /// Posted to make the panel redraw.
@@ -67,6 +67,9 @@ pub const WM_APP_SHOW: u32 = WM_APP + 93;
 
 /// The id of the timer that beats a scrollbar glide after a fast release.
 const SCROLL_TIMER_ID: usize = 1;
+/// Releases Direct2D target, thumbnails, and cached rows after the panel stays hidden.
+const IDLE_RELEASE_TIMER_ID: usize = 2;
+const IDLE_RELEASE_DELAY_MS: u32 = 8_000;
 
 /// `WM_MOUSELEAVE` from `winuser.h`.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -128,7 +131,7 @@ impl FlyoutWindow {
                     y,
                     width,
                     height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = PostMessageW(Some(hwnd), WM_APP_SHOW, WPARAM(0), LPARAM(0));
@@ -198,7 +201,7 @@ impl FlyoutWindow {
                     y,
                     width,
                     height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER,
                 );
                 let _ = PostMessageW(Some(hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
             }
@@ -219,7 +222,7 @@ struct Panel {
     metrics: Metrics,
     palette: Palette,
     tab: Tab,
-    enabled_tabs: (bool, bool),
+    enabled_tabs: (bool, bool, bool),
     /// Which clipboard kinds are showing.
     filter: ClipFilter,
     /// Which half of the task list is showing.
@@ -246,6 +249,7 @@ struct Panel {
     /// is rectangles only, while the identifiers live here.
     clips: Vec<ClipRow>,
     todos: Vec<TodoRow>,
+    airpods: AirPodsView,
     stats: (i64, i64),
 }
 
@@ -276,6 +280,7 @@ impl Panel {
             tracking_leave: false,
             clips: Vec::new(),
             todos: Vec::new(),
+            airpods: AirPodsView::default(),
             stats: (0, 0),
         }
     }
@@ -317,17 +322,25 @@ impl Panel {
         // the configuration changes.
         self.palette = self.host.palette();
         let (width, height) = self.client_size();
-        let query = match self.tab {
-            Tab::Clipboard => self.field_text.trim().to_string(),
-            Tab::Todo => String::new(),
+        let (query, is_clip, is_todo, is_airpods) = match self.tab {
+            Tab::Clipboard => (self.field_text.trim().to_string(), true, false, false),
+            Tab::Todo => (String::new(), false, true, false),
+            Tab::AirPods => (String::new(), false, false, true),
         };
-        self.clips = match self.tab {
-            Tab::Clipboard => self.host.clipboard_rows(&query, self.filter, ROW_LIMIT),
-            Tab::Todo => Vec::new(),
+        self.clips = if is_clip {
+            self.host.clipboard_rows(&query, self.filter, ROW_LIMIT)
+        } else {
+            Vec::new()
         };
-        self.todos = match self.tab {
-            Tab::Todo => self.host.todo_rows(),
-            Tab::Clipboard => Vec::new(),
+        self.todos = if is_todo {
+            self.host.todo_rows()
+        } else {
+            Vec::new()
+        };
+        self.airpods = if is_airpods {
+            self.host.airpods_view()
+        } else {
+            AirPodsView::default()
         };
         self.stats = self.host.clipboard_stats();
 
@@ -343,7 +356,8 @@ impl Panel {
                 self.stats,
                 &|text, width, px, max_lines| self.text_height(text, width, px, max_lines),
             )
-            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1),
+            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1, self.enabled_tabs.2)
+            .with_airpods(&self.airpods),
             self.scroll,
         );
         // The clamp inside the layout is authoritative, so the offset cannot
@@ -368,7 +382,8 @@ impl Panel {
                 self.stats,
                 &|text, width, px, max_lines| self.text_height(text, width, px, max_lines),
             )
-            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1),
+            .with_enabled_tabs(self.enabled_tabs.0, self.enabled_tabs.1, self.enabled_tabs.2)
+            .with_airpods(&self.airpods),
             self.scroll,
         );
         self.scroll = scene.scroll;
@@ -395,6 +410,7 @@ impl Panel {
         let (placeholder, empty) = match scene.tab {
             Tab::Clipboard => ("搜索剪贴板…", "还没有记录"),
             Tab::Todo => ("添加任务，回车确认", self.page.empty()),
+            Tab::AirPods => ("", ""),
         };
         let Some(painter) = self.painter.as_mut() else {
             return;
@@ -406,6 +422,7 @@ impl Panel {
             scene,
             &self.clips,
             &self.todos,
+            (scene.tab == Tab::AirPods).then_some(&self.airpods),
             &self.metrics,
             &self.palette,
             &self.interaction,
@@ -420,6 +437,7 @@ impl Panel {
                         scene,
                         &self.clips,
                         &self.todos,
+                        (scene.tab == Tab::AirPods).then_some(&self.airpods),
                         &self.metrics,
                         &self.palette,
                         &self.interaction,
@@ -455,6 +473,39 @@ impl Panel {
         if let Some(tab) = scene.tab_at(x, y) {
             return Hit::Tab(tab);
         }
+        if scene.scroll_max > 0.0 {
+            let track = beautify_ui::Rect::new(
+                scene.scrollbar.left,
+                scene.list.top,
+                scene.scrollbar.right,
+                scene.list.bottom,
+            );
+            if track.contains(x, y) {
+                return Hit::Scrollbar {
+                    y,
+                    on_thumb: scene.scrollbar.contains(x, y),
+                };
+            }
+        }
+        if let Some(ap) = scene.airpods.as_ref() {
+            if ap.settings_btn.contains(x, y) {
+                return Hit::AirPods(AirPodsControl::OpenSettings);
+            }
+            if scene.list.contains(x, y) {
+                if ap.connect_btn.contains(x, y) {
+                    return Hit::AirPods(AirPodsControl::ConnectOrDisconnect);
+                }
+                if ap.audio_btn.contains(x, y) {
+                    return Hit::AirPods(AirPodsControl::SwitchAudio);
+                }
+                for (toggle, _, row_rect, _) in ap.toggle_rows {
+                    if row_rect.contains(x, y) {
+                        return Hit::AirPods(AirPodsControl::Toggle(toggle));
+                    }
+                }
+            }
+            return Hit::Nothing;
+        }
         if scene.field.contains(x, y) {
             return Hit::Field;
         }
@@ -471,23 +522,6 @@ impl Panel {
             .is_some_and(|(_, rect)| rect.contains(x, y))
         {
             return Hit::FooterButton;
-        }
-        // The scrollbar lives over the right edge of the list, so it is asked
-        // before the rows: the thumb grabs and drags, and the track jumps the
-        // thumb to the press and then grabs it there.
-        if scene.scroll_max > 0.0 {
-            let track = beautify_ui::Rect::new(
-                scene.scrollbar.left,
-                scene.list.top,
-                scene.scrollbar.right,
-                scene.list.bottom,
-            );
-            if track.contains(x, y) {
-                return Hit::Scrollbar {
-                    y,
-                    on_thumb: scene.scrollbar.contains(x, y),
-                };
-            }
         }
         match scene.row_at(x, y) {
             Some(row) => {
@@ -556,6 +590,25 @@ impl Panel {
             }
             Hit::RowButton { target, icon } => self.click_button(target, icon),
             Hit::Row(target) => self.click_row(target),
+            Hit::AirPods(control) => {
+                match control {
+                    AirPodsControl::ConnectOrDisconnect => {
+                        if self.airpods.snapshot.connected {
+                            self.host.disconnect_airpods();
+                        } else {
+                            self.host.connect_airpods();
+                        }
+                    }
+                    AirPodsControl::SwitchAudio => self.host.switch_airpods_audio(),
+                    AirPodsControl::Toggle(toggle) => self.host.toggle_airpods_setting(toggle),
+                    AirPodsControl::OpenSettings => {
+                        self.hide();
+                        self.host.open_airpods_settings();
+                        return;
+                    }
+                }
+                self.refresh();
+            }
             Hit::Nothing => {
                 self.commit_edit();
                 self.repaint();
@@ -647,6 +700,7 @@ impl Panel {
         let allowed = match tab {
             Tab::Todo => enabled.0,
             Tab::Clipboard => enabled.1,
+            Tab::AirPods => enabled.2,
         };
         if !allowed || self.tab == tab {
             return;
@@ -699,8 +753,27 @@ impl Panel {
         self.stop_scroll();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            SetTimer(Some(self.hwnd), IDLE_RELEASE_TIMER_ID, IDLE_RELEASE_DELAY_MS, None);
         }
         self.host.dismissed();
+    }
+
+    /// Release GPU/WIC surfaces and cached rows once the panel has remained hidden.
+    fn release_idle_resources(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), IDLE_RELEASE_TIMER_ID);
+        }
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return;
+        }
+        if let Some(painter) = self.painter.as_mut() {
+            painter.detach();
+        }
+        self.clips.clear();
+        self.clips.shrink_to_fit();
+        self.todos.clear();
+        self.todos.shrink_to_fit();
+        self.scene = None;
     }
 
     /// Highlight whatever is under the pointer. Returns whether anything moved.
@@ -714,6 +787,7 @@ impl Panel {
             self.interaction.hover_segment,
             self.interaction.hover_checkbox,
             self.interaction.hover_scrollbar,
+            self.interaction.hover_airpods,
         );
         let hit = if inside {
             self.hit_test(x, y)
@@ -746,6 +820,10 @@ impl Panel {
         // The thumb lights up under the pointer, the same hint that it is a
         // handle the rest of the panel gives its targets.
         self.interaction.hover_scrollbar = matches!(hit, Hit::Scrollbar { on_thumb: true, .. });
+        self.interaction.hover_airpods = match hit {
+            Hit::AirPods(c) => Some(c),
+            _ => None,
+        };
 
         previous
             != (
@@ -757,6 +835,7 @@ impl Panel {
                 self.interaction.hover_segment,
                 self.interaction.hover_checkbox,
                 self.interaction.hover_scrollbar,
+                self.interaction.hover_airpods,
             )
     }
 
@@ -1188,6 +1267,9 @@ impl Panel {
                 if wparam.0 == SCROLL_TIMER_ID {
                     self.scroll_glide_tick();
                     Some(LRESULT(0))
+                } else if wparam.0 == IDLE_RELEASE_TIMER_ID {
+                    self.release_idle_resources();
+                    Some(LRESULT(0))
                 } else {
                     None
                 }
@@ -1223,6 +1305,7 @@ impl Panel {
                     || self.interaction.hover_segment.is_some()
                     || self.interaction.hover_checkbox.is_some()
                     || self.interaction.hover_scrollbar
+                    || self.interaction.hover_airpods.is_some()
                 {
                     IDC_HAND
                 } else {
@@ -1265,6 +1348,9 @@ impl Panel {
                 Some(LRESULT(0))
             }
             WM_APP_SHOW => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), IDLE_RELEASE_TIMER_ID);
+                }
                 self.metrics = Metrics::new(unsafe { GetDpiForWindow(self.hwnd) });
                 let enabled = self.host.enabled_tabs();
                 let Some(wanted) = resolve_active_tab(self.host.remembered_tab(), enabled) else {
@@ -1278,15 +1364,22 @@ impl Panel {
                 } else {
                     self.refresh();
                 }
+                unsafe {
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
                 Some(LRESULT(0))
             }
             WM_APP_REFRESH => {
-                self.refresh();
+                if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+                    self.refresh();
+                }
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
                 self.host.system_theme_changed();
-                self.refresh();
+                if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+                    self.refresh();
+                }
                 Some(LRESULT(0))
             }
             WM_APP_HIDE | WM_CLOSE => {
@@ -1392,6 +1485,7 @@ fn run(
             SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
     }
     let mut message = MSG::default();
     loop {
@@ -1412,6 +1506,16 @@ fn run(
 
 thread_local! {
     static PUMP: std::cell::RefCell<Option<Panel>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn should_dismiss_on_outside_click(
+    rect: (i32, i32, i32, i32),
+    pt: (i32, i32),
+    on_widget_bar: bool,
+) -> bool {
+    let inside_flyout = pt.0 >= rect.0 && pt.0 < rect.2 && pt.1 >= rect.1 && pt.1 < rect.3;
+    !inside_flyout && !on_widget_bar
 }
 
 /// Borrow the thread-local panel, if it can be borrowed.
@@ -1466,10 +1570,11 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn resolve_active_tab(requested: Tab, enabled: (bool, bool)) -> Option<Tab> {
+fn resolve_active_tab(requested: Tab, enabled: (bool, bool, bool)) -> Option<Tab> {
     let is_enabled = |tab| match tab {
         Tab::Todo => enabled.0,
         Tab::Clipboard => enabled.1,
+        Tab::AirPods => enabled.2,
     };
     if is_enabled(requested) {
         Some(requested)
@@ -1477,6 +1582,8 @@ fn resolve_active_tab(requested: Tab, enabled: (bool, bool)) -> Option<Tab> {
         Some(Tab::Todo)
     } else if enabled.1 {
         Some(Tab::Clipboard)
+    } else if enabled.2 {
+        Some(Tab::AirPods)
     } else {
         None
     }
@@ -1496,17 +1603,30 @@ mod tests {
     #[test]
     fn resolve_active_tab_falls_back_or_returns_none() {
         assert_eq!(
-            resolve_active_tab(Tab::Clipboard, (true, true)),
+            resolve_active_tab(Tab::Clipboard, (true, true, true)),
             Some(Tab::Clipboard)
         );
         assert_eq!(
-            resolve_active_tab(Tab::Clipboard, (true, false)),
+            resolve_active_tab(Tab::Clipboard, (true, false, false)),
             Some(Tab::Todo)
         );
         assert_eq!(
-            resolve_active_tab(Tab::Todo, (false, true)),
+            resolve_active_tab(Tab::Todo, (false, true, false)),
             Some(Tab::Clipboard)
         );
-        assert_eq!(resolve_active_tab(Tab::Todo, (false, false)), None);
+        assert_eq!(
+            resolve_active_tab(Tab::Todo, (false, false, true)),
+            Some(Tab::AirPods)
+        );
+        assert_eq!(resolve_active_tab(Tab::Todo, (false, false, false)), None);
+    }
+
+    #[test]
+    fn outside_click_hook_predicate_respects_flyout_bounds_and_widget_bar() {
+        let rect = (100, 100, 480, 580);
+        assert!(!should_dismiss_on_outside_click(rect, (200, 300), false));
+        assert!(!should_dismiss_on_outside_click(rect, (50, 900), true));
+        assert!(should_dismiss_on_outside_click(rect, (50, 300), false));
+        assert!(should_dismiss_on_outside_click(rect, (480, 300), false));
     }
 }

@@ -3,18 +3,30 @@
 //! Claude Desktop, Gemini Web) surface completion and confirmation alerts cleanly.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use beautify_core::model::{AgentSource, AgentTask, AgentWorkState};
+use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
-use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
+use windows::UI::Notifications::{
+    KnownNotificationBindings, NotificationKinds, UserNotificationChangedEventArgs,
+};
 
 use crate::tracker::now_ms;
 use crate::watchers::find_window_for_source;
 
+/// Fallback poll interval if `NotificationChanged` event subscription is unavailable.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
 pub struct NotificationWatcher {
     listener: Option<UserNotificationListener>,
+    change_token: Option<i64>,
+    dirty: Arc<AtomicBool>,
+    last_poll: Instant,
     seen_ids: HashSet<u32>,
     access_denied_logged: bool,
 }
@@ -25,10 +37,21 @@ impl Default for NotificationWatcher {
     }
 }
 
+impl Drop for NotificationWatcher {
+    fn drop(&mut self) {
+        if let (Some(listener), Some(token)) = (self.listener.as_ref(), self.change_token.take()) {
+            let _ = listener.RemoveNotificationChanged(token);
+        }
+    }
+}
+
 impl NotificationWatcher {
     pub fn new() -> Self {
         let mut me = Self {
             listener: None,
+            change_token: None,
+            dirty: Arc::new(AtomicBool::new(false)),
+            last_poll: Instant::now() - FALLBACK_POLL_INTERVAL,
             seen_ids: HashSet::new(),
             access_denied_logged: false,
         };
@@ -61,6 +84,17 @@ impl NotificationWatcher {
                         }
                     }
                 }
+                let dirty_flag = Arc::clone(&self.dirty);
+                let handler = TypedEventHandler::<
+                    UserNotificationListener,
+                    UserNotificationChangedEventArgs,
+                >::new(move |_, _| {
+                    dirty_flag.store(true, Ordering::Release);
+                    Ok(())
+                });
+                if let Ok(token) = listener.NotificationChanged(&handler) {
+                    self.change_token = Some(token);
+                }
                 self.listener = Some(listener);
             }
             other => {
@@ -74,6 +108,14 @@ impl NotificationWatcher {
         let Some(listener) = self.listener.as_ref() else {
             return Vec::new();
         };
+        if self.change_token.is_some() {
+            if !self.dirty.swap(false, Ordering::AcqRel) {
+                return Vec::new();
+            }
+        } else if self.last_poll.elapsed() < FALLBACK_POLL_INTERVAL {
+            return Vec::new();
+        }
+        self.last_poll = Instant::now();
         let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
             return Vec::new();
         };
@@ -83,6 +125,7 @@ impl NotificationWatcher {
         let Ok(size) = list.Size() else {
             return Vec::new();
         };
+        let mut live_ids = HashSet::with_capacity(size as usize);
         let mut out = Vec::new();
         for i in 0..size {
             let Ok(notif) = list.GetAt(i) else {
@@ -91,6 +134,7 @@ impl NotificationWatcher {
             let Ok(id) = notif.Id() else {
                 continue;
             };
+            live_ids.insert(id);
             if !self.seen_ids.insert(id) {
                 continue;
             }
@@ -106,6 +150,8 @@ impl NotificationWatcher {
                 out.push(task);
             }
         }
+        // Evict dismissed toast IDs so `seen_ids` stays bounded over long uptime.
+        self.seen_ids.retain(|id| live_ids.contains(id));
         out
     }
 }

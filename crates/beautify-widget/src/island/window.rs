@@ -17,16 +17,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
-    TranslateMessage, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, HTCLIENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, MA_ACTIVATE, MA_NOACTIVATE, MSG, OBJID_WINDOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongW, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, HC_ACTION, HHOOK, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, MA_ACTIVATE, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, SM_CMONITORS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
     WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -35,21 +37,26 @@ use beautify_core::model::{AgentSnapshot, AgentWorkState};
 use crate::island::layout::{self, IslandHit};
 use crate::island::paint::{IslandDrawParams, IslandEntrance, IslandPainter};
 use crate::layout::{screen_top_gap, Metrics, Transport};
-use crate::state::{IslandPresentation, WidgetState};
+use crate::state::{IslandNotice, IslandPresentation, WidgetState};
 use crate::surface::LayeredSurface;
 use crate::window::{easing_for, snap_bar_width, SpectrumMotion, WM_APP_DIRTY, WM_APP_SHUTDOWN};
 use crate::{Shared, TransportAction, WidgetAction};
 
 const WINDOW_CLASS: PCWSTR = w!("WinBeautify.Island");
-const WM_APP_FOREGROUND: u32 = WM_APP + 51;
+pub(crate) const WM_APP_FOREGROUND: u32 = WM_APP + 51;
+pub const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 52;
+pub(crate) const WM_APP_LOCATION_CHANGE: u32 = WM_APP + 53;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const TIMER_ANIMATE: usize = 11;
 const TIMER_SAFETY: usize = 12;
 const TIMER_FULLSCREEN: usize = 13;
-const TIMER_PROGRESS: usize = 14;
-const TIMER_PULSE: usize = 15;
+const TIMER_TICK: usize = 14;
 const TIMER_CURSOR: usize = 16;
+const TIMER_AIRPODS: usize = 17;
+const TIMER_NOTICE: usize = 18;
+const TIMER_SURFACE_SHRINK: usize = 19;
+const TIMER_IDLE_RELEASE: usize = 20;
 
 const ANIMATE_MS: u32 = 12;
 const SAFETY_MS: u32 = 1500;
@@ -57,7 +64,26 @@ const FULLSCREEN_DEBOUNCE_MS: u32 = 80;
 const PROGRESS_TICK_MS: u32 = 125;
 const PULSE_TICK_MS: u32 = 80;
 const CURSOR_POLL_MS: u32 = 140;
+const AIRPODS_TICK_MS: u32 = 400;
+const NOTICE_TICK_MS: u32 = 250;
+const SURFACE_SHRINK_DELAY_MS: u32 = 2000;
+const IDLE_RELEASE_DELAY_MS: u32 = 3000;
 const DT_SECS: f32 = 0.012;
+
+fn should_auto_collapse_on_airpods_end(
+    has_airpods: bool,
+    expanded: bool,
+    airpods_auto_expanded: bool,
+    has_media: bool,
+    has_agents: bool,
+    dragging_seek: bool,
+    holding_hover: bool,
+) -> bool {
+    if has_airpods || !expanded || dragging_seek || holding_hover {
+        return false;
+    }
+    airpods_auto_expanded || (!has_media && !has_agents)
+}
 
 fn step_spring(
     val: &mut f32,
@@ -106,10 +132,18 @@ fn resolve_display(state: &WidgetState, pinned_monitor_id: Option<isize>) -> Opt
     shell::display_target(state.config.island.follow_cursor_monitor)
 }
 
-fn compute_geometry(state: &WidgetState, pinned_monitor_id: Option<isize>) -> Option<IslandGeometry> {
+fn compute_geometry(
+    state: &WidgetState,
+    pinned_monitor_id: Option<isize>,
+    expanded_surface: bool,
+) -> Option<IslandGeometry> {
     let target = resolve_display(state, pinned_monitor_id)?;
     let metrics = layout::island_metrics(&state.config, target.dpi);
-    let (width, height) = layout::window_size(&state.config, &metrics);
+    let (width, height) = if expanded_surface {
+        layout::window_size(&state.config, &metrics)
+    } else {
+        layout::collapsed_window_size(&state.config, &metrics)
+    };
     let x = target.work.left + (target.work.width() - width as i32) / 2 + state.config.widget.offset_x;
     let y = target.work.top + screen_top_gap(target.dpi) + state.config.widget.offset_y;
     Some(IslandGeometry {
@@ -122,28 +156,58 @@ fn compute_geometry(state: &WidgetState, pinned_monitor_id: Option<isize>) -> Op
     })
 }
 
+#[derive(Clone)]
+enum RetainedSplit {
+    Agents(Arc<AgentSnapshot>),
+    AirPods,
+    Notice(IslandNotice),
+}
+
+impl RetainedSplit {
+    fn as_agents(&self) -> Option<&AgentSnapshot> {
+        match self {
+            RetainedSplit::Agents(snap) => Some(snap.as_ref()),
+            RetainedSplit::AirPods | RetainedSplit::Notice(_) => None,
+        }
+    }
+
+    fn as_notice(&self) -> Option<&IslandNotice> {
+        match self {
+            RetainedSplit::Notice(notice) => Some(notice),
+            RetainedSplit::Agents(_) | RetainedSplit::AirPods => None,
+        }
+    }
+}
+
 struct IslandPump {
     hwnd: HWND,
     shared: Arc<Shared>,
     surface: Option<LayeredSurface>,
     painter: IslandPainter,
     geometry: Option<IslandGeometry>,
+    /// True while the backing DIB/WIC surface is allocated at full expanded-card height.
+    expanded_surface: bool,
     visible: bool,
     expanded: bool,
     card_t: f32,
     card_vel: f32,
     split_sep: f32,
     split_vel: f32,
-    retained_split: Option<(Arc<AgentSnapshot>, f32)>,
+    retained_split: Option<(RetainedSplit, f32)>,
     pill_width: f32,
     target_pill_width: f32,
     split_width: f32,
     target_split_width: f32,
     easing: f32,
     animating: bool,
-    progress_timer: bool,
-    pulse_timer: bool,
+    tick_interval_ms: u32,
     cursor_timer: bool,
+    airpods_timer: bool,
+    notice_timer: bool,
+    airpods_auto_expanded: bool,
+    notice_hover_expanded: bool,
+    notice_detail_lines: usize,
+    last_airpods_popup_seq: u64,
     active_monitor_id: Option<isize>,
     pending_monitor: Option<(isize, Instant)>,
     enter_started_at: Option<Instant>,
@@ -224,8 +288,30 @@ impl IslandPump {
 
     fn expand(&mut self) {
         if self.expanded {
+            // A manual click promotes auto-expanded AirPods or hover-expanded notice
+            // into user-held expanded mode.
+            self.airpods_auto_expanded = false;
+            if self.notice_hover_expanded {
+                self.notice_hover_expanded = false;
+                self.set_noactivate(false);
+                self.sync_outside_hook();
+                unsafe {
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+            }
             return;
         }
+        self.begin_expand(false);
+    }
+
+    fn expand_from_notice_hover(&mut self) {
+        if self.expanded {
+            return;
+        }
+        self.begin_expand(true);
+    }
+
+    fn begin_expand(&mut self, from_hover: bool) {
         if let Some(started) = self.enter_started_at.take() {
             if let Some(g) = self.geometry {
                 let state = self.shared.snapshot();
@@ -242,13 +328,36 @@ impl IslandPump {
             }
         }
         self.expanded = true;
-        self.set_noactivate(false);
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
+        self.airpods_auto_expanded = false;
+        self.notice_hover_expanded = from_hover;
+        self.promote_expanded_surface();
+        if !from_hover {
+            self.set_noactivate(false);
+            self.sync_outside_hook();
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
         }
+        self.sync_notice_pause();
         self.sync_progress_timer();
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        let mut dispatch_dismiss = false;
+        {
+            let mut st = self.shared.state.write();
+            if st.airpods_expand_seq > st.airpods_dismiss_seq {
+                st.airpods_dismiss_seq = st.airpods_expand_seq;
+                dispatch_dismiss = true;
+            } else if st.has_airpods_card_at(now_ms) {
+                dispatch_dismiss = true;
+            }
+        }
+        if dispatch_dismiss {
+            self.shared.dispatch(WidgetAction::DismissAirPodsPopup);
+        }
         let state = self.shared.snapshot();
         self.sync_cursor_timer(&state);
+        self.sync_airpods_timer(&state);
+        self.sync_notice_timer(&state);
         if !self.kick_animation() {
             self.draw();
         }
@@ -259,18 +368,133 @@ impl IslandPump {
             return;
         }
         self.expanded = false;
+        self.airpods_auto_expanded = false;
+        self.notice_hover_expanded = false;
         self.dragging_seek = false;
         self.hover = None;
         unsafe {
             let _ = ReleaseCapture();
         }
         self.set_noactivate(true);
+        self.sync_outside_hook();
+        self.sync_notice_pause();
         self.sync_progress_timer();
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        let mut dispatch_dismiss = false;
+        {
+            let mut st = self.shared.state.write();
+            if st.airpods_expand_seq > st.airpods_dismiss_seq {
+                st.airpods_dismiss_seq = st.airpods_expand_seq;
+                dispatch_dismiss = true;
+            } else if st.has_airpods_card_at(now_ms) {
+                dispatch_dismiss = true;
+            }
+        }
+        if dispatch_dismiss {
+            self.shared.dispatch(WidgetAction::DismissAirPodsPopup);
+        }
         let state = self.shared.snapshot();
         self.sync_cursor_timer(&state);
+        self.sync_airpods_timer(&state);
+        self.sync_notice_timer(&state);
         if !self.kick_animation() {
             self.draw();
         }
+    }
+
+    fn sync_notice_pause(&self) {
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        let mut st = self.shared.state.write();
+        let pres = st.island_presentation_at(now_ms);
+        let hovering_notice = matches!(self.hover, Some(IslandHit::NoticeBadge))
+            || (self.hover == Some(IslandHit::Expand) && pres == IslandPresentation::NoticeBanner);
+        let should_pause = self.visible && (self.expanded || hovering_notice);
+        let Some(notice) = st.notice.as_mut() else {
+            return;
+        };
+        if should_pause {
+            if notice.paused_remaining_ms.is_none() && now_ms < notice.expires_at_ms {
+                let rem = notice.expires_at_ms.saturating_sub(now_ms).max(800);
+                notice.paused_remaining_ms = Some(rem);
+            }
+        } else if let Some(rem) = notice.paused_remaining_ms.take() {
+            notice.expires_at_ms = now_ms.saturating_add(rem.max(1_200));
+        }
+    }
+
+    /// Ensure the layered surface covers the full expanded-card height before an expand animation starts.
+    fn promote_expanded_surface(&mut self) {
+        unsafe { KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok() };
+        if self.expanded_surface && self.surface.is_some() {
+            return;
+        }
+        self.expanded_surface = true;
+        let state = self.shared.snapshot();
+        let pin = self.effective_monitor_pin(&state);
+        if let Some(geometry) = compute_geometry(&state, pin, true) {
+            let size_changed = self
+                .geometry
+                .map(|g| (g.width, g.height) != (geometry.width, geometry.height))
+                .unwrap_or(true);
+            self.geometry = Some(geometry);
+            if size_changed || self.surface.is_none() {
+                if let Ok(surface) = unsafe {
+                    LayeredSurface::new(self.hwnd, geometry.width as i32, geometry.height as i32)
+                } {
+                    self.surface = Some(surface);
+                }
+            }
+        }
+    }
+
+    fn schedule_surface_shrink(&self) {
+        if self.expanded_surface && !self.expanded && self.card_t <= 0.004 && !self.animating {
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    TIMER_SURFACE_SHRINK,
+                    SURFACE_SHRINK_DELAY_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn shrink_to_collapsed_surface(&mut self) {
+        unsafe { KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok() };
+        if !self.visible || self.expanded || self.card_t > 0.004 || !self.expanded_surface {
+            return;
+        }
+        self.expanded_surface = false;
+        let state = self.shared.snapshot();
+        let pin = self.effective_monitor_pin(&state);
+        if let Some(geometry) = compute_geometry(&state, pin, false) {
+            self.geometry = Some(geometry);
+            match unsafe {
+                LayeredSurface::new(self.hwnd, geometry.width as i32, geometry.height as i32)
+            } {
+                Ok(surface) => {
+                    self.surface = Some(surface);
+                    self.draw();
+                }
+                Err(e) => {
+                    tracing::error!("could not shrink island surface: {e}");
+                }
+            }
+        }
+    }
+
+    fn release_hidden_surface(&mut self) {
+        unsafe {
+            KillTimer(Some(self.hwnd), TIMER_IDLE_RELEASE).ok();
+            KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok();
+        }
+        if self.visible {
+            return;
+        }
+        self.surface = None;
+        self.expanded_surface = false;
+        self.painter.release_frame();
     }
 
     fn sync_visibility(&mut self, state: &WidgetState) -> bool {
@@ -280,6 +504,9 @@ impl IslandPump {
             if self.visible {
                 self.visible = false;
                 self.expanded = false;
+                self.airpods_auto_expanded = false;
+                self.notice_hover_expanded = false;
+                self.notice_detail_lines = 0;
                 self.card_t = 0.0;
                 self.card_vel = 0.0;
                 self.split_sep = 0.0;
@@ -289,16 +516,27 @@ impl IslandPump {
                 self.dragging_seek = false;
                 self.hover = None;
                 self.set_noactivate(true);
+                self.sync_outside_hook();
                 unsafe {
                     let _ = ReleaseCapture();
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok();
+                    SetTimer(
+                        Some(self.hwnd),
+                        TIMER_IDLE_RELEASE,
+                        IDLE_RELEASE_DELAY_MS,
+                        None,
+                    );
                 }
                 self.sync_progress_timer();
                 self.sync_pulse_timer();
+                self.sync_airpods_timer(state);
+                self.sync_notice_timer(state);
             }
             self.sync_cursor_timer(state);
             return false;
         }
+        unsafe { KillTimer(Some(self.hwnd), TIMER_IDLE_RELEASE).ok() };
         if !self.visible {
             self.visible = true;
             unsafe {
@@ -306,27 +544,64 @@ impl IslandPump {
             }
         }
         self.sync_cursor_timer(state);
+        self.sync_airpods_timer(state);
+        self.sync_notice_timer(state);
         true
     }
 
     fn measure_pill_and_split(&mut self, state: &WidgetState, metrics: &Metrics) -> (f32, f32) {
-        let presentation = state.island_presentation();
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        let presentation = state.island_presentation_at(now_ms);
+        if presentation == IslandPresentation::NoticeBanner {
+            if let Some(notice) = state.active_notice_at(now_ms) {
+                let tw = self.painter.measure_chip_line(&notice.title, metrics.scale);
+                return (layout::split_notice_pill_width(tw, metrics), 0.0);
+            }
+        }
         if presentation == IslandPresentation::AgentBanner {
             let chips = state.island_agent_chips();
             if !chips.is_empty() {
                 let specs = self.painter.measure_chip_specs(&chips, metrics);
-                return (layout::collapsed_agent_chips_width(&specs, metrics), 0.0);
+                let pill_w = layout::collapsed_agent_chips_width(&specs, metrics);
+                let split_w = state
+                    .has_notice_split_at(now_ms)
+                    .then(|| state.active_notice_at(now_ms))
+                    .flatten()
+                    .map(|n| {
+                        let tw = self.painter.measure_chip_line(&n.title, metrics.scale);
+                        layout::split_notice_pill_width(tw, metrics)
+                    })
+                    .unwrap_or(0.0);
+                return (pill_w, split_w);
             }
         }
-        let split_w = if presentation == IslandPresentation::MediaWithAgentSplit {
-            let chips = state.island_agent_chips();
-            let specs = self.painter.measure_chip_specs(&chips, metrics);
-            layout::collapsed_agent_chips_width(&specs, metrics)
+        let split_w = if state.has_notice_split_at(now_ms) {
+            state
+                .active_notice_at(now_ms)
+                .map(|n| {
+                    let tw = self.painter.measure_chip_line(&n.title, metrics.scale);
+                    layout::split_notice_pill_width(tw, metrics)
+                })
+                .unwrap_or(0.0)
         } else {
-            0.0
+            match presentation {
+                IslandPresentation::MediaWithAgentSplit => {
+                    let chips = state.island_agent_chips();
+                    let specs = self.painter.measure_chip_specs(&chips, metrics);
+                    layout::collapsed_agent_chips_width(&specs, metrics)
+                }
+                IslandPresentation::MediaWithAirPodsSplit => {
+                    let label = state.airpods.compact_label();
+                    let tw = self.painter.measure_chip_line(&label, metrics.scale);
+                    layout::split_airpods_pill_width(tw, metrics)
+                }
+                _ => 0.0,
+            }
         };
-        let show_spectrum = presentation != IslandPresentation::AgentBanner
-            && state.config.media.enabled
+        let show_spectrum = !matches!(
+            presentation,
+            IslandPresentation::AgentBanner | IslandPresentation::AirPodsBanner
+        ) && state.config.media.enabled
             && state.config.media.show_spectrum;
         let line = state.island_collapsed_text().unwrap_or_default();
         let text_w = if line.is_empty() {
@@ -345,7 +620,10 @@ impl IslandPump {
                 }
             }
         };
-        let preview = presentation != IslandPresentation::AgentBanner && state.lyric_width_preview;
+        let preview = !matches!(
+            presentation,
+            IslandPresentation::AgentBanner | IslandPresentation::AirPodsBanner
+        ) && state.lyric_width_preview;
         let pill_w =
             layout::collapsed_width_for(&state.config, metrics, text_w, preview, show_spectrum);
         (pill_w, split_w)
@@ -358,7 +636,15 @@ impl IslandPump {
             return false;
         }
         let pin = self.effective_monitor_pin(&state);
-        let Some(geometry) = compute_geometry(&state, pin) else {
+        let now_ms_check = beautify_core::now_millis().max(0) as u64;
+        let will_auto_expand_airpods =
+            state.airpods.popup_seq != self.last_airpods_popup_seq
+                && state.has_airpods_island(now_ms_check);
+        if self.expanded || self.card_t > 0.004 || will_auto_expand_airpods {
+            self.expanded_surface = true;
+            unsafe { KillTimer(Some(self.hwnd), TIMER_SURFACE_SHRINK).ok() };
+        }
+        let Some(geometry) = compute_geometry(&state, pin, self.expanded_surface) else {
             self.surface = None;
             return false;
         };
@@ -391,38 +677,112 @@ impl IslandPump {
         }
 
         let metrics = layout::island_metrics(&state.config, geometry.dpi);
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        self.notice_detail_lines = state
+            .active_notice_at(now_ms)
+            .map(|n| self.painter.wrap_notice_detail(n, &metrics).len())
+            .unwrap_or(0);
         let (target_pill_w, target_split_w) = self.measure_pill_and_split(&state, &metrics);
         self.target_pill_width = target_pill_w;
         self.target_split_width = target_split_w;
-        let want_split_now =
-            state.island_presentation() == IslandPresentation::MediaWithAgentSplit && target_split_w > 0.0;
+        let pres = state.island_presentation_at(now_ms);
+        let notice_split = state.has_notice_split_at(now_ms);
+        let want_split_now = (notice_split
+            || matches!(
+                pres,
+                IslandPresentation::MediaWithAgentSplit | IslandPresentation::MediaWithAirPodsSplit
+            ))
+            && target_split_w > 0.0;
+        let next_split = || {
+            if notice_split {
+                if let Some(n) = state.active_notice_at(now_ms) {
+                    return RetainedSplit::Notice(n.clone());
+                }
+            }
+            match pres {
+                IslandPresentation::MediaWithAirPodsSplit => RetainedSplit::AirPods,
+                _ => RetainedSplit::Agents(Arc::clone(&state.agents)),
+            }
+        };
         if !was_visible {
             self.replay_entrance(&state, geometry.dpi);
             self.retained_split = if want_split_now {
-                Some((Arc::clone(&state.agents), target_split_w))
+                Some((next_split(), target_split_w))
             } else {
                 None
             };
         } else {
             self.pill_width = snap_bar_width(self.pill_width, self.target_pill_width);
             if want_split_now {
-                self.retained_split = Some((Arc::clone(&state.agents), target_split_w));
+                self.retained_split = Some((next_split(), target_split_w));
                 self.split_width = snap_bar_width(self.split_width, target_split_w);
             } else if self.split_sep <= 0.004 && self.enter_started_at.is_none() {
                 self.retained_split = None;
                 self.split_width = 0.0;
             }
         }
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        if state.airpods.popup_seq != self.last_airpods_popup_seq {
+            self.last_airpods_popup_seq = state.airpods.popup_seq;
+            if state.has_airpods_island(now_ms) {
+                let was_expanded = self.expanded;
+                self.enter_started_at = None;
+                self.pill_width = self.target_pill_width;
+                self.expanded = true;
+                self.airpods_auto_expanded = !was_expanded;
+                self.set_noactivate(false);
+                self.sync_outside_hook();
+                self.sync_progress_timer();
+                self.sync_cursor_timer(&state);
+            }
+        } else if should_auto_collapse_on_airpods_end(
+            state.has_airpods_island(now_ms),
+            self.expanded,
+            self.airpods_auto_expanded,
+            state.island_has_media(),
+            state.island_has_agents(),
+            self.dragging_seek,
+            matches!(
+                self.hover,
+                Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
+            ),
+        ) {
+            self.expanded = false;
+            self.airpods_auto_expanded = false;
+            self.hover = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.set_noactivate(true);
+            self.sync_outside_hook();
+            if state.airpods.lid_open {
+                self.shared.dispatch(WidgetAction::DismissAirPodsPopup);
+            }
+        }
+        self.sync_notice_pause();
+        let state = self.shared.snapshot();
         self.easing = easing_for(state.config.widget.animation_ms);
         self.target_spectrum = state.spectrum_bars();
         self.sync_progress_timer();
         self.sync_pulse_timer();
         self.sync_cursor_timer(&state);
+        self.sync_airpods_timer(&state);
+        self.sync_notice_timer(&state);
         moved || size_changed
     }
 
+    fn sync_outside_hook(&self) {
+        if self.visible && self.expanded {
+            install_island_outside_hook(self.hwnd);
+        } else {
+            uninstall_island_outside_hook();
+        }
+    }
+
     fn sync_cursor_timer(&mut self, state: &WidgetState) {
-        let want = state.island_presentation() != IslandPresentation::Hidden
+        let multi_monitor = unsafe { GetSystemMetrics(SM_CMONITORS) } > 1;
+        let want = multi_monitor
+            && state.island_presentation() != IslandPresentation::Hidden
             && state.config.island.follow_cursor_monitor
             && !self.expanded;
         if want && !self.cursor_timer {
@@ -434,44 +794,84 @@ impl IslandPump {
         }
     }
 
-    fn sync_pulse_timer(&mut self) {
+    fn sync_tick_timer(&mut self) {
         let state = self.shared.snapshot();
-        let want = self.visible
+        let want_pulse = self.visible
             && state.island_has_agents()
             && state
                 .agents
                 .tasks
                 .iter()
                 .any(|t| t.state == AgentWorkState::Working);
-        if want && !self.pulse_timer {
-            self.pulse_timer = true;
-            unsafe { SetTimer(Some(self.hwnd), TIMER_PULSE, PULSE_TICK_MS, None) };
-        } else if !want && self.pulse_timer {
-            self.pulse_timer = false;
-            unsafe { KillTimer(Some(self.hwnd), TIMER_PULSE).ok() };
-        }
-    }
-
-    fn sync_progress_timer(&mut self) {
-        let state = self.shared.snapshot();
-        let want = self.visible
+        let want_progress = self.visible
             && self.expanded
             && !self.dragging_seek
             && state.island_has_media()
             && state.is_playing();
-        if want && !self.progress_timer {
-            self.progress_timer = true;
-            unsafe { SetTimer(Some(self.hwnd), TIMER_PROGRESS, PROGRESS_TICK_MS, None) };
-        } else if !want && self.progress_timer {
-            self.progress_timer = false;
-            unsafe { KillTimer(Some(self.hwnd), TIMER_PROGRESS).ok() };
+        let want_ms = if want_pulse {
+            PULSE_TICK_MS
+        } else if want_progress {
+            PROGRESS_TICK_MS
+        } else {
+            0
+        };
+        if want_ms > 0 {
+            if self.tick_interval_ms != want_ms {
+                self.tick_interval_ms = want_ms;
+                unsafe { SetTimer(Some(self.hwnd), TIMER_TICK, want_ms, None) };
+            }
+        } else if self.tick_interval_ms != 0 {
+            self.tick_interval_ms = 0;
+            unsafe { KillTimer(Some(self.hwnd), TIMER_TICK).ok() };
         }
+    }
+
+    fn sync_pulse_timer(&mut self) {
+        self.sync_tick_timer();
+    }
+
+    fn sync_airpods_timer(&mut self, state: &WidgetState) {
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+        let holding_hover = matches!(
+            self.hover,
+            Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
+        );
+        let want = self.visible
+            && ((state.airpods.popup_until_ms > now_ms && state.has_airpods_island(now_ms))
+                || (self.expanded && self.airpods_auto_expanded && holding_hover));
+        if want && !self.airpods_timer {
+            self.airpods_timer = true;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_AIRPODS, AIRPODS_TICK_MS, None) };
+        } else if !want && self.airpods_timer {
+            self.airpods_timer = false;
+            unsafe { KillTimer(Some(self.hwnd), TIMER_AIRPODS).ok() };
+        }
+    }
+
+    fn sync_notice_timer(&mut self, state: &WidgetState) {
+        let want = self.visible && state.notice.is_some();
+        if want && !self.notice_timer {
+            self.notice_timer = true;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_NOTICE, NOTICE_TICK_MS, None) };
+        } else if !want && self.notice_timer {
+            self.notice_timer = false;
+            unsafe { KillTimer(Some(self.hwnd), TIMER_NOTICE).ok() };
+        }
+    }
+
+    fn sync_progress_timer(&mut self) {
+        self.sync_tick_timer();
     }
 
     fn kick_animation(&mut self) -> bool {
         let state = self.shared.snapshot();
+        let now_ms = beautify_core::now_millis().max(0) as u64;
         let want_split = !self.expanded
-            && state.island_presentation() == IslandPresentation::MediaWithAgentSplit
+            && (state.has_notice_split_at(now_ms)
+                || matches!(
+                    state.island_presentation_at(now_ms),
+                    IslandPresentation::MediaWithAgentSplit | IslandPresentation::MediaWithAirPodsSplit
+                ))
             && self.target_split_width > 0.0;
         let target_card = if self.expanded { 1.0 } else { 0.0 };
         let target_sep = if want_split { 1.0 } else { 0.0 };
@@ -500,7 +900,7 @@ impl IslandPump {
             return ((self.drag_ratio * duration as f32).round() as i64).clamp(0, duration);
         }
         if let Some((seek_ms, at)) = self.optimistic_seek {
-            if at.elapsed() < Duration::from_millis(650) {
+            if at.elapsed() < Duration::from_millis(1200) {
                 return seek_ms;
             }
             self.optimistic_seek = None;
@@ -521,19 +921,32 @@ impl IslandPump {
         let metrics = layout::island_metrics(&state.config, geom.dpi);
         let pres = state.island_presentation();
         let has_media = state.island_has_media();
+        let has_airpods = state.has_airpods_card();
+        let airpods_anc = state.airpods.model.supports_anc();
         let agent_count = if state.island_has_agents() {
             state.agents.tasks.len()
         } else {
             0
         };
-        let split_w = if pres == IslandPresentation::MediaWithAgentSplit && agent_count > 0 {
+        let split_w = if state.has_notice_split()
+            || (pres == IslandPresentation::MediaWithAgentSplit && agent_count > 0)
+            || pres == IslandPresentation::MediaWithAirPodsSplit
+        {
             self.split_width.max(self.target_split_width)
         } else if let Some((_, rw)) = self.retained_split.as_ref() {
             *rw
         } else {
             0.0
         };
-        let card_h = layout::expanded_card_height(has_media, agent_count, &metrics);
+        let notice_lines = state.active_notice().map(|_| self.notice_detail_lines);
+        let card_h = layout::expanded_card_height_with_notice(
+            has_media,
+            has_airpods,
+            airpods_anc,
+            agent_count,
+            notice_lines,
+            &metrics,
+        );
         let (shell, _, badge) = layout::morphed_shell_liquid(
             geom.window_rect(),
             self.pill_width,
@@ -554,9 +967,24 @@ impl IslandPump {
         } else {
             0
         };
-        layout::hit_test_full(
+        let badge_is_notice = matches!(
+            self.retained_split.as_ref().map(|(s, _)| s),
+            Some(RetainedSplit::Notice(_))
+        ) || state.has_notice_split();
+        let badge_is_airpods = !badge_is_notice
+            && (state.island_presentation() == IslandPresentation::MediaWithAirPodsSplit
+                || matches!(
+                    self.retained_split.as_ref().map(|(s, _)| s),
+                    Some(RetainedSplit::AirPods)
+                ));
+        let airpods_model = state.has_airpods_card().then_some(state.airpods.model);
+        layout::hit_test_with_notice(
             shell,
             badge.filter(|_| self.split_sep > 0.35),
+            badge_is_airpods,
+            badge_is_notice,
+            airpods_model,
+            state.has_notice(),
             self.card_t,
             state.island_has_media(),
             state.config.media.enabled && state.config.media.show_spectrum,
@@ -646,7 +1074,14 @@ impl IslandPump {
         let hover = self.hover;
         let dragging_seek = self.dragging_seek;
         let spectrum_bars = self.spectrum_motion.bars().to_vec();
-        let split_agents = self.retained_split.as_ref().map(|(snap, _)| snap.as_ref());
+        let split_agents = self
+            .retained_split
+            .as_ref()
+            .and_then(|(s, _)| s.as_agents());
+        let split_notice = self
+            .retained_split
+            .as_ref()
+            .and_then(|(s, _)| s.as_notice());
         let surface = self.surface.as_mut().expect("just checked");
 
         let res = self.painter.render(
@@ -659,6 +1094,7 @@ impl IslandPump {
                 split_width: split_w,
                 split_sep,
                 split_agents,
+                split_notice,
                 expand_t,
                 position_ms: pos_ms,
                 pulse,
@@ -738,6 +1174,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         surface: None,
         painter,
         geometry: None,
+        expanded_surface: false,
         visible: false,
         expanded: false,
         card_t: 0.0,
@@ -751,9 +1188,14 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         target_split_width: 0.0,
         easing: 0.28,
         animating: false,
-        progress_timer: false,
-        pulse_timer: false,
+        tick_interval_ms: 0,
         cursor_timer: false,
+        airpods_timer: false,
+        notice_timer: false,
+        airpods_auto_expanded: false,
+        notice_hover_expanded: false,
+        notice_detail_lines: 0,
+        last_airpods_popup_seq: 0,
         active_monitor_id: None,
         pending_monitor: None,
         enter_started_at: None,
@@ -775,7 +1217,11 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
     });
 
     unsafe { SetTimer(Some(hwnd), TIMER_SAFETY, SAFETY_MS, None) };
-    let hooks = install_fullscreen_hooks();
+    let hooks = if shared.external_window_events.load(Ordering::Acquire) {
+        Vec::new()
+    } else {
+        install_fullscreen_hooks()
+    };
 
     let mut msg = MSG::default();
     loop {
@@ -794,13 +1240,17 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
             let _ = UnhookWinEvent(h);
         }
     }
+    uninstall_island_outside_hook();
     unsafe {
         KillTimer(Some(hwnd), TIMER_ANIMATE).ok();
         KillTimer(Some(hwnd), TIMER_SAFETY).ok();
         KillTimer(Some(hwnd), TIMER_FULLSCREEN).ok();
-        KillTimer(Some(hwnd), TIMER_PROGRESS).ok();
-        KillTimer(Some(hwnd), TIMER_PULSE).ok();
+        KillTimer(Some(hwnd), TIMER_TICK).ok();
         KillTimer(Some(hwnd), TIMER_CURSOR).ok();
+        KillTimer(Some(hwnd), TIMER_AIRPODS).ok();
+        KillTimer(Some(hwnd), TIMER_NOTICE).ok();
+        KillTimer(Some(hwnd), TIMER_SURFACE_SHRINK).ok();
+        KillTimer(Some(hwnd), TIMER_IDLE_RELEASE).ok();
     }
     ISLAND_PUMP.with(|slot| {
         if let Some(p) = slot.borrow_mut().as_mut() {
@@ -821,9 +1271,88 @@ thread_local! {
 }
 
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static ISLAND_OUTSIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static OUTSIDE_HOOK_HOST: parking_lot::RwLock<Option<(fn(isize), fn())>> =
+    parking_lot::RwLock::new(None);
+
+/// Host `WH_MOUSE_LL` on a non-rendering Win32 message thread (e.g. `app/src/host.rs`)
+/// so software D2D frames can never delay global mouse input or trigger silent hook removal.
+pub fn set_outside_hook_host(install: fn(isize), uninstall: fn()) {
+    *OUTSIDE_HOOK_HOST.write() = Some((install, uninstall));
+}
+
+unsafe extern "system" fn island_outside_mouse_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32
+        && matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_NCLBUTTONDOWN
+                | WM_NCRBUTTONDOWN
+        )
+    {
+        let raw = ISLAND_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_OUTSIDE_CLICK,
+                    WPARAM(pt.x as isize as usize),
+                    LPARAM(pt.y as isize),
+                );
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn install_island_outside_hook(hwnd: HWND) {
+    ISLAND_HWND.store(hwnd.0 as isize, Ordering::Release);
+    if let Some((install, _)) = *OUTSIDE_HOOK_HOST.read() {
+        install(hwnd.0 as isize);
+        return;
+    }
+    if ISLAND_OUTSIDE_HOOK.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if let Ok(hook) =
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(island_outside_mouse_hook), None, 0) }
+    {
+        ISLAND_OUTSIDE_HOOK.store(hook.0 as isize, Ordering::Release);
+    }
+}
+
+fn uninstall_island_outside_hook() {
+    if let Some((_, uninstall)) = *OUTSIDE_HOOK_HOST.read() {
+        uninstall();
+    }
+    let raw = ISLAND_OUTSIDE_HOOK.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+        }
+    }
+}
 
 fn with_pump<R>(f: impl FnOnce(&mut IslandPump) -> R) -> Option<R> {
-    ISLAND_PUMP.with(|slot| slot.borrow_mut().as_mut().map(f))
+    ISLAND_PUMP.with(|slot| {
+        let mut guard = slot.try_borrow_mut().ok()?;
+        let pump = guard.as_mut()?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(pump))) {
+            Ok(result) => Some(result),
+            Err(_) => {
+                tracing::error!("dynamic island pump panicked while handling window message");
+                None
+            }
+        }
+    })
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -917,6 +1446,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             LRESULT(0)
         }
+        WM_APP_LOCATION_CHANGE => {
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_FULLSCREEN, FULLSCREEN_DEBOUNCE_MS, None);
+            }
+            LRESULT(0)
+        }
         WM_APP_FOREGROUND => {
             unsafe { KillTimer(Some(hwnd), TIMER_FULLSCREEN).ok() };
             with_pump(|pump| {
@@ -925,6 +1460,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if pump.visible && (!was_visible || moved) {
                     pump.kick_animation();
                     pump.draw();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_OUTSIDE_CLICK => {
+            let sx = wparam.0 as isize as i32;
+            let sy = lparam.0 as isize as i32;
+            with_pump(|pump| {
+                if !pump.visible || !pump.expanded || pump.dragging_seek {
+                    return;
+                }
+                let Some(g) = pump.geometry else {
+                    pump.collapse();
+                    return;
+                };
+                let state = pump.shared.snapshot();
+                let lx = (sx - g.x) as f32;
+                let ly = (sy - g.y) as f32;
+                if pump.hit_test(lx, ly, &state).is_none() {
+                    pump.collapse();
                 }
             });
             LRESULT(0)
@@ -956,15 +1511,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             let interactive = with_pump(|pump| {
-                matches!(
-                    pump.hover,
+                let can_seek = || {
+                    let st = pump.shared.snapshot();
+                    st.media.can_seek && st.media.duration_ms > 0
+                };
+                match pump.hover {
                     Some(IslandHit::Expand)
-                        | Some(IslandHit::Collapse)
-                        | Some(IslandHit::Progress)
-                        | Some(IslandHit::Transport(_))
-                        | Some(IslandHit::AgentBadge)
-                        | Some(IslandHit::AgentItem(_))
-                )
+                    | Some(IslandHit::Collapse)
+                    | Some(IslandHit::Transport(_))
+                    | Some(IslandHit::AgentBadge)
+                    | Some(IslandHit::AgentItem(_))
+                    | Some(IslandHit::AirPodsBadge)
+                    | Some(IslandHit::AirPodsConnect)
+                    | Some(IslandHit::AirPodsIgnore)
+                    | Some(IslandHit::NoticeBadge) => true,
+                    Some(IslandHit::Progress) => can_seek(),
+                    _ => false,
+                }
             })
             .unwrap_or(false);
             unsafe {
@@ -1000,6 +1563,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let hit = pump.hit_test(lx, ly, &state);
                 if pump.hover != hit {
                     pump.hover = hit;
+                    let pres = state.island_presentation();
+                    if !pump.expanded
+                        && (hit == Some(IslandHit::NoticeBadge)
+                            || (hit == Some(IslandHit::Expand)
+                                && pres == IslandPresentation::NoticeBanner))
+                    {
+                        pump.expand_from_notice_hover();
+                        return;
+                    }
+                    if pump.notice_hover_expanded && hit.is_none() && pump.card_t > 0.90 {
+                        pump.collapse();
+                        return;
+                    }
+                    pump.sync_notice_pause();
                     pump.draw();
                 }
             });
@@ -1008,21 +1585,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSELEAVE => {
             with_pump(|pump| {
                 pump.tracking_leave = false;
+                if pump.notice_hover_expanded && !pump.dragging_seek {
+                    pump.collapse();
+                    return;
+                }
                 if pump.hover.take().is_some() && !pump.dragging_seek {
-                    pump.draw();
+                    pump.sync_notice_pause();
+                    let moved = pump.sync_state();
+                    if !pump.kick_animation() || moved {
+                        pump.draw();
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let mut need_capture = false;
             let outcome = with_pump(|pump| {
                 let (lx, ly) = local_cursor(pump)?;
                 let state = pump.shared.snapshot();
                 let hit = pump.hit_test(lx, ly, &state)?;
                 match hit {
-                    IslandHit::Expand | IslandHit::AgentBadge => {
+                    IslandHit::Expand
+                    | IslandHit::AgentBadge
+                    | IslandHit::AirPodsBadge
+                    | IslandHit::NoticeBadge => {
                         pump.expand();
                         None
+                    }
+                    IslandHit::AirPodsConnect => {
+                        if pump.airpods_auto_expanded {
+                            pump.collapse();
+                        }
+                        Some(WidgetAction::ConnectAirPods)
+                    }
+                    IslandHit::AirPodsIgnore => {
+                        pump.collapse();
+                        Some(WidgetAction::DismissAirPodsPopup)
                     }
                     IslandHit::Collapse => {
                         pump.collapse();
@@ -1034,16 +1633,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         task_id.map(WidgetAction::ActivateAgent)
                     }
                     IslandHit::Progress => {
-                        if state.media.duration_ms > 0 {
+                        if state.media.duration_ms > 0 && state.media.can_seek {
+                            pump.airpods_auto_expanded = false;
                             pump.dragging_seek = true;
                             pump.sync_progress_timer();
-                            let _ = unsafe { SetCapture(hwnd) };
+                            need_capture = true;
                             let _ = pump.seek_from_local_x(lx, &state);
                             pump.draw();
                         }
                         None
                     }
                     IslandHit::Transport(t) => {
+                        pump.airpods_auto_expanded = false;
                         let act = match t {
                             Transport::Previous => TransportAction::Previous,
                             Transport::Toggle => TransportAction::Toggle,
@@ -1056,20 +1657,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             })
             .flatten();
 
+            if need_capture {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+            }
             if let Some(action) = outcome {
                 with_pump(|pump| pump.shared.dispatch(action));
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let mut release_capture = false;
             let commit_seek = with_pump(|pump| {
                 if !pump.dragging_seek {
                     return None;
                 }
                 pump.dragging_seek = false;
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+                release_capture = true;
                 let state = pump.shared.snapshot();
                 let target_ms = local_cursor(pump)
                     .and_then(|(lx, _)| pump.seek_from_local_x(lx, &state))
@@ -1083,6 +1688,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some(WidgetAction::Seek(target_ms))
             })
             .flatten();
+            if release_capture {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
             if let Some(action) = commit_seek {
                 with_pump(|pump| pump.shared.dispatch(action));
             }
@@ -1105,7 +1715,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let mut active = false;
                         let state = pump.shared.snapshot();
                         let want_split = !pump.expanded
-                            && state.island_presentation() == IslandPresentation::MediaWithAgentSplit
+                            && (state.has_notice_split()
+                                || matches!(
+                                    state.island_presentation(),
+                                    IslandPresentation::MediaWithAgentSplit
+                                        | IslandPresentation::MediaWithAirPodsSplit
+                                ))
                             && pump.target_split_width > 0.0;
 
                         if let Some(started) = pump.enter_started_at {
@@ -1243,6 +1858,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if !active {
                             pump.animating = false;
                             unsafe { KillTimer(Some(hwnd), TIMER_ANIMATE).ok() };
+                            pump.schedule_surface_shrink();
                         }
                         pump.draw();
                         active
@@ -1336,24 +1952,106 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     });
                 }
-                TIMER_PROGRESS => {
+                TIMER_TICK => {
                     with_pump(|pump| {
-                        if pump.visible && pump.expanded && !pump.dragging_seek {
+                        // Single frame scheduler: animation loop already redraws every frame.
+                        if pump.visible && !pump.animating && !pump.dragging_seek {
                             pump.draw();
                         }
                     });
                 }
-                TIMER_PULSE => {
+                TIMER_AIRPODS => {
                     with_pump(|pump| {
-                        if pump.visible && !pump.animating {
+                        // Hold off auto-dismiss only while pointer hovers AirPods action buttons.
+                        if matches!(
+                            pump.hover,
+                            Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
+                        ) {
+                            return;
+                        }
+                        let now_ms = beautify_core::now_millis().max(0) as u64;
+                        let st = pump.shared.snapshot();
+                        let still_showing = st.has_airpods_island(now_ms);
+                        let was_vis = pump.visible;
+                        let moved = pump.sync_state();
+                        if pump.visible
+                            && (!still_showing || !was_vis || moved)
+                            && !pump.kick_animation()
+                        {
                             pump.draw();
                         }
                     });
+                }
+                TIMER_NOTICE => {
+                    with_pump(|pump| {
+                        let now_ms = beautify_core::now_millis().max(0) as u64;
+                        let expired = {
+                            let mut st = pump.shared.state.write();
+                            if st.notice.as_ref().is_some_and(|n| !n.is_active_at(now_ms)) {
+                                st.notice = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !expired {
+                            return;
+                        }
+                        let was_vis = pump.visible;
+                        let moved = pump.sync_state();
+                        if pump.visible && (!pump.kick_animation() || !was_vis || moved) {
+                            pump.draw();
+                        }
+                    });
+                }
+                TIMER_SURFACE_SHRINK => {
+                    with_pump(|pump| pump.shrink_to_collapsed_surface());
+                }
+                TIMER_IDLE_RELEASE => {
+                    with_pump(|pump| pump.release_hidden_surface());
                 }
                 _ => {}
             }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reentrant_with_pump_while_borrowed_returns_none_instead_of_panicking() {
+        ISLAND_PUMP.with(|slot| {
+            let _held = slot.borrow_mut();
+            assert!(
+                with_pump(|_| ()).is_none(),
+                "re-entrant Win32 callbacks (e.g. WM_CAPTURECHANGED from ReleaseCapture) must not double-borrow ISLAND_PUMP"
+            );
+            let res = unsafe { wndproc(HWND::default(), WM_CAPTURECHANGED, WPARAM(0), LPARAM(0)) };
+            assert_eq!(res, LRESULT(0));
+        });
+    }
+
+    #[test]
+    fn airpods_auto_expanded_collapses_back_to_media_pill_after_popup_ends() {
+        // Music playing + auto-expanded by AirPods -> must shrink once AirPods popup ends.
+        assert!(should_auto_collapse_on_airpods_end(
+            false, true, true, true, false, false, false
+        ));
+        // Still hovering Connect/Ignore -> hold off collapse until mouse leaves.
+        assert!(!should_auto_collapse_on_airpods_end(
+            false, true, true, true, false, false, true
+        ));
+        // User expanded music manually before AirPods arrived -> remain expanded.
+        assert!(!should_auto_collapse_on_airpods_end(
+            false, true, false, true, false, false, false
+        ));
+        // AirPods solo banner -> collapses when popup ends even if not tracked via flag.
+        assert!(should_auto_collapse_on_airpods_end(
+            false, true, false, false, false, false, false
+        ));
     }
 }

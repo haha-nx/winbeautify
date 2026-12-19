@@ -11,7 +11,9 @@ use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::model::{AgentSnapshot, Lyrics, MediaSnapshot, SpectrumFrame, TaskbarState};
+use crate::model::{
+    AgentSnapshot, AirPodsSnapshot, Lyrics, MediaSnapshot, SpectrumFrame, TaskbarState,
+};
 
 /// Events broadcast across module boundaries.
 #[derive(Debug, Clone)]
@@ -22,6 +24,8 @@ pub enum Event {
     MediaChanged(Arc<MediaSnapshot>),
     /// Active or recent AI agent sessions changed.
     AgentChanged(Arc<AgentSnapshot>),
+    /// Active / nearby AirPods battery, connection, or noise-control state changed.
+    AirPodsChanged(Arc<AirPodsSnapshot>),
     /// The lyric document changed (track changed or online lyrics arrived).
     LyricsChanged(Arc<Lyrics>),
     /// The highlighted lyric line changed. Carries only the index; the UI
@@ -42,6 +46,16 @@ pub enum Event {
     /// The default audio endpoint moved — because the user double-clicked the
     /// tray icon, or because Windows itself changed it.
     AudioDeviceChanged,
+    /// A supervised background module thread hit repeated panics and tripped
+    /// its circuit breaker.
+    ModuleFaulted {
+        module: &'static str,
+        message: String,
+    },
+    /// The machine resumed from sleep / hibernation or unlocked a session.
+    SystemResumed,
+    /// Monitor layout, resolution, or DPI topology changed.
+    DisplayTopologyChanged,
 }
 
 impl Event {
@@ -51,6 +65,7 @@ impl Event {
             Event::ConfigChanged => "config-changed",
             Event::MediaChanged(_) => "media-changed",
             Event::AgentChanged(_) => "agent-changed",
+            Event::AirPodsChanged(_) => "airpods-changed",
             Event::LyricsChanged(_) => "lyrics-changed",
             Event::LyricLineChanged { .. } => "lyric-line-changed",
             Event::Spectrum(_) => "spectrum",
@@ -59,6 +74,9 @@ impl Event {
             Event::TodoChanged => "todo-changed",
             Event::ThemeChanged => "theme-changed",
             Event::AudioDeviceChanged => "audio-device-changed",
+            Event::ModuleFaulted { .. } => "module-faulted",
+            Event::SystemResumed => "system-resumed",
+            Event::DisplayTopologyChanged => "display-topology-changed",
         }
     }
 
@@ -72,7 +90,9 @@ type Handler = Arc<dyn Fn(&Event) + Send + Sync + 'static>;
 
 #[derive(Default)]
 struct Inner {
-    handlers: Vec<(u64, Handler)>,
+    /// Copy-on-write snapshot so hot-path `publish()` (e.g. 60 Hz spectrum)
+    /// takes a single `Arc::clone` with zero heap allocations.
+    handlers: Arc<Vec<(u64, Handler)>>,
 }
 
 /// Fan-out event bus. Cheap to clone; clones share the same subscriber list.
@@ -91,7 +111,10 @@ impl EventBus {
     /// handle unsubscribes.
     pub fn subscribe(&self, handler: impl Fn(&Event) + Send + Sync + 'static) -> Subscription {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.inner.write().handlers.push((id, Arc::new(handler)));
+        let mut inner = self.inner.write();
+        let mut next = (*inner.handlers).clone();
+        next.push((id, Arc::new(handler)));
+        inner.handlers = Arc::new(next);
         Subscription {
             bus: self.clone(),
             id,
@@ -104,16 +127,14 @@ impl EventBus {
 
     /// Deliver an event to every handler.
     ///
-    /// The handler list is snapshotted under the read lock and released before
-    /// dispatch, so a handler may subscribe or unsubscribe without deadlocking.
+    /// The handler list is snapshotted via `Arc::clone` under the read lock and
+    /// released before dispatch, so a handler may subscribe or unsubscribe
+    /// without deadlocking and the publish hot path does zero heap allocations.
     /// A panicking handler is caught and dropped: one broken module must not
     /// take down the publisher thread of a long-running daemon.
     pub fn publish(&self, event: &Event) {
-        let handlers: Vec<Handler> = {
-            let guard = self.inner.read();
-            guard.handlers.iter().map(|(_, h)| Arc::clone(h)).collect()
-        };
-        for handler in handlers {
+        let handlers = Arc::clone(&self.inner.read().handlers);
+        for (_, handler) in handlers.iter() {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(event))).is_err() {
                 tracing::error!(event = event.name(), "event handler panicked; skipping");
             }
@@ -121,7 +142,10 @@ impl EventBus {
     }
 
     fn remove(&self, id: u64) {
-        self.inner.write().handlers.retain(|(hid, _)| *hid != id);
+        let mut inner = self.inner.write();
+        let mut next = (*inner.handlers).clone();
+        next.retain(|(hid, _)| *hid != id);
+        inner.handlers = Arc::new(next);
     }
 }
 

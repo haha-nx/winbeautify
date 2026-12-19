@@ -270,7 +270,7 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
                     app.dispatch(|ctx| crate::settings::refresh(ctx));
                     state.notify("下载更新失败", &e);
                 }
-                Ok(payload) => match launch_helper(&payload, Some(&release.version)) {
+                Ok(setup_exe) => match launch_installer(&setup_exe) {
                     Ok(()) => {
                         app.dispatch(|ctx| crate::shutdown(ctx));
                     }
@@ -280,7 +280,7 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
                         status.last_error = Some(e.clone());
                         drop(status);
                         app.dispatch(|ctx| crate::settings::refresh(ctx));
-                        state.notify("启动更新进程失败", &e);
+                        state.notify("启动更新程序失败", &e);
                     }
                 },
             }
@@ -290,25 +290,33 @@ fn run_update(app: AppContext, cached: Option<beautify_update::Release>) {
     UPDATE_IN_PROGRESS.store(false, Ordering::Release);
 }
 
-/// Spawn a detached copy of this exe in helper mode. The parent pid travels
-/// with it: the helper's first job is waiting for *this* process to die.
-fn launch_helper(payload: &Path, version: Option<&str>) -> Result<(), String> {
+/// Build the NSIS silent-update directory argument (`/D=<dir>`).
+/// NSIS requires `/D=` to be the last parameter with NO surrounding quotes,
+/// even when the path contains spaces.
+fn nsis_dir_raw_arg(install_dir: &Path) -> String {
+    let text = install_dir.to_string_lossy();
+    let clean = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    format!("/D={clean}")
+}
+
+/// Spawn the verified NSIS installer in silent update-and-relaunch mode
+/// (`/S /R /D=<install_dir>`). The main process shuts down gracefully right
+/// after this call returns so the installer can replace files cleanly without
+/// forcing a hard kill.
+fn launch_installer(setup_exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
-    let payload = payload
-        .canonicalize()
-        .map_err(|e| format!("无法定位更新暂存目录: {e}"))?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--update-finish")
-        .arg(&payload)
-        .arg("--parent")
-        .arg(std::process::id().to_string());
-    if let Some(ver) = version {
-        cmd.arg("--update-version").arg(ver);
-    }
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    let install_dir = exe
+        .parent()
+        .ok_or_else(|| "无法定位安装目录".to_string())?;
+    let dir_arg = nsis_dir_raw_arg(install_dir);
+    std::process::Command::new(setup_exe)
+        .raw_arg("/S")
+        .raw_arg("/R")
+        .raw_arg(&dir_arg)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("无法启动更新进程: {e}"))?;
+        .map_err(|e| format!("无法启动安装程序: {e}"))?;
     Ok(())
 }
 
@@ -437,9 +445,12 @@ fn wait_parent_exit(pid: u32) -> Result<(), String> {
     }
 }
 
-/// Sweep the `.old` leftovers a previous update may have left beside the exe.
+/// Sweep the `.old` leftovers a previous update may have left beside the exe,
+/// plus any downloaded NSIS installers left in the update staging directory.
 /// Called once per startup, after logging is up.
 pub fn cleanup_leftovers() {
+    let staging = beautify_core::paths::data_dir().join("update");
+    beautify_update::sweep_staging(&staging);
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -556,12 +567,24 @@ mod tests {
         state.available = Some(beautify_update::Release {
             tag: "v0.2.3".into(),
             version: "0.2.3".into(),
-            zip_url: String::new(),
+            setup_url: String::new(),
             sha256_url: String::new(),
         });
         assert_eq!(
             state.version_summary("0.2.2"),
             ("0.2.2（发现新版本 v0.2.3）".into(), true)
+        );
+    }
+
+    #[test]
+    fn nsis_dir_raw_arg_strips_verbatim_prefix_without_quotes() {
+        assert_eq!(
+            nsis_dir_raw_arg(Path::new(r"\\?\C:\Users\Demo\AppData\Local\WinBeautify")),
+            r"/D=C:\Users\Demo\AppData\Local\WinBeautify"
+        );
+        assert_eq!(
+            nsis_dir_raw_arg(Path::new(r"C:\Program Files\WinBeautify")),
+            r"/D=C:\Program Files\WinBeautify"
         );
     }
 }

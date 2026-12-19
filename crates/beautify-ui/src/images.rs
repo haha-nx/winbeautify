@@ -11,8 +11,17 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
+
+/// Maximum physical side length decoded for cached album artwork.
+///
+/// Covers render at 18–48 design px (up to ~173 px even at 180% island scale
+/// and 200% DPI), so capping decoded bitmaps at 256 px keeps crisp quality
+/// while preventing multi-megapixel art from occupying tens of megabytes of
+/// uncompressed PBGRA memory.
+const ARTWORK_MAX_SIDE: u32 = 256;
 
 /// Split a `data:` URL into its MIME type and payload.
 ///
@@ -47,6 +56,21 @@ pub unsafe fn bitmap_from_bytes(
     wic: &IWICImagingFactory,
     bytes: &[u8],
 ) -> Option<ID2D1Bitmap> {
+    unsafe { bitmap_from_bytes_max_side(target, wic, bytes, 0) }
+}
+
+/// Build a Direct2D bitmap from encoded image bytes, proportionally downscaling
+/// via WIC when either dimension exceeds `max_side` (`0` keeps native size).
+///
+/// # Safety
+///
+/// Same preconditions as [`bitmap_from_bytes`].
+pub unsafe fn bitmap_from_bytes_max_side(
+    target: &ID2D1RenderTarget,
+    wic: &IWICImagingFactory,
+    bytes: &[u8],
+    max_side: u32,
+) -> Option<ID2D1Bitmap> {
     let stream = unsafe { wic.CreateStream() }.ok()?;
     unsafe { stream.InitializeFromMemory(bytes) }.ok()?;
     let decoder = unsafe {
@@ -63,17 +87,43 @@ pub unsafe fn bitmap_from_bytes(
     // format converter means the rest of the renderer only ever sees one
     // layout (premultiplied BGRA), which is also what the surface wants.
     let converter = unsafe { wic.CreateFormatConverter() }.ok()?;
-    unsafe {
-        converter.Initialize(
-            &frame,
-            &GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    let need_scale = max_side > 0
+        && unsafe { frame.GetSize(&mut src_w, &mut src_h) }.is_ok()
+        && (src_w > max_side || src_h > max_side)
+        && src_w > 0
+        && src_h > 0;
+    if need_scale {
+        let ratio = (max_side as f64 / src_w as f64).min(max_side as f64 / src_h as f64);
+        let dst_w = ((src_w as f64 * ratio).round() as u32).clamp(1, max_side);
+        let dst_h = ((src_h as f64 * ratio).round() as u32).clamp(1, max_side);
+        let scaler = unsafe { wic.CreateBitmapScaler() }.ok()?;
+        unsafe { scaler.Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant) }.ok()?;
+        unsafe {
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .ok()?;
+    } else {
+        unsafe {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .ok()?;
     }
-    .ok()?;
 
     unsafe { target.CreateBitmapFromWicBitmap(&converter, None) }.ok()
 }
@@ -127,7 +177,9 @@ impl ArtworkCache {
         if !self.matches(generation, bytes) {
             self.cached = bytes.cloned();
             self.generation = generation;
-            self.bitmap = bytes.and_then(|raw| unsafe { bitmap_from_bytes(target, wic, raw) });
+            self.bitmap = bytes.and_then(|raw| unsafe {
+                bitmap_from_bytes_max_side(target, wic, raw, ARTWORK_MAX_SIDE)
+            });
             if self.bitmap.is_none() && bytes.is_some_and(|b| !b.is_empty()) {
                 tracing::debug!("album art could not be decoded; using the fallback tile");
             }

@@ -1,6 +1,7 @@
 //! Geometry, morph interpolation, progress formatting, and hit testing for
 //! the independent top-center Media Dynamic Island.
 
+use beautify_core::model::AirPodsModel;
 use beautify_core::Config;
 
 use crate::layout::{self, Metrics, Rect, Transport};
@@ -55,6 +56,22 @@ pub const AGENT_MAX_ROWS_WITH_MEDIA: usize = 3;
 pub const AGENT_MAX_ROWS_SOLO: usize = 4;
 pub const AGENT_SOLO_HEADER_H: f32 = 26.0;
 
+pub const AIRPODS_SOLO_HDR_H: f32 = 34.0;
+pub const AIRPODS_METERS_H: f32 = 58.0;
+pub const AIRPODS_ACTION_BAR_H: f32 = 32.0;
+pub const AIRPODS_STRIP_H: f32 = 42.0;
+pub const AIRPODS_STRIP_GAP: f32 = 8.0;
+
+/// Transient notification capsule & expanded banner metrics.
+pub const NOTICE_SPLIT_MAX_W: f32 = 168.0;
+pub const NOTICE_TEXT_MAX_W: f32 = 128.0;
+pub const NOTICE_HEADER_H: f32 = 22.0;
+pub const NOTICE_DETAIL_LINE_H: f32 = 15.5;
+pub const NOTICE_MAX_DETAIL_LINES: usize = 4;
+pub const NOTICE_TITLE_PX: f32 = 13.0;
+pub const NOTICE_DETAIL_PX: f32 = 11.5;
+pub const NOTICE_EMBED_PAD_Y: f32 = 9.0;
+
 /// Enlarged rounded-square corner ratios (squircle silhouette, intentionally < 0.50
 /// circle) keeping covers & agent icons safely inset from the capsule rim.
 pub const PILL_COVER_RADIUS_RATIO: f32 = 0.38;
@@ -97,6 +114,20 @@ pub enum IslandHit {
     CardBody,
     AgentBadge,
     AgentItem(usize),
+    AirPodsBadge,
+    AirPodsConnect,
+    AirPodsIgnore,
+    NoticeBadge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AirPodsCardLayout {
+    pub bounds: Rect,
+    pub header: Rect,
+    /// Left, Right, Case meter boxes (`None` when compact strip or over-ear).
+    pub meters: [Option<Rect>; 3],
+    pub connect_btn: Rect,
+    pub ignore_btn: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -279,22 +310,141 @@ pub fn visible_agent_rows(has_media: bool, agent_count: usize) -> usize {
     agent_count.min(cap)
 }
 
+pub fn airpods_section_height(
+    has_media: bool,
+    has_airpods_card: bool,
+    _supports_anc: bool,
+    metrics: &Metrics,
+) -> f32 {
+    if !has_airpods_card {
+        return 0.0;
+    }
+    let s = metrics.scale;
+    if has_media {
+        (AIRPODS_STRIP_GAP + AIRPODS_STRIP_H) * s
+    } else {
+        (CARD_PAD * 2.0 + AIRPODS_SOLO_HDR_H + 8.0 + AIRPODS_METERS_H + 10.0 + AIRPODS_ACTION_BAR_H) * s
+    }
+}
+
 pub fn expanded_card_height(has_media: bool, agent_count: usize, metrics: &Metrics) -> f32 {
+    expanded_card_height_full(has_media, false, false, agent_count, metrics)
+}
+
+pub fn notice_inner_height(detail_lines: usize, metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    let lines = detail_lines.min(NOTICE_MAX_DETAIL_LINES);
+    let detail_h = if lines == 0 {
+        0.0
+    } else {
+        4.0 + lines as f32 * NOTICE_DETAIL_LINE_H
+    };
+    (NOTICE_EMBED_PAD_Y * 2.0 + NOTICE_HEADER_H + detail_h) * s
+}
+
+pub fn expanded_card_height_full(
+    has_media: bool,
+    has_airpods_card: bool,
+    supports_anc: bool,
+    agent_count: usize,
+    metrics: &Metrics,
+) -> f32 {
+    expanded_card_height_with_notice(
+        has_media,
+        has_airpods_card,
+        supports_anc,
+        agent_count,
+        None,
+        metrics,
+    )
+}
+
+pub fn expanded_card_height_with_notice(
+    has_media: bool,
+    has_airpods_card: bool,
+    supports_anc: bool,
+    agent_count: usize,
+    notice_detail_lines: Option<usize>,
+    metrics: &Metrics,
+) -> f32 {
     let s = metrics.scale;
     let rows = visible_agent_rows(has_media, agent_count);
+    let has_other = has_media || has_airpods_card || rows > 0;
+    let notice_extra = match notice_detail_lines {
+        Some(lines) if has_other => notice_inner_height(lines, metrics) + 8.0 * s,
+        Some(lines) => {
+            let capped = lines.min(NOTICE_MAX_DETAIL_LINES);
+            let detail_h = if capped == 0 {
+                0.0
+            } else {
+                5.0 + capped as f32 * NOTICE_DETAIL_LINE_H
+            };
+            return (CARD_PAD * 2.0 + NOTICE_HEADER_H + detail_h) * s;
+        }
+        None => 0.0,
+    };
     let rows_h = if rows == 0 {
         0.0
     } else {
         rows as f32 * AGENT_ROW_H * s + (rows - 1) as f32 * AGENT_ROW_GAP * s
     };
-    if has_media {
-        let sep = if rows > 0 { 10.0 * s } else { 0.0 };
-        CARD_HEIGHT * s + sep + rows_h
+    let airpods_h = airpods_section_height(has_media, has_airpods_card, supports_anc, metrics);
+    let base = if has_media {
+        let agent_sep = if rows > 0 { 10.0 * s } else { 0.0 };
+        CARD_HEIGHT * s + airpods_h + agent_sep + rows_h
+    } else if has_airpods_card && rows == 0 {
+        airpods_h
     } else {
+        let solo_extra = airpods_h;
         let rows = rows.max(1);
         let rows_h = rows as f32 * AGENT_ROW_H * s + (rows - 1) as f32 * AGENT_ROW_GAP * s;
-        (CARD_PAD * 2.0 + AGENT_SOLO_HEADER_H + 8.0) * s + rows_h
+        let hdr = if solo_extra > 0.0 {
+            solo_extra + 10.0 * s
+        } else {
+            (CARD_PAD * 2.0 + AGENT_SOLO_HEADER_H + 8.0) * s
+        };
+        hdr + rows_h
+    };
+    base + notice_extra
+}
+
+pub fn notice_banner_box(
+    shell: Rect,
+    has_other_content: bool,
+    detail_lines: usize,
+    metrics: &Metrics,
+) -> Rect {
+    let s = metrics.scale;
+    let pad = CARD_PAD * s;
+    let left = shell.left + pad;
+    let right = (shell.right - pad).max(left);
+    if has_other_content {
+        let h = notice_inner_height(detail_lines, metrics);
+        let bottom = shell.bottom - 10.0 * s;
+        Rect::new(left, (bottom - h).max(shell.top + pad), right, bottom)
+    } else {
+        Rect::new(left, shell.top + pad, right, (shell.bottom - pad).max(shell.top + pad))
     }
+}
+
+pub fn split_notice_pill_width(text_w: f32, metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    let icon_d = PILL_COVER_SIZE * s;
+    let left_pad = 7.0 * s;
+    let gap = 5.0 * s;
+    let right_pad = 9.0 * s;
+    let clamped_tw = text_w.clamp(12.0 * s, NOTICE_TEXT_MAX_W * s);
+    (left_pad + icon_d + gap + clamped_tw + right_pad)
+        .clamp(SPLIT_BADGE_SIZE * s, NOTICE_SPLIT_MAX_W * s)
+}
+
+pub fn split_airpods_pill_width(text_w: f32, metrics: &Metrics) -> f32 {
+    let s = metrics.scale;
+    let icon_d = PILL_COVER_SIZE * s;
+    let left_pad = 7.0 * s;
+    let gap = 5.0 * s;
+    let right_pad = 8.0 * s;
+    (left_pad + icon_d + gap + text_w + right_pad).max(SPLIT_BADGE_SIZE * s)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -413,6 +563,19 @@ pub fn collapsed_agent_chips_layout(
     out
 }
 
+/// Compact backing layered window size for the settled collapsed capsule state
+/// (including multi-agent split chips and entrance bounce headroom), cutting
+/// steady-state pixel buffer memory by ~7–8× compared to the full expanded card.
+pub fn collapsed_window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
+    let s = metrics.scale;
+    let pad = 2.0 * inset(metrics);
+    let max_split_w = 280.0 * s;
+    let split_extra = SPLIT_GAP * s + max_split_w;
+    let w = (CARD_WIDTH * s).max(max_collapsed_width(cfg, metrics) + split_extra) + pad;
+    let h = PILL_HEIGHT.max(SPLIT_BADGE_SIZE) * s + pad + 14.0 * s;
+    (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32)
+}
+
 /// Fixed backing layered window size covering both collapsed (including multi-agent split chips)
 /// and expanded card shapes with zero runtime window resizes during animations.
 pub fn window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
@@ -421,7 +584,14 @@ pub fn window_size(cfg: &Config, metrics: &Metrics) -> (u32, u32) {
     let max_split_w = 280.0 * s;
     let split_extra = SPLIT_GAP * s + max_split_w;
     let w = (CARD_WIDTH * s).max(max_collapsed_width(cfg, metrics) + split_extra) + pad;
-    let h = expanded_card_height(true, AGENT_MAX_ROWS_WITH_MEDIA, metrics) + pad;
+    let h = expanded_card_height_with_notice(
+        true,
+        cfg.airpods.enabled && cfg.airpods.show_in_island,
+        true,
+        AGENT_MAX_ROWS_WITH_MEDIA,
+        Some(NOTICE_MAX_DETAIL_LINES),
+        metrics,
+    ) + pad;
     (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32)
 }
 
@@ -639,7 +809,12 @@ pub fn expanded_layout(
     let track_left = (elapsed.right + time_gap).min(duration.left);
     let track_right = (duration.left - time_gap).max(track_left);
     let track_h = CARD_PROGRESS_TRACK_H * s;
-    let progress_hit = Rect::new(track_left, prog_top, track_right, prog_bottom);
+    let progress_hit = Rect::new(
+        (track_left - 5.0 * s).max(elapsed.right),
+        prog_top,
+        (track_right + 5.0 * s).min(duration.left),
+        prog_bottom,
+    );
     let progress_track = Rect::new(
         track_left,
         prog_cy - track_h * 0.5,
@@ -697,6 +872,119 @@ pub fn expanded_layout(
     }
 }
 
+pub fn airpods_card_layout(
+    shell: Rect,
+    has_media: bool,
+    model: AirPodsModel,
+    metrics: &Metrics,
+) -> AirPodsCardLayout {
+    let s = metrics.scale;
+    let pad = CARD_PAD * s;
+    let left = shell.left + pad;
+    let right = (shell.right - pad).max(left);
+
+    if has_media {
+        let top = shell.top + (CARD_HEIGHT - 2.0) * s + AIRPODS_STRIP_GAP * s;
+        let strip_h = AIRPODS_STRIP_H * s;
+        let bounds = Rect::new(left, top, right, top + strip_h);
+        let btn_w = 56.0 * s;
+        let btn_gap = 6.0 * s;
+        let btn_h = 26.0 * s;
+        let btn_top = bounds.center_y() - btn_h * 0.5;
+        let ignore_btn = Rect::new(
+            (right - 8.0 * s - btn_w).max(left),
+            btn_top,
+            (right - 8.0 * s).max(left),
+            btn_top + btn_h,
+        );
+        let connect_btn = Rect::new(
+            (ignore_btn.left - btn_gap - btn_w).max(left),
+            btn_top,
+            (ignore_btn.left - btn_gap).max(left),
+            btn_top + btn_h,
+        );
+        let header = Rect::new(
+            left + 8.0 * s,
+            bounds.top,
+            (connect_btn.left - 8.0 * s).max(left + 8.0 * s),
+            bounds.bottom,
+        );
+        return AirPodsCardLayout {
+            bounds,
+            header,
+            meters: [None, None, None],
+            connect_btn,
+            ignore_btn,
+        };
+    }
+
+    // Standalone lid-open popup card: Name + Battery cards + Connect / Ignore buttons.
+    let hdr_top = shell.top + pad;
+    let hdr_h = AIRPODS_SOLO_HDR_H * s;
+    let header = Rect::new(left, hdr_top, right, hdr_top + hdr_h);
+
+    let meters_top = hdr_top + hdr_h + 8.0 * s;
+    let meters_h = AIRPODS_METERS_H * s;
+    let meter_gap = 8.0 * s;
+    let meters = if model.is_over_ear() {
+        [
+            Some(Rect::new(left, meters_top, right, meters_top + meters_h)),
+            None,
+            None,
+        ]
+    } else if model.has_case() {
+        let cell_w = ((right - left - meter_gap * 2.0) / 3.0).max(24.0);
+        [
+            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left + cell_w + meter_gap,
+                meters_top,
+                left + cell_w * 2.0 + meter_gap,
+                meters_top + meters_h,
+            )),
+            Some(Rect::new(
+                left + (cell_w + meter_gap) * 2.0,
+                meters_top,
+                right,
+                meters_top + meters_h,
+            )),
+        ]
+    } else {
+        let cell_w = ((right - left - meter_gap) * 0.5).max(24.0);
+        [
+            Some(Rect::new(left, meters_top, left + cell_w, meters_top + meters_h)),
+            Some(Rect::new(
+                left + cell_w + meter_gap,
+                meters_top,
+                right,
+                meters_top + meters_h,
+            )),
+            None,
+        ]
+    };
+
+    let act_top = meters_top + meters_h + 10.0 * s;
+    let act_h = AIRPODS_ACTION_BAR_H * s;
+    let act_gap = 8.0 * s;
+    let act_w = ((right - left - act_gap) * 0.5).max(40.0);
+    let connect_btn = Rect::new(left, act_top, left + act_w, act_top + act_h);
+    let ignore_btn = Rect::new(
+        (connect_btn.right + act_gap).min(right),
+        act_top,
+        right,
+        act_top + act_h,
+    );
+    let bounds = Rect::new(left, hdr_top, right, ignore_btn.bottom);
+
+    AirPodsCardLayout {
+        bounds,
+        header,
+        meters,
+        connect_btn,
+        ignore_btn,
+    }
+}
+
 pub fn solo_agent_header_rect(shell: Rect, metrics: &Metrics) -> Rect {
     let s = metrics.scale;
     let pad = CARD_PAD * s;
@@ -714,6 +1002,16 @@ pub fn agent_rows_in_card(
     agent_count: usize,
     metrics: &Metrics,
 ) -> Vec<Rect> {
+    agent_rows_in_card_with_airpods(shell, has_media, 0.0, agent_count, metrics)
+}
+
+pub fn agent_rows_in_card_with_airpods(
+    shell: Rect,
+    has_media: bool,
+    airpods_h: f32,
+    agent_count: usize,
+    metrics: &Metrics,
+) -> Vec<Rect> {
     let rows = visible_agent_rows(has_media, agent_count);
     if rows == 0 {
         return Vec::new();
@@ -723,7 +1021,9 @@ pub fn agent_rows_in_card(
     let left = shell.left + pad;
     let right = (shell.right - pad).max(left);
     let start_y = if has_media {
-        shell.top + (CARD_HEIGHT - 4.0) * s
+        shell.top + (CARD_HEIGHT - 4.0) * s + airpods_h
+    } else if airpods_h > 0.0 {
+        shell.top + airpods_h + 8.0 * s
     } else {
         shell.top + (CARD_PAD + AGENT_SOLO_HEADER_H + 8.0) * s
     };
@@ -760,9 +1060,77 @@ pub fn hit_test_full(
     y: f32,
     metrics: &Metrics,
 ) -> Option<IslandHit> {
+    hit_test_with_airpods(
+        shell,
+        badge,
+        false,
+        None,
+        expand_t,
+        has_media,
+        show_spectrum,
+        agent_count,
+        x,
+        y,
+        metrics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_with_airpods(
+    shell: Rect,
+    badge: Option<Rect>,
+    badge_is_airpods: bool,
+    airpods_model: Option<AirPodsModel>,
+    expand_t: f32,
+    has_media: bool,
+    show_spectrum: bool,
+    agent_count: usize,
+    x: f32,
+    y: f32,
+    metrics: &Metrics,
+) -> Option<IslandHit> {
+    hit_test_with_notice(
+        shell,
+        badge,
+        badge_is_airpods,
+        false,
+        airpods_model,
+        false,
+        expand_t,
+        has_media,
+        show_spectrum,
+        agent_count,
+        x,
+        y,
+        metrics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_with_notice(
+    shell: Rect,
+    badge: Option<Rect>,
+    badge_is_airpods: bool,
+    badge_is_notice: bool,
+    airpods_model: Option<AirPodsModel>,
+    has_notice: bool,
+    expand_t: f32,
+    has_media: bool,
+    show_spectrum: bool,
+    agent_count: usize,
+    x: f32,
+    y: f32,
+    metrics: &Metrics,
+) -> Option<IslandHit> {
     if expand_t < 0.5 {
         if badge.is_some_and(|b| b.contains(x, y)) {
-            return Some(IslandHit::AgentBadge);
+            return Some(if badge_is_notice {
+                IslandHit::NoticeBadge
+            } else if badge_is_airpods {
+                IslandHit::AirPodsBadge
+            } else {
+                IslandHit::AgentBadge
+            });
         }
         return if shell.contains(x, y) {
             Some(IslandHit::Expand)
@@ -773,7 +1141,24 @@ pub fn hit_test_full(
     if !shell.contains(x, y) {
         return None;
     }
-    for (idx, row) in agent_rows_in_card(shell, has_media, agent_count, metrics)
+
+    if let Some(model) = airpods_model {
+        let ap = airpods_card_layout(shell, has_media, model, metrics);
+        if ap.connect_btn.contains(x, y) {
+            return Some(IslandHit::AirPodsConnect);
+        }
+        if ap.ignore_btn.contains(x, y) {
+            return Some(IslandHit::AirPodsIgnore);
+        }
+        if !has_media && ap.header.contains(x, y) {
+            return Some(IslandHit::Collapse);
+        }
+    }
+
+    let ap_h = airpods_model
+        .map(|m| airpods_section_height(has_media, true, m.supports_anc(), metrics))
+        .unwrap_or(0.0);
+    for (idx, row) in agent_rows_in_card_with_airpods(shell, has_media, ap_h, agent_count, metrics)
         .into_iter()
         .enumerate()
     {
@@ -782,8 +1167,19 @@ pub fn hit_test_full(
         }
     }
     if !has_media {
-        if solo_agent_header_rect(shell, metrics).contains(x, y) {
+        if airpods_model.is_none() && agent_count > 0 && solo_agent_header_rect(shell, metrics).contains(x, y) {
             return Some(IslandHit::Collapse);
+        }
+        if airpods_model.is_none() && agent_count == 0 && has_notice {
+            let hdr = Rect::new(
+                shell.left + CARD_PAD * metrics.scale,
+                shell.top + CARD_PAD * metrics.scale,
+                shell.right - CARD_PAD * metrics.scale,
+                shell.top + (CARD_PAD + NOTICE_HEADER_H) * metrics.scale,
+            );
+            if hdr.contains(x, y) {
+                return Some(IslandHit::Collapse);
+            }
         }
         return Some(IslandHit::CardBody);
     }
@@ -1030,5 +1426,64 @@ mod tests {
         let gap_end = b1.left - s1.right;
         assert!(gap_end > BRIDGE_MAX_GAP * m.scale);
         assert!(((s1.left - win.left) - (win.right - b1.right)).abs() < 0.5);
+    }
+
+    #[test]
+    fn notice_split_pill_centers_on_right_and_embedded_banner_clears_media() {
+        let cfg = Config::default();
+        let m = island_metrics(&cfg, 96);
+        let (win_w, win_h) = window_size(&cfg, &m);
+        let win = Rect::new(0.0, 0.0, win_w as f32, win_h as f32);
+
+        let notice_w = split_notice_pill_width(64.0 * m.scale, &m);
+        assert!(notice_w >= SPLIT_BADGE_SIZE * m.scale && notice_w <= NOTICE_SPLIT_MAX_W * m.scale);
+
+        let card_h = expanded_card_height_with_notice(true, false, false, 0, Some(2), &m);
+        assert!(card_h > expanded_card_height(true, 0, &m));
+        assert!(card_h <= win.height());
+
+        let (shell, _, badge) = morphed_shell_liquid(win, 180.0, notice_w, 0.0, 1.0, card_h, &m);
+        let badge = badge.expect("right-side notice badge present when collapsed");
+        assert!(badge.left > shell.right);
+        assert!(((shell.left - win.left) - (win.right - badge.right)).abs() < 0.5);
+        assert_eq!(
+            hit_test_with_notice(
+                shell,
+                Some(badge),
+                false,
+                true,
+                None,
+                true,
+                0.0,
+                true,
+                true,
+                0,
+                badge.center_x(),
+                badge.center_y(),
+                &m,
+            ),
+            Some(IslandHit::NoticeBadge)
+        );
+
+        let (exp_shell, _, exp_badge) =
+            morphed_shell_liquid(win, 180.0, notice_w, 1.0, 0.0, card_h, &m);
+        assert!(exp_badge.is_none());
+        let exp = expanded_layout(exp_shell, true, 0.4, &m);
+        let box_r = notice_banner_box(exp_shell, true, 2, &m);
+        assert!(box_r.top >= exp.toggle.bottom);
+        assert!(box_r.bottom <= exp_shell.bottom);
+    }
+
+    #[test]
+    fn collapsed_window_size_keeps_full_width_with_much_smaller_height() {
+        let cfg = Config::default();
+        let metrics = island_metrics(&cfg, 144);
+        let (cw, ch) = collapsed_window_size(&cfg, &metrics);
+        let (ew, eh) = window_size(&cfg, &metrics);
+        assert_eq!(cw, ew, "horizontal animations must never need window resizes");
+        assert!(
+            ch * 4 < eh,
+            "collapsed backing height ({ch}) should be at least 4x smaller than expanded ({eh})"
+        );
     }
 }

@@ -19,6 +19,7 @@ pub struct Config {
     pub taskbar: TaskbarConfig,
     pub island: IslandConfig,
     pub media: MediaConfig,
+    pub airpods: AirPodsConfig,
     pub clipboard: ClipboardConfig,
     pub todo: TodoConfig,
     pub widget: WidgetConfig,
@@ -35,12 +36,50 @@ impl Default for Config {
             taskbar: TaskbarConfig::default(),
             island: IslandConfig::default(),
             media: MediaConfig::default(),
+            airpods: AirPodsConfig::default(),
             clipboard: ClipboardConfig::default(),
             todo: TodoConfig::default(),
             widget: WidgetConfig::default(),
             snip: SnipConfig::default(),
             audio_switch: AudioSwitchConfig::default(),
             ui: UiConfig::default(),
+        }
+    }
+}
+
+/// AirPods / Bluetooth earbuds & headphones integration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AirPodsConfig {
+    /// Master switch for AirPods monitoring and UI integration.
+    pub enabled: bool,
+    /// Show compact AirPods battery badge on the taskbar widget bar.
+    pub show_in_widget: bool,
+    /// Show AirPods lid-open banner & quick controls on the Dynamic Island.
+    pub show_in_island: bool,
+    /// Surface Dynamic Island automatically when charging case lid opens.
+    pub lid_open_popup: bool,
+    /// Seconds to hold the automatic lid-open popup (`2..=30`, default `8`).
+    pub popup_seconds: u32,
+    /// BLE proximity RSSI threshold in dBm (`-90..=-40`, default `-68`).
+    pub rssi_threshold: i32,
+    /// Only track BLE advertisements when Windows has a paired AirPods device.
+    pub paired_only: bool,
+    /// Automatically switch Windows default playback audio to AirPods on connect.
+    pub auto_switch_audio: bool,
+}
+
+impl Default for AirPodsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_in_widget: true,
+            show_in_island: true,
+            lid_open_popup: true,
+            popup_seconds: 8,
+            rssi_threshold: -68,
+            paired_only: false,
+            auto_switch_audio: false,
         }
     }
 }
@@ -390,6 +429,9 @@ pub struct ClipboardConfig {
     /// Include text copied by password managers etc. Off by default because
     /// Windows marks such clips with a "do not record" format.
     pub capture_sensitive: bool,
+    /// Executable filenames (case-insensitive) whose clipboard writes are always
+    /// skipped even if the app omits Windows' standard exclusion formats.
+    pub excluded_processes: Vec<String>,
 }
 
 impl Default for ClipboardConfig {
@@ -403,6 +445,12 @@ impl Default for ClipboardConfig {
             hotkey: "Ctrl+Alt+V".to_string(),
             pin_hotkey: "F3".to_string(),
             capture_sensitive: false,
+            excluded_processes: vec![
+                "keepass.exe".to_string(),
+                "keepassxc.exe".to_string(),
+                "1password.exe".to_string(),
+                "bitwarden.exe".to_string(),
+            ],
         }
     }
 }
@@ -905,6 +953,8 @@ impl Config {
                 .clamp(0.0, 0.95);
         self.island.scale = finite_or(self.island.scale, defaults.island.scale).clamp(0.6, 1.8);
         self.island.agent_done_seconds = self.island.agent_done_seconds.clamp(2, 12);
+        self.airpods.popup_seconds = self.airpods.popup_seconds.clamp(2, 30);
+        self.airpods.rssi_threshold = self.airpods.rssi_threshold.clamp(-90, -40);
         self.media.lyric_offset_ms = self.media.lyric_offset_ms.clamp(-10_000, 10_000);
         self.media.poll_interval_ms = self.media.poll_interval_ms.clamp(250, 30_000);
 
@@ -931,7 +981,10 @@ impl Config {
 
     /// True when at least one module that owns a widget-bar surface is on.
     pub fn any_widget_source(&self) -> bool {
-        self.todo.enabled || self.clipboard.enabled || self.media.enabled
+        self.todo.enabled
+            || self.clipboard.enabled
+            || self.media.enabled
+            || (self.airpods.enabled && self.airpods.show_in_widget)
     }
 
     /// True when Dynamic Island is active and takes over media presentation.

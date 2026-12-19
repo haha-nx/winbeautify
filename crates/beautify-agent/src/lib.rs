@@ -29,7 +29,9 @@ struct Shared {
     bus: RwLock<Option<EventBus>>,
     config: RwLock<Config>,
     tracker: Mutex<AgentTracker>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
+    wake_lock: std::sync::Mutex<()>,
+    wake_cv: std::sync::Condvar,
 }
 
 impl Shared {
@@ -136,7 +138,9 @@ impl AgentModule {
                 bus: RwLock::new(None),
                 config: RwLock::new(Config::default()),
                 tracker: Mutex::new(AgentTracker::default()),
-                stop: AtomicBool::new(false),
+                stop: Arc::new(AtomicBool::new(false)),
+                wake_lock: std::sync::Mutex::new(()),
+                wake_cv: std::sync::Condvar::new(),
             }),
             pipe_thread: Mutex::new(None),
             watch_thread: Mutex::new(None),
@@ -188,15 +192,14 @@ impl Module for AgentModule {
         self.shared.stop.store(false, Ordering::Release);
 
         let shared_for_pipe = Arc::clone(&self.shared);
-        let stop_pipe = Arc::new(AtomicBool::new(false));
-        let stop_pipe_clone = Arc::clone(&stop_pipe);
+        let stop_pipe = Arc::clone(&self.shared.stop);
         let shared_stop = Arc::clone(&self.shared);
         *pipe_guard = Some(
             std::thread::Builder::new()
                 .name("wb-agent-pipe".into())
                 .spawn(move || {
                     pipe::run_pipe_server(
-                        stop_pipe_clone,
+                        stop_pipe,
                         Arc::new(move |payload| {
                             if !shared_stop.stop.load(Ordering::Acquire) {
                                 shared_for_pipe.ingest_payload(payload);
@@ -207,13 +210,14 @@ impl Module for AgentModule {
         );
 
         let shared_for_watch = Arc::clone(&self.shared);
-        *self.watch_thread.lock() = Some(
-            std::thread::Builder::new()
-                .name("wb-agent-watch".into())
-                .spawn(move || {
-                    run_watch_thread(shared_for_watch, stop_pipe);
-                })?,
-        );
+        let stop_for_watch = Arc::clone(&self.shared);
+        *self.watch_thread.lock() = Some(beautify_core::module::spawn_supervised(
+            "wb-agent-watch",
+            move || stop_for_watch.stop.load(Ordering::Acquire),
+            Some(ctx.bus.clone()),
+            Default::default(),
+            move || run_watch_thread(Arc::clone(&shared_for_watch)),
+        )?);
         Ok(())
     }
 
@@ -233,6 +237,10 @@ impl Module for AgentModule {
             return Ok(());
         }
         self.shared.stop.store(true, Ordering::Release);
+        {
+            let _guard = self.shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.wake_cv.notify_all();
+        }
         pipe::poke_pipe_for_shutdown();
         if let Some(h) = watch_handle {
             let _ = h.join();
@@ -255,13 +263,32 @@ impl Drop for AgentModule {
     }
 }
 
-fn run_watch_thread(shared: Arc<Shared>, pipe_stop: Arc<AtomicBool>) {
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        );
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_mta() -> Self {
+        let hr = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        Self(hr.is_ok())
     }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn run_watch_thread(shared: Arc<Shared>) {
+    let _com = ComGuard::init_mta();
     let mut file_watcher = FileAgentWatcher::new_for_user();
     let mut notif_watcher = notifications::NotificationWatcher::new();
     let step = watch_interval();
@@ -276,11 +303,9 @@ fn run_watch_thread(shared: Arc<Shared>, pipe_stop: Arc<AtomicBool>) {
             shared.ingest_tasks(toasts);
         }
         shared.sweep();
-        std::thread::sleep(step);
-    }
-    pipe_stop.store(true, Ordering::Release);
-    pipe::poke_pipe_for_shutdown();
-    unsafe {
-        windows::Win32::System::Com::CoUninitialize();
+        let guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !shared.stop.load(Ordering::Acquire) {
+            let _ = shared.wake_cv.wait_timeout(guard, step);
+        }
     }
 }

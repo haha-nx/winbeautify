@@ -43,6 +43,7 @@ pub struct MediaSnapshot {
     pub can_pause: bool,
     pub can_skip_next: bool,
     pub can_skip_previous: bool,
+    pub can_seek: bool,
     /// Raw encoded album art bytes (PNG/JPEG/BMP), skipped in JSON serialization.
     #[serde(skip)]
     pub artwork: Option<Arc<[u8]>>,
@@ -183,6 +184,7 @@ pub enum FlyoutTab {
     #[default]
     Todo,
     Clipboard,
+    AirPods,
 }
 
 /// Minimal base64 (standard alphabet, with padding).
@@ -446,3 +448,174 @@ impl AgentSnapshot {
             .max_by_key(|t| (t.state.rank(), t.updated_at_ms))
     }
 }
+
+/// Recognised Apple AirPods / Beats model decoded from BLE Continuity or Bluetooth metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AirPodsModel {
+    #[default]
+    Unknown,
+    AirPods1,
+    AirPods2,
+    AirPods3,
+    AirPods4,
+    AirPods4Anc,
+    AirPodsPro1,
+    AirPodsPro2,
+    AirPodsPro2UsbC,
+    AirPodsPro3,
+    AirPodsMax,
+    AirPodsMaxUsbC,
+    BeatsFitPro,
+    PowerbeatsPro,
+}
+
+impl AirPodsModel {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            AirPodsModel::Unknown => "AirPods",
+            AirPodsModel::AirPods1 => "AirPods",
+            AirPodsModel::AirPods2 => "AirPods (第 2 代)",
+            AirPodsModel::AirPods3 => "AirPods (第 3 代)",
+            AirPodsModel::AirPods4 => "AirPods 4",
+            AirPodsModel::AirPods4Anc => "AirPods 4 (主动降噪)",
+            AirPodsModel::AirPodsPro1 => "AirPods Pro",
+            AirPodsModel::AirPodsPro2 => "AirPods Pro (第 2 代)",
+            AirPodsModel::AirPodsPro2UsbC => "AirPods Pro 2 (USB-C)",
+            AirPodsModel::AirPodsPro3 => "AirPods Pro 3",
+            AirPodsModel::AirPodsMax => "AirPods Max",
+            AirPodsModel::AirPodsMaxUsbC => "AirPods Max (USB-C)",
+            AirPodsModel::BeatsFitPro => "Beats Fit Pro",
+            AirPodsModel::PowerbeatsPro => "Powerbeats Pro",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            AirPodsModel::Unknown | AirPodsModel::AirPods1 | AirPodsModel::AirPods2 => "AirPods",
+            AirPodsModel::AirPods3 => "AirPods 3",
+            AirPodsModel::AirPods4 | AirPodsModel::AirPods4Anc => "AirPods 4",
+            AirPodsModel::AirPodsPro1 => "AirPods Pro",
+            AirPodsModel::AirPodsPro2 | AirPodsModel::AirPodsPro2UsbC => "AirPods Pro 2",
+            AirPodsModel::AirPodsPro3 => "AirPods Pro 3",
+            AirPodsModel::AirPodsMax | AirPodsModel::AirPodsMaxUsbC => "AirPods Max",
+            AirPodsModel::BeatsFitPro => "Beats Fit Pro",
+            AirPodsModel::PowerbeatsPro => "Powerbeats Pro",
+        }
+    }
+
+    pub const fn is_over_ear(self) -> bool {
+        matches!(self, AirPodsModel::AirPodsMax | AirPodsModel::AirPodsMaxUsbC)
+    }
+
+    pub const fn has_case(self) -> bool {
+        !self.is_over_ear()
+    }
+
+    pub const fn supports_anc(self) -> bool {
+        matches!(
+            self,
+            AirPodsModel::AirPods4Anc
+                | AirPodsModel::AirPodsPro1
+                | AirPodsModel::AirPodsPro2
+                | AirPodsModel::AirPodsPro2UsbC
+                | AirPodsModel::AirPodsPro3
+                | AirPodsModel::AirPodsMax
+                | AirPodsModel::AirPodsMaxUsbC
+                | AirPodsModel::BeatsFitPro
+        )
+    }
+}
+
+/// Battery and charging state for a single AirPods unit (left, right, or charging case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AirPodsPodState {
+    /// Battery percentage `0..=100` (`None` when unavailable or disconnected).
+    pub battery: Option<u8>,
+    pub charging: bool,
+}
+
+/// Live snapshot of the paired or nearby AirPods device.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AirPodsSnapshot {
+    pub model: AirPodsModel,
+    /// User-assigned Bluetooth name, or the model's display name if unknown.
+    pub device_name: String,
+    /// Actively connected to this PC via Classic Bluetooth audio.
+    pub connected: bool,
+    /// Currently attempting a programmatic Classic Bluetooth audio connection.
+    pub connecting: bool,
+    /// Bonded/paired in Windows Bluetooth settings.
+    pub paired: bool,
+    /// Recently observed in BLE Continuity `0x004C` proximity broadcasts.
+    pub ble_visible: bool,
+    /// Whether the charging case lid is currently open.
+    pub lid_open: bool,
+    /// Monotonic counter incremented when a fresh lid-open/connect popup triggers.
+    pub popup_seq: u64,
+    /// Unix epoch milliseconds until which the lid-open/connect popup stays surfaced.
+    pub popup_until_ms: u64,
+    pub rssi: i16,
+    pub left: AirPodsPodState,
+    pub right: AirPodsPodState,
+    pub case: AirPodsPodState,
+    /// True when this AirPods headset is currently the default Windows playback device.
+    pub is_default_audio: bool,
+    /// Matching WASAPI render endpoint ID when present on the system.
+    pub audio_endpoint_id: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+impl AirPodsSnapshot {
+    /// True when AirPods should be surfaced in widget bar or Dynamic Island.
+    pub fn is_active(&self) -> bool {
+        self.connected || self.ble_visible
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.device_name.trim().is_empty() {
+            self.model.display_name()
+        } else {
+            self.device_name.trim()
+        }
+    }
+
+    /// Primary percentage used by compact pills (lowest active earpiece or headset).
+    pub fn primary_battery(&self) -> Option<u8> {
+        if self.model.is_over_ear() {
+            return self.left.battery.or(self.right.battery);
+        }
+        match (self.left.battery, self.right.battery) {
+            (Some(l), Some(r)) => Some(l.min(r)),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => self.case.battery,
+        }
+    }
+
+    pub fn any_charging(&self) -> bool {
+        self.left.charging || self.right.charging || self.case.charging
+    }
+
+    /// Compact battery string for taskbar widget badge.
+    pub fn compact_label(&self) -> String {
+        if self.model.is_over_ear() {
+            return match self.primary_battery() {
+                Some(pct) => format!("{pct}%"),
+                None => "已连接".to_string(),
+            };
+        }
+        match (self.left.battery, self.right.battery) {
+            (Some(l), Some(r)) if l == r => format!("{l}%"),
+            (Some(l), Some(r)) => format!("L{l} R{r}"),
+            (Some(l), None) => format!("L {l}%"),
+            (None, Some(r)) => format!("R {r}%"),
+            (None, None) => match self.case.battery {
+                Some(c) => format!("盒 {c}%"),
+                None => "已连接".to_string(),
+            },
+        }
+    }
+}
+
+

@@ -39,7 +39,44 @@ use beautify_widget::{TransportAction, WidgetAction};
 use host::AppContext;
 use state::AppState;
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_dir = paths::logs_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("panic.log");
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!(
+            "[ts_ms={}] thread={thread} {info}\n{bt}\n\n",
+            beautify_core::now_millis()
+        );
+        const PANIC_LOG_MAX_BYTES: u64 = 1024 * 1024;
+        if std::fs::metadata(&log_path)
+            .map(|m| m.len() >= PANIC_LOG_MAX_BYTES)
+            .unwrap_or(false)
+        {
+            let archive = log_dir.join("panic.1.log");
+            let _ = std::fs::remove_file(&archive);
+            let _ = std::fs::rename(&log_path, &archive);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = file.write_all(msg.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_panic_hook();
     if let Some(code) = update::helper_main(std::env::args().skip(1)) {
         std::process::exit(code);
     }
@@ -77,6 +114,12 @@ fn main() {
     ctx.run_event_loop(|ready_ctx| {
         wire_widget_actions(ready_ctx);
         bridge_events(ready_ctx);
+        ready_ctx.state().taskbar.set_external_window_events(true);
+        ready_ctx.state().widget.set_external_window_events(true);
+        beautify_widget::island::window::set_outside_hook_host(
+            host::request_island_outside_hook_install,
+            host::request_island_outside_hook_uninstall,
+        );
         ready_ctx.state().start_modules();
         push_widget_state(ready_ctx);
 
@@ -151,6 +194,22 @@ fn wire_widget_actions(ctx: &AppContext) {
             WidgetAction::ActivateAgent(task_id) => {
                 let _ = ctx.state().agent.activate_task(&task_id);
             }
+            WidgetAction::ToggleAirPodsFlyout => {
+                let state = ctx.state();
+                let visible = state.flyout_visible.load(Ordering::Acquire);
+                let current_is_airpods =
+                    *state.flyout_tab.read() == beautify_core::model::FlyoutTab::AirPods;
+                if visible && current_is_airpods {
+                    flyout::hide(ctx);
+                } else {
+                    flyout::show(ctx, beautify_core::model::FlyoutTab::AirPods);
+                }
+            }
+            WidgetAction::ConnectAirPods => flyout::connect_airpods(ctx),
+            WidgetAction::SwitchAudioToAirPods => flyout::switch_airpods_audio(ctx),
+            WidgetAction::DismissAirPodsPopup => {
+                ctx.state().airpods.dismiss_popup();
+            }
         });
     });
 }
@@ -176,6 +235,11 @@ pub fn push_widget_state(ctx: &AppContext) {
         state.widget.set_agents(Arc::new(state.agent.snapshot()));
     } else {
         state.widget.set_agents(Arc::default());
+    }
+    if config.airpods.enabled {
+        state.widget.set_airpods(state.airpods.snapshot());
+    } else {
+        state.widget.set_airpods(Arc::default());
     }
     sync_flyout_state(ctx);
     if !config.widget.enabled {
@@ -231,6 +295,33 @@ fn bridge_events(ctx: &AppContext) {
                 state.media.notify_audio_device_changed();
                 crate::audio::refresh_tray_icon(&handle);
                 crate::settings::refresh(&handle);
+            }
+            Event::SystemResumed => {
+                state.media.notify_audio_device_changed();
+                state.taskbar.notify_window_event(true);
+                state.widget.notify_window_event(true);
+                let width = win::current_widget_width(state);
+                win::reposition_widget(state, width);
+                crate::audio::refresh_tray_icon(&handle);
+                crate::settings::refresh(&handle);
+            }
+            Event::DisplayTopologyChanged => {
+                state.taskbar.notify_window_event(true);
+                state.widget.notify_window_event(true);
+                let width = win::current_widget_width(state);
+                win::reposition_widget(state, width);
+                flyout::refresh(&handle);
+                settings::refresh(&handle);
+            }
+            Event::ModuleFaulted { module, message } => {
+                tracing::error!(module, "showing fault toast: {message}");
+                state
+                    .toast
+                    .show(&format!("模块 {module} 异常已暂停"), &message);
+            }
+            Event::AirPodsChanged(_) => {
+                flyout::refresh(&handle);
+                settings::refresh(&handle);
             }
             Event::MediaChanged(_)
             | Event::LyricsChanged(_)

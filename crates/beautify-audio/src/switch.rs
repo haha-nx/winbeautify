@@ -147,15 +147,28 @@ pub fn switch_flow(cycle: &Cycle, flow: Flow) -> Result<SwitchOutcome, String> {
             .ok_or_else(|| format!("勾选的{}都已不在系统中", flow.label()))?
     };
 
-    policy::set_default_for(flow, &target)?;
+    let outcome = set_default_device(flow, &target)?;
+    Ok(SwitchOutcome {
+        flow: outcome.flow,
+        name: outcome.name,
+        previous: cycle.current.clone(),
+    })
+}
 
-    let name = device::find(flow, &target)
+/// Explicitly set `target_id` as the default endpoint for `flow`.
+pub fn set_default_device(flow: Flow, target_id: &str) -> Result<SwitchOutcome, String> {
+    if device::find(flow, target_id).is_none() {
+        return Err(format!("找不到目标{}设备", flow.label()));
+    }
+    let previous = device::default_endpoint_id(flow);
+    policy::set_default_for(flow, target_id)?;
+    let name = device::find(flow, target_id)
         .map(|device| device.name)
-        .unwrap_or_else(|| target.clone());
+        .unwrap_or_else(|| target_id.to_string());
     Ok(SwitchOutcome {
         flow,
         name,
-        previous: cycle.current.clone(),
+        previous,
     })
 }
 

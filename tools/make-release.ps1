@@ -1,18 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    Build both the Windows NSIS installer and the seamless self-update payload.
+    Build the standalone Windows NSIS installer and its SHA-256 sidecar.
 
 .DESCRIPTION
-    Builds `winbeautify.exe` and `beautify_taskbar_tap.dll` in release mode,
-    packs:
-      1. `WinBeautify_<version>_x64-setup.exe` + `.sha256` (for GitHub Release downloads)
-      2. `WinBeautify-v<version>-x64.zip` + `.sha256` (for in-app seamless self-update)
+    Builds `winbeautify.exe` and `beautify_taskbar_tap.dll` in release mode and
+    packs `WinBeautify_<version>_x64-setup.exe` + `.sha256` (used for both
+    fresh/overwrite installation and in-app silent self-update).
 
 .EXAMPLE
     pwsh tools/make-release.ps1            # -> target/release/dist/
 #>
 param(
-    # Where the installer, zip and sha256 sidecars land (relative to repo root).
+    # Where the installer and sha256 sidecar land (relative to repo root).
     [string]$OutDir = "target/release/dist"
 )
 
@@ -21,7 +20,6 @@ Set-Location (Join-Path $PSScriptRoot "..")
 
 $version = (Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
 $tag = "v$version"
-$zipName = "WinBeautify-$tag-x64.zip"
 $setupName = "WinBeautify_${version}_x64-setup.exe"
 
 function Resolve-Makensis {
@@ -51,7 +49,7 @@ Write-Host "== building winbeautify $tag =="
 cargo build --release -p winbeautify -p beautify-taskbar-tap
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-# Stage the runtime payload and font notice so neither archive nor installer picks up build noise.
+# Stage the runtime payload and font notice so the installer never picks up build noise.
 $stage = Join-Path ([IO.Path]::GetTempPath()) "winbeautify-release-$version"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -61,12 +59,7 @@ Copy-Item "crates/beautify-ui/assets/fonts/NOTICE-MiSans.txt" $stage
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $outAbs = (Resolve-Path $OutDir).Path
-$zip = Join-Path $outAbs $zipName
 $setup = Join-Path $outAbs $setupName
-
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-$zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -Path "$zip.sha256" -Value "$zipHash  $zipName"
 
 $iconAbs = (Resolve-Path "app/icons/icon.ico").Path
 & $makensis `
@@ -87,7 +80,5 @@ Remove-Item $stage -Recurse -Force
 Write-Host ""
 Write-Host "发布产物就绪:"
 Write-Host "  安装包: $setup"
-Write-Host "  安装包校验: $setup.sha256 ($setupHash)"
-Write-Host "  自更新包: $zip"
-Write-Host "  自更新校验: $zip.sha256 ($zipHash)"
+Write-Host "  校验文件: $setup.sha256 ($setupHash)"
 Write-Host "上传以上文件至 GitHub Release (tag $tag) 即可。"

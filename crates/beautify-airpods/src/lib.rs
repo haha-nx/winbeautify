@@ -1,0 +1,745 @@
+//! AirPods & Beats support module for WinBeautify.
+//!
+//! Combines two driver-free user-mode layers cleanly:
+//! 1. **BLE Continuity `0x004C` (`BluetoothLEAdvertisementWatcher`)**: Left/Right/Case
+//!    battery, charging indicators, model identification, and lid-open Dynamic Island popup.
+//! 2. **Windows Classic Bluetooth & WASAPI**: active connection status, paired device naming,
+//!    auto audio routing, and one-click Stereo endpoint switching.
+
+pub mod ble;
+pub mod bluetooth;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use beautify_audio::{set_default_device, Flow};
+use beautify_core::config::Config;
+use beautify_core::event::{Event, EventBus};
+use beautify_core::model::{AirPodsPodState, AirPodsSnapshot};
+use beautify_core::module::{Module, ModuleContext, ModuleResult};
+use parking_lot::{Condvar, Mutex, RwLock};
+use windows::Win32::System::Com::{
+    CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+};
+
+use crate::ble::BleContinuityPacket;
+use crate::bluetooth::{
+    connect_classic_airpods, disconnect_classic_airpods, find_airpods_audio_endpoint,
+    open_bluetooth_settings, query_classic_airpods, BleWatcher, ClassicAirPodsDevice,
+};
+
+const BLE_STALE_MS: u64 = 12_000;
+
+/// Immediate synchronous response when requesting a headset connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectOutcome {
+    /// Already connected over Classic Bluetooth; audio output was set/confirmed.
+    ConnectedAudio(String),
+    /// Dispatched Windows A2DP/HFP reconnection asynchronously for a paired device.
+    Connecting(String),
+    /// No paired AirPods found in Windows yet; opened `ms-settings:bluetooth`.
+    OpenedPairingSettings,
+}
+
+/// Actions returned when reconciling state transitions that may trigger host side effects.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TrackerEffects {
+    snapshot_changed: bool,
+    auto_switch_endpoint: Option<String>,
+}
+
+/// Pure-Rust state machine merging Classic Bluetooth and BLE Continuity telemetry.
+struct AirPodsTracker {
+    snapshot: AirPodsSnapshot,
+    classic_address: Option<u64>,
+    last_ble_ms: u64,
+    last_lid_count: Option<u8>,
+    ignored_lid_count: Option<u8>,
+    ignore_until_gap: bool,
+    popup_seq: u64,
+}
+
+impl Default for AirPodsTracker {
+    fn default() -> Self {
+        Self {
+            snapshot: AirPodsSnapshot::default(),
+            classic_address: None,
+            last_ble_ms: 0,
+            last_lid_count: None,
+            ignored_lid_count: None,
+            ignore_until_gap: false,
+            popup_seq: 0,
+        }
+    }
+}
+
+impl AirPodsTracker {
+    fn trigger_popup(&mut self, cfg: &Config, now_ms: u64) {
+        if !cfg.airpods.lid_open_popup {
+            return;
+        }
+        self.popup_seq = self.popup_seq.saturating_add(1);
+        self.snapshot.popup_seq = self.popup_seq;
+        let hold_ms = (cfg.airpods.popup_seconds.clamp(2, 30) as u64) * 1000;
+        self.snapshot.popup_until_ms = now_ms.saturating_add(hold_ms);
+    }
+
+    fn apply_ble(
+        &mut self,
+        pkt: BleContinuityPacket,
+        rssi_threshold: i32,
+        classic: &[ClassicAirPodsDevice],
+        cfg: &Config,
+        now_ms: u64,
+    ) -> bool {
+        if (pkt.rssi as i32) < rssi_threshold {
+            return false;
+        }
+        let has_paired_device = classic.iter().any(|d| d.paired || d.connected);
+        if cfg.airpods.paired_only && !has_paired_device && !self.snapshot.paired {
+            return false;
+        }
+
+        let prev_model = self.snapshot.model;
+        let prev_name = self.snapshot.device_name.clone();
+        let prev_paired = self.snapshot.paired;
+        let prev_visible = self.snapshot.ble_visible;
+        let prev_lid = self.snapshot.lid_open;
+        let prev_seq = self.snapshot.popup_seq;
+        let prev_left = self.snapshot.left;
+        let prev_right = self.snapshot.right;
+        let prev_case = self.snapshot.case;
+
+        let was_visible = self.snapshot.ble_visible;
+        let lid_count_changed = self
+            .last_lid_count
+            .is_some_and(|prev_c| prev_c != pkt.lid_open_count);
+        let gap_since_last = self.last_ble_ms == 0 || now_ms.saturating_sub(self.last_ble_ms) > 8_000;
+
+        self.last_ble_ms = now_ms;
+        self.last_lid_count = Some(pkt.lid_open_count);
+
+        self.snapshot.model = pkt.model;
+        self.snapshot.ble_visible = true;
+        self.snapshot.rssi = pkt.rssi;
+
+        if self.snapshot.device_name.is_empty() || self.classic_address.is_none() {
+            if let Some(matched) = classic
+                .iter()
+                .find(|d| d.connected)
+                .or_else(|| classic.iter().find(|d| d.model == pkt.model))
+                .or_else(|| classic.first())
+            {
+                self.snapshot.device_name = matched.name.clone();
+                self.snapshot.paired = matched.paired;
+                self.classic_address = Some(matched.address);
+            }
+        }
+
+        let merge_pod = |old: AirPodsPodState, fresh: AirPodsPodState| AirPodsPodState {
+            battery: fresh.battery.or(if self.snapshot.connected { old.battery } else { None }),
+            charging: fresh.charging,
+        };
+        self.snapshot.left = merge_pod(self.snapshot.left, pkt.left);
+        self.snapshot.right = merge_pod(self.snapshot.right, pkt.right);
+        self.snapshot.case = merge_pod(self.snapshot.case, pkt.case);
+
+        if gap_since_last || (lid_count_changed && Some(pkt.lid_open_count) != self.ignored_lid_count)
+        {
+            self.ignore_until_gap = false;
+        }
+
+        let has_case_activity = pkt.case.battery.is_some()
+            && (pkt.left.charging || pkt.right.charging || !self.snapshot.connected);
+        let just_flipped_lid = !self.ignore_until_gap
+            && ((!was_visible && gap_since_last && has_case_activity)
+                || (lid_count_changed && has_case_activity));
+        if just_flipped_lid {
+            self.snapshot.lid_open = true;
+            self.trigger_popup(cfg, now_ms);
+        }
+
+        let changed = self.snapshot.model != prev_model
+            || self.snapshot.device_name != prev_name
+            || self.snapshot.paired != prev_paired
+            || self.snapshot.ble_visible != prev_visible
+            || self.snapshot.lid_open != prev_lid
+            || self.snapshot.popup_seq != prev_seq
+            || self.snapshot.left != prev_left
+            || self.snapshot.right != prev_right
+            || self.snapshot.case != prev_case;
+        if changed {
+            self.snapshot.updated_at_ms = now_ms;
+        }
+        changed
+    }
+
+    fn apply_classic_and_audio(
+        &mut self,
+        devices: &[ClassicAirPodsDevice],
+        endpoint: (Option<String>, bool),
+        cfg: &Config,
+        now_ms: u64,
+    ) -> TrackerEffects {
+        let prev = self.snapshot.clone();
+        let was_connected = prev.connected;
+        let active_dev = devices
+            .iter()
+            .find(|d| d.connected)
+            .or_else(|| devices.first());
+
+        let (endpoint_id, is_default) = endpoint;
+        let connected = active_dev.is_some_and(|d| d.connected);
+        let paired = active_dev.is_some_and(|d| d.paired);
+
+        if let Some(dev) = active_dev {
+            self.snapshot.device_name = dev.name.clone();
+            self.classic_address = Some(dev.address);
+            if self.snapshot.model == Default::default() {
+                self.snapshot.model = dev.model;
+            }
+        } else {
+            self.classic_address = None;
+        }
+        self.snapshot.connected = connected;
+        if connected {
+            self.snapshot.connecting = false;
+        }
+        self.snapshot.paired = paired;
+        self.snapshot.audio_endpoint_id = endpoint_id.clone();
+        self.snapshot.is_default_audio = is_default;
+
+        let mut effects = TrackerEffects::default();
+        if !was_connected && connected {
+            self.snapshot.updated_at_ms = now_ms;
+            if cfg.airpods.auto_switch_audio && !is_default {
+                effects.auto_switch_endpoint = endpoint_id;
+            }
+        }
+
+        // Expire stale BLE advertisements if not seen recently.
+        if self.snapshot.ble_visible && now_ms.saturating_sub(self.last_ble_ms) > BLE_STALE_MS {
+            self.snapshot.ble_visible = false;
+            self.snapshot.lid_open = false;
+            if !self.snapshot.connected {
+                self.snapshot.left = AirPodsPodState::default();
+                self.snapshot.right = AirPodsPodState::default();
+                self.snapshot.case = AirPodsPodState::default();
+            }
+        }
+        if self.snapshot.popup_until_ms != 0 && now_ms >= self.snapshot.popup_until_ms {
+            self.snapshot.lid_open = false;
+        }
+
+        effects.snapshot_changed = self.snapshot != prev;
+        effects
+    }
+}
+
+struct Shared {
+    bus: RwLock<Option<EventBus>>,
+    config: RwLock<Config>,
+    tracker: Mutex<AirPodsTracker>,
+    snapshot: RwLock<Arc<AirPodsSnapshot>>,
+    /// Cached Windows Classic Bluetooth AirPods list so high-rate BLE callbacks
+    /// never invoke synchronous radio/registry enumeration on every advertisement.
+    classic_cache: RwLock<Vec<ClassicAirPodsDevice>>,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+    wake_gen: std::sync::atomic::AtomicU64,
+    stop: AtomicBool,
+}
+
+impl Shared {
+    fn wake(&self) {
+        let _guard = self.wake_lock.lock();
+        self.wake_gen.fetch_add(1, Ordering::Release);
+        self.wake_cv.notify_all();
+    }
+
+    fn publish_if_changed(&self, changed: bool) {
+        if !changed {
+            return;
+        }
+        let next = {
+            let tr = self.tracker.lock();
+            Arc::new(tr.snapshot.clone())
+        };
+        *self.snapshot.write() = Arc::clone(&next);
+        if let Some(bus) = self.bus.read().as_ref() {
+            bus.publish(&Event::AirPodsChanged(next));
+        }
+    }
+
+    fn refresh_classic(&self) {
+        let cfg = self.config.read().clone();
+        if !cfg.airpods.enabled {
+            return;
+        }
+        let devices = query_classic_airpods();
+        *self.classic_cache.write() = devices.clone();
+        let active_name = devices
+            .iter()
+            .find(|d| d.connected)
+            .or_else(|| devices.first())
+            .map(|d| d.name.as_str());
+        let endpoint = find_airpods_audio_endpoint(active_name);
+        let now_ms = beautify_core::now_millis().max(0) as u64;
+
+        let effects = {
+            let mut tr = self.tracker.lock();
+            tr.apply_classic_and_audio(&devices, endpoint, &cfg, now_ms)
+        };
+        if let Some(id) = effects.auto_switch_endpoint {
+            if let Err(err) = set_default_device(Flow::Render, &id) {
+                tracing::debug!(%err, "auto switch audio to AirPods skipped/failed");
+            } else if let Some(bus) = self.bus.read().as_ref() {
+                bus.publish(&Event::AudioDeviceChanged);
+            }
+        }
+        self.publish_if_changed(effects.snapshot_changed);
+    }
+}
+
+/// Manages Windows Classic Bluetooth audio state and Apple BLE Continuity `0x004C` telemetry.
+pub struct AirPodsModule {
+    shared: Arc<Shared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Default for AirPodsModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AirPodsModule {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                bus: RwLock::new(None),
+                config: RwLock::new(Config::default()),
+                tracker: Mutex::new(AirPodsTracker::default()),
+                snapshot: RwLock::new(Arc::new(AirPodsSnapshot::default())),
+                classic_cache: RwLock::new(Vec::new()),
+                wake_lock: Mutex::new(()),
+                wake_cv: Condvar::new(),
+                wake_gen: std::sync::atomic::AtomicU64::new(0),
+                stop: AtomicBool::new(false),
+            }),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<AirPodsSnapshot> {
+        Arc::clone(&self.shared.snapshot.read())
+    }
+
+    /// Route Windows default audio playback endpoint to the detected AirPods headset.
+    pub fn switch_audio_to_airpods(&self) -> Result<String, String> {
+        let snap = self.snapshot();
+        let endpoint_id = snap
+            .audio_endpoint_id
+            .clone()
+            .or_else(|| find_airpods_audio_endpoint(Some(snap.display_name())).0)
+            .ok_or_else(|| "未找到已连接的 AirPods 音频播放设备".to_string())?;
+        let outcome = set_default_device(Flow::Render, &endpoint_id)?;
+        if let Some(bus) = self.shared.bus.read().as_ref() {
+            bus.publish(&Event::AudioDeviceChanged);
+        }
+        self.shared.refresh_classic();
+        Ok(outcome.name)
+    }
+
+    /// Connect to a paired AirPods headset over Classic Bluetooth (or open system BT
+    /// settings if never paired) and route Windows playback audio once online.
+    pub fn connect_airpods(
+        &self,
+        on_done: impl FnOnce(Result<String, String>) + Send + 'static,
+    ) -> Result<ConnectOutcome, String> {
+        let snap = self.snapshot();
+        if snap.connected {
+            let switched = self.switch_audio_to_airpods()?;
+            self.dismiss_popup();
+            return Ok(ConnectOutcome::ConnectedAudio(switched));
+        }
+
+        let classic = query_classic_airpods();
+        let paired_dev = classic
+            .iter()
+            .find(|d| d.connected || d.paired)
+            .cloned();
+
+        let (name, addr) = match paired_dev {
+            Some(dev) => (dev.name, Some(dev.address)),
+            None if !snap.paired => {
+                open_bluetooth_settings();
+                self.dismiss_popup();
+                return Ok(ConnectOutcome::OpenedPairingSettings);
+            }
+            None => (snap.display_name().to_string(), self.shared.tracker.lock().classic_address),
+        };
+
+        {
+            let mut tr = self.shared.tracker.lock();
+            tr.snapshot.connecting = true;
+            tr.snapshot.lid_open = false;
+            tr.snapshot.popup_until_ms = 0;
+            tr.ignore_until_gap = true;
+            tr.ignored_lid_count = tr.last_lid_count;
+        }
+        self.shared.publish_if_changed(true);
+
+        let shared = Arc::clone(&self.shared);
+        std::thread::Builder::new()
+            .name("wb-airpods-connect".into())
+            .spawn(move || {
+                let res = connect_classic_airpods(Some(&name), addr);
+                let mut connected_name = None;
+                if res.is_ok() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                    let mut last_gen = shared.wake_gen.load(Ordering::Acquire);
+                    while std::time::Instant::now() < deadline
+                        && !shared.stop.load(Ordering::Acquire)
+                    {
+                        let list = query_classic_airpods();
+                        let active = list.iter().find(|d| d.connected);
+                        let (ep_id, _) = find_airpods_audio_endpoint(
+                            active.map(|d| d.name.as_str()).or(Some(&name)),
+                        );
+                        if active.is_some() || ep_id.is_some() {
+                            if let Some(ep) = ep_id {
+                                let _ = set_default_device(Flow::Render, &ep);
+                            }
+                            if let Some(bus) = shared.bus.read().as_ref() {
+                                bus.publish(&Event::AudioDeviceChanged);
+                            }
+                            shared.refresh_classic();
+                            connected_name = Some(
+                                active
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| name.clone()),
+                            );
+                            break;
+                        }
+                        let mut guard = shared.wake_lock.lock();
+                        if shared.wake_gen.load(Ordering::Acquire) == last_gen
+                            && !shared.stop.load(Ordering::Acquire)
+                        {
+                            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                            if !remaining.is_zero() {
+                                shared
+                                    .wake_cv
+                                    .wait_for(&mut guard, remaining.min(Duration::from_millis(1500)));
+                            }
+                        }
+                        last_gen = shared.wake_gen.load(Ordering::Acquire);
+                    }
+                }
+                {
+                    let mut tr = shared.tracker.lock();
+                    tr.snapshot.connecting = false;
+                }
+                shared.refresh_classic();
+                shared.publish_if_changed(true);
+
+                match (res, connected_name) {
+                    (Ok(()), Some(n)) => on_done(Ok(n)),
+                    (Ok(()), None) => on_done(Err(format!(
+                        "已发起蓝牙重连「{name}」，若未自动连上请将耳机戴入耳中或检查系统蓝牙配对状态"
+                    ))),
+                    (Err(e), _) => on_done(Err(e)),
+                }
+            })
+            .map_err(|e| format!("启动连接线程失败：{e}"))?;
+
+        Ok(ConnectOutcome::Connecting(snap.display_name().to_string()))
+    }
+
+    /// Disconnect active Classic Bluetooth audio connection cleanly.
+    pub fn disconnect_airpods(&self) -> Result<(), String> {
+        let (name, addr) = {
+            let tr = self.shared.tracker.lock();
+            (tr.snapshot.display_name().to_string(), tr.classic_address)
+        };
+        disconnect_classic_airpods(Some(&name), addr)?;
+        self.shared.refresh_classic();
+        Ok(())
+    }
+
+    /// Ignore / dismiss transient lid-open banner until the case closes and re-opens.
+    pub fn dismiss_popup(&self) {
+        let changed = {
+            let mut tr = self.shared.tracker.lock();
+            let was = tr.snapshot.lid_open || tr.snapshot.popup_until_ms != 0;
+            tr.snapshot.lid_open = false;
+            tr.snapshot.popup_until_ms = 0;
+            tr.ignore_until_gap = true;
+            tr.ignored_lid_count = tr.last_lid_count;
+            was
+        };
+        self.shared.publish_if_changed(changed);
+    }
+}
+
+impl AirPodsModule {
+    pub fn is_running(&self) -> bool {
+        self.worker.lock().is_some()
+    }
+}
+
+impl Module for AirPodsModule {
+    fn name(&self) -> &'static str {
+        "airpods"
+    }
+
+    fn is_enabled(&self, config: &Config) -> bool {
+        config.airpods.enabled
+    }
+
+    fn apply(&self, config: &Config) -> ModuleResult {
+        *self.shared.config.write() = config.clone();
+        self.shared.refresh_classic();
+        Ok(())
+    }
+
+    fn start(&self, ctx: ModuleContext) -> ModuleResult {
+        if self.worker.lock().is_some() {
+            return Ok(());
+        }
+        *self.shared.config.write() = ctx.config.get();
+        *self.shared.bus.write() = Some(ctx.bus.clone());
+        self.shared.stop.store(false, Ordering::Release);
+
+        let shared = Arc::clone(&self.shared);
+        let stop_check = Arc::clone(&self.shared);
+        let audio_bus = ctx.bus.clone();
+        let fault_bus = ctx.bus.clone();
+        let handle = beautify_core::module::spawn_supervised(
+            "wb-airpods",
+            move || stop_check.stop.load(Ordering::Acquire),
+            Some(fault_bus),
+            Default::default(),
+            move || {
+                struct ComMtaGuard {
+                    com_ok: bool,
+                    mta_cookie: Option<windows::Win32::System::Com::CO_MTA_USAGE_COOKIE>,
+                }
+                impl Drop for ComMtaGuard {
+                    fn drop(&mut self) {
+                        if let Some(cookie) = self.mta_cookie.take() {
+                            unsafe {
+                                let _ = CoDecrementMTAUsage(cookie);
+                            }
+                        }
+                        if self.com_ok {
+                            unsafe { CoUninitialize() };
+                        }
+                    }
+                }
+
+                let _com = ComMtaGuard {
+                    com_ok: unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+                    mta_cookie: unsafe { CoIncrementMTAUsage() }.ok(),
+                };
+
+                let ble_shared = Arc::clone(&shared);
+                let ble_cb: Arc<dyn Fn(u64, BleContinuityPacket) + Send + Sync> =
+                    Arc::new(move |_addr: u64, pkt: BleContinuityPacket| {
+                        let cfg = ble_shared.config.read().clone();
+                        if !cfg.airpods.enabled || (pkt.rssi as i32) < cfg.airpods.rssi_threshold {
+                            return;
+                        }
+                        let classic = ble_shared.classic_cache.read().clone();
+                        let now_ms = beautify_core::now_millis().max(0) as u64;
+                        let changed = {
+                            let mut tr = ble_shared.tracker.lock();
+                            tr.apply_ble(pkt, cfg.airpods.rssi_threshold, &classic, &cfg, now_ms)
+                        };
+                        ble_shared.publish_if_changed(changed);
+                    });
+
+                let mut watcher = match BleWatcher::start(Arc::clone(&ble_cb)) {
+                    Ok(w) => {
+                        tracing::info!("AirPods BLE 0x004C watcher active");
+                        Some(w)
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "BLE advertisement watcher unavailable; will retry automatically");
+                        None
+                    }
+                };
+
+                let refresh_shared = Arc::clone(&shared);
+                let _sub = audio_bus.subscribe(move |event| {
+                    if matches!(event, Event::AudioDeviceChanged | Event::SystemResumed) {
+                        // Never do blocking Bluetooth/COM enumeration inline on the EventBus thread.
+                        refresh_shared.wake();
+                    }
+                });
+
+                shared.refresh_classic();
+                let mut tick = 0u32;
+                while !shared.stop.load(Ordering::Acquire) {
+                    if watcher.is_none() && tick % 2 == 0 {
+                        if let Ok(w) = BleWatcher::start(Arc::clone(&ble_cb)) {
+                            tracing::info!("AirPods BLE 0x004C watcher recovered and active");
+                            watcher = Some(w);
+                        }
+                    }
+                    tick = tick.wrapping_add(1);
+                    let wait_secs = {
+                        let snap = shared.snapshot.read();
+                        if snap.connected || snap.ble_visible || snap.connecting {
+                            4
+                        } else {
+                            15
+                        }
+                    };
+                    let mut guard = shared.wake_lock.lock();
+                    if !shared.stop.load(Ordering::Acquire) {
+                        shared
+                            .wake_cv
+                            .wait_for(&mut guard, Duration::from_secs(wait_secs));
+                    }
+                    drop(guard);
+                    if shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    shared.refresh_classic();
+                }
+                drop(watcher);
+            },
+        )
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+
+        *self.worker.lock() = Some(handle);
+        Ok(())
+    }
+
+    fn stop(&self) -> ModuleResult {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake();
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+        {
+            let mut tr = self.shared.tracker.lock();
+            *tr = AirPodsTracker::default();
+        }
+        *self.shared.snapshot.write() = Arc::new(AirPodsSnapshot::default());
+        if let Some(bus) = self.shared.bus.read().as_ref() {
+            bus.publish(&Event::AirPodsChanged(Arc::new(AirPodsSnapshot::default())));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beautify_core::model::AirPodsModel;
+
+    fn sample_ble(left: u8, right: u8, case: u8, lid_count: u8) -> BleContinuityPacket {
+        BleContinuityPacket {
+            model: AirPodsModel::AirPodsPro2,
+            left: AirPodsPodState {
+                battery: Some(left),
+                charging: true,
+            },
+            right: AirPodsPodState {
+                battery: Some(right),
+                charging: true,
+            },
+            case: AirPodsPodState {
+                battery: Some(case),
+                charging: false,
+            },
+            lid_open_count: lid_count,
+            lid_raw_status: 0x25,
+            color_code: 0x00,
+            rssi: -55,
+        }
+    }
+
+    #[test]
+    fn tracker_triggers_popup_on_first_lid_sighting_and_lid_increment() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 1), -68, &[], &cfg, 10_000));
+        assert!(tr.snapshot.ble_visible);
+        assert!(tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Repeat with same lid count updates nothing -> no duplicate popup.
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 1), -68, &[], &cfg, 11_000));
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Incrementing lid counter re-triggers popup.
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 2), -68, &[], &cfg, 12_000));
+        assert_eq!(tr.snapshot.popup_seq, 2);
+    }
+
+    #[test]
+    fn tracker_suppresses_ignored_lid_until_gap_or_next_flip() {
+        let cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &[], &cfg, 1_000));
+        assert!(tr.snapshot.lid_open);
+
+        tr.snapshot.lid_open = false;
+        tr.snapshot.popup_until_ms = 0;
+        tr.ignore_until_gap = true;
+        tr.ignored_lid_count = tr.last_lid_count;
+
+        // Same open session does not re-pop.
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &[], &cfg, 2_000));
+        assert!(!tr.snapshot.lid_open);
+
+        // Next lid flip increments lid counter -> opens again.
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 6), -68, &[], &cfg, 3_000));
+        assert!(tr.snapshot.lid_open);
+    }
+
+    #[test]
+    fn tracker_filters_weak_rssi_and_honors_paired_only() {
+        let mut cfg = Config::default();
+        let mut tr = AirPodsTracker::default();
+        let paired_dev = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: false,
+            paired: true,
+        }];
+
+        // Too far (-85 < -68 threshold).
+        let mut weak = sample_ble(50, 50, 50, 1);
+        weak.rssi = -85;
+        assert!(!tr.apply_ble(weak, -68, &paired_dev, &cfg, 1_000));
+
+        // Paired-only blocks unpaired broadcasts.
+        cfg.airpods.paired_only = true;
+        assert!(!tr.apply_ble(sample_ble(50, 50, 50, 1), -68, &[], &cfg, 2_000));
+        assert!(tr.apply_ble(sample_ble(50, 50, 50, 1), -68, &paired_dev, &cfg, 3_000));
+        assert_eq!(tr.snapshot.device_name, "My AirPods");
+    }
+
+    #[test]
+    fn tracker_triggers_auto_switch_audio_on_connect() {
+        let mut cfg = Config::default();
+        cfg.airpods.auto_switch_audio = true;
+        let mut tr = AirPodsTracker::default();
+
+        let classic = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "Z's AirPods Pro".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: true,
+            paired: true,
+        }];
+        let fx = tr.apply_classic_and_audio(&classic, (Some("ep-1".into()), false), &cfg, 5_000);
+        assert_eq!(fx.auto_switch_endpoint.as_deref(), Some("ep-1"));
+    }
+}

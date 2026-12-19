@@ -14,26 +14,26 @@ use beautify_core::http::{resolve_redirect_location, Url};
 /// The GitHub repository releases are read from.
 pub const RELEASE_REPO: &str = "haha-nx/winbeautify";
 
-/// A release worth updating to, with the URLs of the two assets this crate
-/// consumes.
+/// A release worth updating to, with the URLs of the installer and its
+/// `.sha256` sidecar.
 #[derive(Debug, Clone)]
 pub struct Release {
-    /// The release tag as GitHub spells it (`v0.2.1`).
+    /// The release tag as GitHub spells it (`v0.3.3`).
     pub tag: String,
-    /// The bare version (`0.2.1`) — used for staging directories and for
-    /// reporting to the user.
+    /// The bare version (`0.3.3`) — used for staging directories, installer
+    /// asset naming, and reporting to the user.
     pub version: String,
-    /// The zip with the update payload.
-    pub zip_url: String,
-    /// The sidecar holding the zip's SHA-256, as produced by
+    /// The standalone NSIS installer executable (`WinBeautify_<ver>_x64-setup.exe`).
+    pub setup_url: String,
+    /// The sidecar holding the installer's SHA-256, as produced by
     /// `tools/make-release.ps1`.
     pub sha256_url: String,
 }
 
-/// Name of the zip asset for a tag. The `.sha256` sidecar is this plus
-/// `.sha256`.
-pub fn zip_asset_name(tag: &str) -> String {
-    format!("WinBeautify-{tag}-x64.zip")
+/// Name of the NSIS installer asset for a bare version (`0.3.3`).
+/// The `.sha256` sidecar is this plus `.sha256`.
+pub fn setup_asset_name(version: &str) -> String {
+    format!("WinBeautify_{version}_x64-setup.exe")
 }
 
 /// Look up the latest release and report it only if it is newer than
@@ -70,11 +70,11 @@ pub fn check(current_version: &str) -> Result<Option<Release>, String> {
         return Ok(None);
     }
 
-    let zip_name = zip_asset_name(&tag);
+    let setup_name = setup_asset_name(&version);
     Ok(Some(Release {
-        zip_url: format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/{zip_name}"),
+        setup_url: format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/{setup_name}"),
         sha256_url: format!(
-            "https://github.com/{RELEASE_REPO}/releases/download/{tag}/{zip_name}.sha256"
+            "https://github.com/{RELEASE_REPO}/releases/download/{tag}/{setup_name}.sha256"
         ),
         tag,
         version,
@@ -97,8 +97,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_zip_name_follows_the_scheme_the_release_script_writes() {
-        assert_eq!(zip_asset_name("v0.2.1"), "WinBeautify-v0.2.1-x64.zip");
+    fn the_setup_name_follows_the_scheme_the_release_script_writes() {
+        assert_eq!(setup_asset_name("0.3.3"), "WinBeautify_0.3.3_x64-setup.exe");
     }
 
     #[test]

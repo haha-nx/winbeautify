@@ -177,37 +177,84 @@ pub fn close_all() {
     tracing::debug!("all pinned images dismissed");
 }
 
-/// Pin `shot` to the desktop at `at`, or at the cursor when that is `None`.
-///
-/// Returns false only when the thread could not be started; a failure to create
-/// the window is logged from that thread.
-pub fn pin(shot: Shot, at: Option<(i32, i32)>) -> bool {
-    std::thread::Builder::new()
-        .name("wb-snip-pin".into())
-        .spawn(move || {
-            if let Err(e) = run(shot, at) {
-                tracing::warn!("could not create the pinned image: {e}");
-            }
-        })
-        .is_ok()
+/// One pin window creation request handed to the shared `wb-snip-pins` pump.
+struct PinRequest {
+    shot: Shot,
+    at: Option<(i32, i32)>,
 }
 
-/// One pin's whole lifetime: create, pump, destroy.
-fn run(shot: Shot, at: Option<(i32, i32)>) -> Result<(), String> {
+#[derive(Default)]
+struct SharedPump {
+    hwnd: isize,
+    running: bool,
+    queue: std::collections::VecDeque<PinRequest>,
+}
+
+const PUMP_CLASS: PCWSTR = w!("WinBeautify.SnipPinPump");
+const WM_APP_NEW_PIN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 61;
+const WM_APP_MAYBE_QUIT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 62;
+
+fn pump_state() -> &'static Mutex<SharedPump> {
+    static PUMP: OnceLock<Mutex<SharedPump>> = OnceLock::new();
+    PUMP.get_or_init(|| Mutex::new(SharedPump::default()))
+}
+
+fn lock_pump() -> std::sync::MutexGuard<'static, SharedPump> {
+    pump_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Pin `shot` to the desktop at `at`, or at the cursor when that is `None`.
+///
+/// All pins share a single on-demand `wb-snip-pins` message pump thread that
+/// exits automatically once the last pin closes (zero idle threads).
+pub fn pin(shot: Shot, at: Option<(i32, i32)>) -> bool {
+    let wake_hwnd = {
+        let mut st = lock_pump();
+        st.queue.push_back(PinRequest { shot, at });
+        if st.running {
+            st.hwnd
+        } else {
+            st.running = true;
+            0
+        }
+    };
+    if wake_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(wake_hwnd as *mut core::ffi::c_void)),
+                WM_APP_NEW_PIN,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return true;
+    }
+    // Only reached when transitioning `running` from false -> true.
+    let spawn_ok = std::thread::Builder::new()
+        .name("wb-snip-pins".into())
+        .spawn(|| {
+            if let Err(e) = run_shared_pump() {
+                tracing::warn!("shared pin pump exited: {e}");
+                let mut st = lock_pump();
+                st.hwnd = 0;
+                st.running = false;
+                st.queue.clear();
+            }
+        })
+        .is_ok();
+    if !spawn_ok {
+        let mut st = lock_pump();
+        st.running = false;
+        st.queue.clear();
+    }
+    spawn_ok
+}
+
+fn create_pin_window(shot: Shot, at: Option<(i32, i32)>) -> Result<(), String> {
     let fingerprint = shot.fingerprint();
     let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(window_proc),
-        hInstance: instance.into(),
-        // Set per-message in `WM_SETCURSOR`, where it can say "grab" or "move".
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        lpszClassName: WINDOW_CLASS,
-        ..Default::default()
-    };
-    unsafe { RegisterClassExW(&class) };
-
     let (x, y) = at.unwrap_or_else(cursor_position);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -246,6 +293,109 @@ fn run(shot: Shot, at: Option<(i32, i32)>) -> Result<(), String> {
         hwnd: hwnd.0 as isize,
     });
     announce();
+    Ok(())
+}
+
+fn drain_pin_queue() {
+    loop {
+        let next = lock_pump().queue.pop_front();
+        let Some(req) = next else { break };
+        if let Err(e) = create_pin_window(req.shot, req.at) {
+            tracing::warn!("could not create the pinned image: {e}");
+        }
+    }
+}
+
+unsafe extern "system" fn pump_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_APP_NEW_PIN => {
+            drain_pin_queue();
+            LRESULT(0)
+        }
+        WM_APP_MAYBE_QUIT => {
+            let should_quit = {
+                let mut st = lock_pump();
+                if st.queue.is_empty() && lock_registry().live.is_empty() {
+                    st.hwnd = 0;
+                    st.running = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_quit {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+            } else {
+                drain_pin_queue();
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn run_shared_pump() -> Result<(), String> {
+    let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
+    let pin_class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        lpszClassName: WINDOW_CLASS,
+        ..Default::default()
+    };
+    let pump_class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(pump_wndproc),
+        hInstance: instance.into(),
+        lpszClassName: PUMP_CLASS,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassExW(&pin_class);
+        RegisterClassExW(&pump_class);
+    }
+
+    let cmd_hwnd = unsafe {
+        CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+            PUMP_CLASS,
+            w!("WinBeautify Pin Pump"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE),
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut st = lock_pump();
+        st.hwnd = cmd_hwnd.0 as isize;
+    }
+    drain_pin_queue();
+    {
+        let empty = lock_registry().live.is_empty() && lock_pump().queue.is_empty();
+        if empty {
+            unsafe {
+                let _ = PostMessageW(Some(cmd_hwnd), WM_APP_MAYBE_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 
     let mut message = MSG::default();
     loop {
@@ -259,13 +409,9 @@ fn run(shot: Shot, at: Option<(i32, i32)>) -> Result<(), String> {
         }
     }
 
-    // The window is gone; reclaim the pin and its backing store.
-    drop(unsafe { Box::from_raw(raw) });
-    {
-        let mut registry = lock_registry();
-        registry.live.retain(|pin| pin.hwnd != hwnd.0 as isize);
-    }
-    announce();
+    let mut st = lock_pump();
+    st.hwnd = 0;
+    st.running = false;
     Ok(())
 }
 
@@ -479,12 +625,6 @@ impl Pin {
             );
         }
     }
-
-    fn close(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
-    }
 }
 
 /// Draw the image and its border into the backing store, then blit the invalid
@@ -610,7 +750,6 @@ unsafe extern "system" fn window_proc(
             let (x, y) = point_of(lparam);
             let closed = with_pin(hwnd, |pin| {
                 if inside(pin.close_button(), x, y) {
-                    pin.close();
                     true
                 } else {
                     pin.dragging = Some((x, y));
@@ -618,7 +757,12 @@ unsafe extern "system" fn window_proc(
                 }
             })
             .unwrap_or(false);
-            if !closed {
+            if closed {
+                // Never call DestroyWindow while `&mut Pin` is borrowed inside `with_pin`.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            } else {
                 unsafe { SetCapture(hwnd) };
             }
             LRESULT(0)
@@ -653,7 +797,9 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
-            with_pin(hwnd, |pin| pin.close());
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -673,18 +819,37 @@ unsafe extern "system" fn window_proc(
             } else {
                 1
             };
-            with_pin(hwnd, |pin| match key {
-                k if k == VK_ESCAPE.0 as u32 || k == VK_DELETE.0 as u32 => pin.close(),
-                k if k == VK_LEFT.0 as u32 => pin.move_by(-step, 0),
-                k if k == VK_RIGHT.0 as u32 => pin.move_by(step, 0),
-                k if k == VK_UP.0 as u32 => pin.move_by(0, -step),
-                k if k == VK_DOWN.0 as u32 => pin.move_by(0, step),
+            let close_now = with_pin(hwnd, |pin| match key {
+                k if k == VK_ESCAPE.0 as u32 || k == VK_DELETE.0 as u32 => true,
+                k if k == VK_LEFT.0 as u32 => {
+                    pin.move_by(-step, 0);
+                    false
+                }
+                k if k == VK_RIGHT.0 as u32 => {
+                    pin.move_by(step, 0);
+                    false
+                }
+                k if k == VK_UP.0 as u32 => {
+                    pin.move_by(0, -step);
+                    false
+                }
+                k if k == VK_DOWN.0 as u32 => {
+                    pin.move_by(0, step);
+                    false
+                }
                 // Ctrl+C copies the original capture, not the zoomed view.
                 k if k == 'C' as u32 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
                     crate::copy_to_clipboard(&pin.shot);
+                    false
                 }
-                _ => {}
-            });
+                _ => false,
+            })
+            .unwrap_or(false);
+            if close_now {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -707,15 +872,38 @@ unsafe extern "system" fn window_proc(
             LRESULT(1)
         }
         WM_CLOSE => {
-            with_pin(hwnd, |pin| pin.close());
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
+            let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
             unsafe {
-                // The pin itself is reclaimed by the thread that created it,
-                // once the loop returns.
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                PostQuitMessage(0);
+            }
+            if raw != 0 {
+                // Reclaim this pin's Shot & GDI frame immediately on destroy.
+                drop(unsafe { Box::from_raw(raw as *mut Pin) });
+            }
+            let remaining = {
+                let mut registry = lock_registry();
+                registry.live.retain(|pin| pin.hwnd != hwnd.0 as isize);
+                registry.live.len()
+            };
+            announce();
+            if remaining == 0 {
+                let cmd_hwnd = lock_pump().hwnd;
+                if cmd_hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(cmd_hwnd as *mut core::ffi::c_void)),
+                            WM_APP_MAYBE_QUIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             }
             LRESULT(0)
         }

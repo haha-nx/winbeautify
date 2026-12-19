@@ -17,8 +17,10 @@ workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
     # `DwmExtendFrameIntoClientArea` takes a `MARGINS` from this module.
     "Win32_UI_Controls",
     "Win32_Graphics_Gdi",

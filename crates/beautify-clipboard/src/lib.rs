@@ -39,7 +39,7 @@ const WM_APP_RECONFIG: u32 = WM_APP + 12;
 const WINDOW_CLASS: PCWSTR = w!("WinBeautify.ClipboardHost");
 
 /// Live settings the listener consults on each update.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Options {
     enabled: bool,
     capture_sensitive: bool,
@@ -47,6 +47,7 @@ struct Options {
     max_image_bytes: u32,
     max_entries: u32,
     max_total_bytes: u64,
+    excluded_processes: Vec<String>,
 }
 
 impl Options {
@@ -58,6 +59,7 @@ impl Options {
             max_image_bytes: cfg.clipboard.max_image_bytes,
             max_entries: cfg.clipboard.max_entries,
             max_total_bytes: cfg.clipboard.max_total_bytes,
+            excluded_processes: cfg.clipboard.excluded_processes.clone(),
         }
     }
 }
@@ -108,6 +110,7 @@ impl ClipboardModule {
                     max_image_bytes: 8 * 1024 * 1024,
                     max_entries: 500,
                     max_total_bytes: 512 * 1024 * 1024,
+                    excluded_processes: Vec::new(),
                 }),
                 bus: RwLock::new(None),
                 store: RwLock::new(None),
@@ -241,6 +244,10 @@ impl Module for ClipboardModule {
         // Anything stored while the app was closed, or before this feature
         // existed, still deserves an index entry.
         if let Some(store) = self.shared.store.read().clone() {
+            let orphaned = store.cleanup_orphan_blobs(std::time::Duration::from_secs(300));
+            if orphaned > 0 {
+                tracing::info!(orphaned, "removed stale orphaned clipboard blobs");
+            }
             match store.images_without_ocr(200) {
                 Ok(pending) if !pending.is_empty() => {
                     tracing::info!(count = pending.len(), "queueing images for recognition");
@@ -257,6 +264,7 @@ impl Module for ClipboardModule {
 
         let shared = Arc::clone(&self.shared);
         let ocr_shared = Arc::clone(&self.shared);
+        let ocr_stop = Arc::clone(&self.shared);
         *guard = Some(
             std::thread::Builder::new()
                 .name("wb-clipboard".into())
@@ -266,9 +274,13 @@ impl Module for ClipboardModule {
                     }
                 })?,
         );
-        let ocr_handle = std::thread::Builder::new()
-            .name("wb-clipboard-ocr".into())
-            .spawn(move || run_ocr(ocr_shared))?;
+        let ocr_handle = beautify_core::module::spawn_supervised(
+            "wb-clipboard-ocr",
+            move || ocr_stop.shutdown.load(Ordering::Acquire),
+            Some(ctx.bus.clone()),
+            Default::default(),
+            move || run_ocr(Arc::clone(&ocr_shared)),
+        )?;
         *self.ocr_thread.lock() = Some(ocr_handle);
         Ok(())
     }
@@ -290,7 +302,12 @@ impl Module for ClipboardModule {
         let ocr_handle = self.ocr_thread.lock().take();
         self.post(WM_APP_SHUTDOWN);
         self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.ocr_wake.notify_all();
+        {
+            // Synchronize with `run_ocr`'s lock check so `notify_all` can never
+            // race ahead of `Condvar::wait`.
+            let _guard = self.shared.ocr_queue.lock();
+            self.shared.ocr_wake.notify_all();
+        }
         if let Some(h) = handle {
             let _ = h.join();
         }
@@ -313,9 +330,15 @@ thread_local! {
 }
 
 fn run_pump(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        }
     }
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
     let instance = unsafe { GetModuleHandleW(None)? };
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -401,9 +424,17 @@ unsafe extern "system" fn wndproc(
 }
 
 fn handle_update(shared: &Arc<Shared>, hwnd: HWND) {
-    let options = *shared.options.read();
+    let options = shared.options.read().clone();
     if !options.enabled {
         return;
+    }
+    if !options.capture_sensitive && !options.excluded_processes.is_empty() {
+        if let Some(owner) = capture::clipboard_owner_exe_name() {
+            if capture::is_process_excluded(&owner, &options.excluded_processes) {
+                tracing::debug!(owner, "clipboard update ignored: source process excluded");
+                return;
+            }
+        }
     }
     let Some(store) = shared.store.read().clone() else {
         return;
@@ -456,16 +487,19 @@ fn handle_update(shared: &Arc<Shared>, hwnd: HWND) {
 /// the copying blocks, so the work is parked here instead. The thread is also
 /// the only one that touches the WinRT OCR engine, which is not free-threaded.
 fn run_ocr(shared: Arc<Shared>) {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-    // WinRT wants an apartment initialised on the thread that uses it.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    if ocr::available() {
-        tracing::info!(languages = ?ocr::languages(), "clipboard OCR ready");
-    } else {
-        tracing::warn!("no Windows OCR language pack installed; images will not be searchable");
-        return;
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
+
+    let mut com = ComGuard(false);
+    let mut ocr_checked = false;
 
     loop {
         let next = {
@@ -474,7 +508,7 @@ fn run_ocr(shared: Arc<Shared>) {
                 if shared.shutdown.load(Ordering::Acquire) {
                     return;
                 }
-                shared.ocr_wake.wait_for(&mut queue, std::time::Duration::from_millis(500));
+                shared.ocr_wake.wait(&mut queue);
             }
             queue.pop_front()
         };
@@ -482,6 +516,24 @@ fn run_ocr(shared: Arc<Shared>) {
         let Some((id, path)) = next else {
             continue;
         };
+
+        // Defer COM/WinRT OCR initialization until an image actually arrives so
+        // `Windows.Globalization.dll` and OCR models stay unloaded while idle.
+        if !com.0 {
+            com.0 = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        }
+        if !ocr_checked {
+            ocr_checked = true;
+            if ocr::available() {
+                tracing::info!(languages = ?ocr::languages(), "clipboard OCR ready");
+            } else {
+                tracing::warn!(
+                    "no Windows OCR language pack installed; images will not be searchable"
+                );
+                return;
+            }
+        }
+
         let Some(store) = shared.store.read().clone() else {
             continue;
         };
@@ -499,7 +551,11 @@ fn run_ocr(shared: Arc<Shared>) {
         }
         match store.mark_ocr_done(id, Some(&recognised.text)) {
             Ok(()) => {
-                tracing::debug!(id, chars = recognised.text.chars().count(), "recognised image text");
+                tracing::debug!(
+                    id,
+                    chars = recognised.text.chars().count(),
+                    "recognised image text"
+                );
                 if let Some(bus) = shared.bus.read().clone() {
                     bus.publish(&Event::ClipboardChanged);
                 }

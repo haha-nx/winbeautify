@@ -61,6 +61,8 @@ use windows::Win32::UI::HiDpi::{
 const WM_APP_REAPPLY: u32 = WM_APP + 1;
 /// Posted to tear the pump down.
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
+/// Posted by the shared host `WindowEventHub` on foreground/window state changes.
+const WM_APP_WIN_EVENT: u32 = WM_APP + 3;
 /// One-shot debounce timer.
 const TIMER_DEBOUNCE: usize = 1;
 /// Safety-net timer that catches shell changes we have no hook for.
@@ -139,6 +141,9 @@ struct Shared {
     last_inject_attempt: Mutex<Option<Instant>>,
     /// Set to true once the thread has finished its teardown.
     stopped: AtomicBool,
+    /// When true, the host process drives window events via [`TaskbarModule::notify_window_event`]
+    /// so this pump does not register duplicate global `SetWinEventHook` hooks.
+    external_window_events: AtomicBool,
 }
 
 impl Shared {
@@ -290,6 +295,7 @@ impl TaskbarModule {
                 tap_window: AtomicIsize::new(0),
                 last_inject_attempt: Mutex::new(None),
                 stopped: AtomicBool::new(false),
+                external_window_events: AtomicBool::new(false),
             }),
             thread: Mutex::new(None),
         }
@@ -309,6 +315,29 @@ impl TaskbarModule {
     /// True while the pump thread is up and the accent is being managed.
     pub fn is_running(&self) -> bool {
         self.shared.pump_hwnd.load(Ordering::Acquire) != 0
+    }
+
+    /// Delegate global `SetWinEventHook` listening to the host's shared hub.
+    pub fn set_external_window_events(&self, external: bool) {
+        self.shared
+            .external_window_events
+            .store(external, Ordering::Release);
+    }
+
+    /// Receive a foreground/minimize (`immediate = true`) or debounced move/resize event.
+    pub fn notify_window_event(&self, immediate: bool) {
+        let raw = self.shared.pump_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_WIN_EVENT,
+                    WPARAM(usize::from(immediate)),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 }
 
@@ -430,35 +459,37 @@ fn run_pump(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send 
         .store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
 
     let mut hooks: Vec<HWINEVENTHOOK> = Vec::with_capacity(2);
-    // Foreground changes drive the fullscreen and dynamic-mode checks.
-    let foreground = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MINIMIZEEND,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if !foreground.is_invalid() {
-        hooks.push(foreground);
-    }
-    // Window moves/resizes drive "did something get maximised?".
-    let location = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            None,
-            Some(win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if !location.is_invalid() {
-        hooks.push(location);
+    if !shared.external_window_events.load(Ordering::Acquire) {
+        // Foreground changes drive the fullscreen and dynamic-mode checks.
+        let foreground = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !foreground.is_invalid() {
+            hooks.push(foreground);
+        }
+        // Window moves/resizes drive "did something get maximised?".
+        let location = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !location.is_invalid() {
+            hooks.push(location);
+        }
     }
     let _ = EVENT_SYSTEM_MINIMIZESTART;
 
@@ -551,6 +582,17 @@ unsafe extern "system" fn wndproc(
             if let Some(shared) = PUMP.with(|s| s.borrow().clone()) {
                 LAST.with(|slot| *slot.borrow_mut() = None);
                 evaluate_and_apply(&shared, hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_EVENT => {
+            if let Some(shared) = PUMP.with(|s| s.borrow().clone()) {
+                if wparam.0 != 0 {
+                    unsafe { KillTimer(Some(hwnd), TIMER_DEBOUNCE).ok() };
+                    evaluate_and_apply(&shared, hwnd);
+                } else {
+                    unsafe { SetTimer(Some(hwnd), TIMER_DEBOUNCE, DEBOUNCE_MS, None) };
+                }
             }
             LRESULT(0)
         }

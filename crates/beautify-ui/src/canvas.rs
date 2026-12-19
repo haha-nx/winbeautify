@@ -6,11 +6,47 @@
 //! lyric fits identically on both, which is the sort of thing that silently
 //! drifts when it is duplicated.
 
-use windows::core::{w, Interface, Result};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{implement, w, IUnknown, Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows_numerics::Vector2;
+use windows::Win32::System::Com::{IAgileObject, IAgileObject_Impl};
+use windows_numerics::{Matrix3x2, Vector2};
+
+/// Owns a [`D2D1_LAYER_PARAMETERS`] and releases its `ManuallyDrop` COM
+/// interface pointers on drop, preventing reference-count leaks even across
+/// early `?` returns.
+pub struct OwnedLayerParams(D2D1_LAYER_PARAMETERS);
+
+impl OwnedLayerParams {
+    pub fn new(bounds: Rect, mask: Option<ID2D1Geometry>, opacity: f32) -> Self {
+        Self(D2D1_LAYER_PARAMETERS {
+            contentBounds: rect_f(bounds),
+            geometricMask: core::mem::ManuallyDrop::new(mask),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity,
+            opacityBrush: core::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        })
+    }
+
+    pub fn as_raw(&self) -> &D2D1_LAYER_PARAMETERS {
+        &self.0
+    }
+}
+
+impl Drop for OwnedLayerParams {
+    fn drop(&mut self) {
+        unsafe {
+            core::mem::ManuallyDrop::drop(&mut self.0.geometricMask);
+            core::mem::ManuallyDrop::drop(&mut self.0.opacityBrush);
+        }
+    }
+}
 
 use crate::geom::Rect;
 use crate::theme::Rgba;
@@ -231,41 +267,56 @@ impl<'a> Canvas<'a> {
         result
     }
 
+    /// Draw a bitmap scaled into `rect` with anti-aliased rounded corners.
+    ///
+    /// Uses an `ID2D1BitmapBrush` with `FillRoundedRectangle` so no temporary
+    /// `ID2D1RoundedRectangleGeometry` or offscreen `ID2D1Layer` is required.
+    pub fn fill_image_rounded(&self, bitmap: &ID2D1Bitmap, rect: Rect, radius: f32) -> Result<()> {
+        let width = rect.width();
+        let height = rect.height();
+        if width <= 0.0 || height <= 0.0 {
+            return Ok(());
+        }
+        let bmp_size = unsafe { bitmap.GetSize() };
+        if bmp_size.width <= 0.0 || bmp_size.height <= 0.0 {
+            return Ok(());
+        }
+        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let props = D2D1_BRUSH_PROPERTIES {
+            opacity: 1.0,
+            transform: Matrix3x2 {
+                M11: width / bmp_size.width,
+                M12: 0.0,
+                M21: 0.0,
+                M22: height / bmp_size.height,
+                M31: rect.left,
+                M32: rect.top,
+            },
+        };
+        let bmp_brush =
+            unsafe { self.target.CreateBitmapBrush(bitmap, Some(&brush_props), Some(&props))? };
+        unsafe {
+            self.target
+                .FillRoundedRectangle(&rounded(rect, radius), &bmp_brush)
+        };
+        Ok(())
+    }
+
     /// Draw a bitmap into `rect`, clipped to a rounded tile.
     pub fn image_rounded(
         &self,
-        factory: &ID2D1Factory,
-        layer: &ID2D1Layer,
+        _factory: &ID2D1Factory,
+        _layer: &ID2D1Layer,
         bitmap: &ID2D1Bitmap,
         rect: Rect,
         radius: f32,
-        bounds: Rect,
+        _bounds: Rect,
     ) -> Result<()> {
-        let shape = rounded(rect, radius);
-        let geometry = unsafe { factory.CreateRoundedRectangleGeometry(&shape)? };
-        let params = D2D1_LAYER_PARAMETERS {
-            contentBounds: rect_f(bounds),
-            // SAFETY: `geometry` outlives the layer, so the `ManuallyDrop`
-            // inside the parameters struct cannot leak it.
-            geometricMask: core::mem::ManuallyDrop::new(Some(geometry.cast()?)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: windows_numerics::Matrix3x2::identity(),
-            opacity: 1.0,
-            opacityBrush: core::mem::ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS_NONE,
-        };
-        unsafe {
-            self.target.PushLayer(&params, layer);
-            self.target.DrawBitmap(
-                bitmap,
-                Some(&rect_f(rect)),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-            self.target.PopLayer();
-        }
-        Ok(())
+        self.fill_image_rounded(bitmap, rect, radius)
     }
 
     /// A filled polygon from points, translated by `offset`.
@@ -492,6 +543,14 @@ fn shared_embedded_fonts(factory: &IDWriteFactory) -> Option<&'static EmbeddedFo
         .as_ref()
 }
 
+/// Zero-sized agile COM owner passed to `CreateInMemoryFontFileReference` so
+/// DirectWrite borrows our `'static` `.rdata` font bytes zero-copy instead of
+/// `memcpy`-ing ~12.5 MB of OTF data into private heap memory.
+#[implement(IAgileObject)]
+struct StaticFontDataOwner;
+
+impl IAgileObject_Impl for StaticFontDataOwner_Impl {}
+
 fn init_embedded_fonts(factory: &IDWriteFactory) -> Result<EmbeddedFonts> {
     let factory5: IDWriteFactory5 = factory.cast()?;
     let loader = unsafe { factory5.CreateInMemoryFontFileLoader()? };
@@ -500,13 +559,14 @@ fn init_embedded_fonts(factory: &IDWriteFactory) -> Result<EmbeddedFonts> {
 
     let build = (|| -> Result<EmbeddedFonts> {
         let set_builder = unsafe { factory5.CreateFontSetBuilder()? };
+        let owner: IUnknown = StaticFontDataOwner.into();
         for bytes in [MISANS_REGULAR_BYTES, MISANS_SEMIBOLD_BYTES] {
             let file = unsafe {
                 loader.CreateInMemoryFontFileReference(
                     factory,
                     bytes.as_ptr().cast(),
                     bytes.len() as u32,
-                    None,
+                    &owner,
                 )?
             };
             unsafe { set_builder.AddFontFile(&file)? };
@@ -698,7 +758,7 @@ impl TextEngine {
             format.SetTextAlignment(alignment)?;
             format.SetParagraphAlignment(paragraph)?;
         }
-        let correction = self.measure_correction(&format, px.max(1.0));
+        let correction = self.measure_correction(&format, px.max(1.0), weight, paragraph);
         self.cache.borrow_mut().push(CachedFormat {
             pixels: key.0,
             weight: key.1,
@@ -756,7 +816,21 @@ impl TextEngine {
     /// be centred by. Digits and capitals land within half a pixel of the same
     /// place, and text with descenders hangs below it, which is what descenders
     /// are for.
-    fn measure_correction(&self, format: &IDWriteTextFormat, size: f32) -> f32 {
+    fn measure_correction(
+        &self,
+        format: &IDWriteTextFormat,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        paragraph: DWRITE_PARAGRAPH_ALIGNMENT,
+    ) -> f32 {
+        static PROBE_CACHE: OnceLock<Mutex<HashMap<(u32, u32, i32), f32>>> = OnceLock::new();
+        let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (size.to_bits(), weight.0 as u32, paragraph.0);
+        if let Ok(guard) = cache.lock() {
+            if let Some(&cached) = guard.get(&key) {
+                return cached;
+            }
+        }
         let height = (size * 4.0).ceil().max(8.0);
         let width = (size * 2.0).ceil().max(8.0);
         let Some((top, bottom)) = render_probe_ink(format, width as u32, height as u32) else {
@@ -766,7 +840,11 @@ impl TextEngine {
         };
         // Pixel row `r` covers `[r, r + 1.0)`, so the true ink midpoint is
         // `(top + bottom + 1.0) * 0.5`.
-        height * 0.5 - (top + bottom + 1.0) * 0.5
+        let correction = height * 0.5 - (top + bottom + 1.0) * 0.5;
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, correction);
+        }
+        correction
     }
 
     /// Natural width of `text` on a single line.

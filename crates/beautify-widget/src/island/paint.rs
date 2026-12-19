@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use beautify_ui::canvas::{self, Canvas, TextEngine};
+use beautify_ui::canvas::{self, Canvas, OwnedLayerParams, TextEngine};
 use beautify_ui::colors::{extract_album_gradient_from_bytes, FALLBACK_GRADIENT};
 use beautify_ui::images::{self, ArtworkCache};
 use beautify_ui::theme::Rgba;
@@ -23,9 +23,13 @@ use beautify_ui::theme::Rgba;
 use crate::island::icons::AgentIconCache;
 use crate::island::layout::{self, IslandHit};
 use crate::layout::{Metrics, Rect, Transport, BUTTON, BUTTON_HEIGHT, BUTTON_PRIMARY};
-use crate::paint::{draw_quaver, draw_spectrum_gradient, Glyphs};
-use crate::state::{agent_state_tag, AgentChip, IslandPresentation, WidgetState};
-use beautify_core::model::{AgentSnapshot, AgentSource, AgentTask, AgentWorkState};
+use crate::paint::{draw_airpods_icon, draw_quaver, draw_spectrum_gradient, Glyphs};
+use crate::state::{
+    agent_state_tag, AgentChip, IslandNotice, IslandPresentation, NoticeIconKind, WidgetState,
+};
+use beautify_core::model::{
+    AgentSnapshot, AgentSource, AgentTask, AgentWorkState, AirPodsSnapshot,
+};
 
 const MAX_ISLAND_PIXELS: i64 = 2048 * 512;
 const AGENT_CHIP_PX: f32 = 13.5;
@@ -52,9 +56,7 @@ struct Frame {
     height: u32,
     bitmap: IWICBitmap,
     target: ID2D1RenderTarget,
-    enter_layer: ID2D1Layer,
     shell_layer: ID2D1Layer,
-    cover_layer: ID2D1Layer,
 }
 
 /// Visual transform and staggered reveal factors for the Dynamic Island entrance animation.
@@ -90,6 +92,7 @@ pub struct IslandDrawParams<'a> {
     pub split_width: f32,
     pub split_sep: f32,
     pub split_agents: Option<&'a AgentSnapshot>,
+    pub split_notice: Option<&'a IslandNotice>,
     pub expand_t: f32,
     pub position_ms: i64,
     pub pulse: f32,
@@ -126,6 +129,44 @@ impl IslandPainter {
 
     pub fn measure_chip_line(&self, text: &str, scale: f32) -> f32 {
         self.measure_sized(text, AGENT_CHIP_PX, DWRITE_FONT_WEIGHT_SEMI_BOLD, scale)
+    }
+
+    pub fn wrap_notice_detail(&self, notice: &IslandNotice, metrics: &Metrics) -> Vec<String> {
+        let trimmed_detail = notice.detail.trim();
+        if trimmed_detail.is_empty() || trimmed_detail == notice.title.trim() {
+            return Vec::new();
+        }
+        let scale = metrics.scale;
+        let max_w = (layout::CARD_WIDTH - layout::CARD_PAD * 2.0 - 16.0) * scale;
+        let Ok(fmt) = self.text.format_aligned(
+            (layout::NOTICE_DETAIL_PX * scale).max(1.0),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        ) else {
+            return notice
+                .detail_lines()
+                .into_iter()
+                .take(layout::NOTICE_MAX_DETAIL_LINES)
+                .map(str::to_string)
+                .collect();
+        };
+        let mut out = Vec::new();
+        for raw in notice.detail_lines() {
+            let wrapped = self.text.wrap(raw, &fmt, max_w.max(24.0 * scale));
+            if wrapped.is_empty() {
+                continue;
+            }
+            for line in wrapped {
+                if out.len() == layout::NOTICE_MAX_DETAIL_LINES {
+                    if let Some(last) = out.last_mut() {
+                        *last = self.text.fit(&format!("{last}…"), &fmt, max_w.max(24.0 * scale));
+                    }
+                    return out;
+                }
+                out.push(line);
+            }
+        }
+        out
     }
 
     pub fn measure_chip_specs(
@@ -187,20 +228,41 @@ impl IslandPainter {
 
         let presentation = state.island_presentation();
         let has_media = state.island_has_media();
+        let has_airpods = state.has_airpods_card();
+        let airpods_anc = state.airpods.model.supports_anc();
+        let airpods_h =
+            layout::airpods_section_height(has_media, has_airpods, airpods_anc, &metrics);
         let agent_count = if state.island_has_agents() {
             state.agents.tasks.len()
         } else {
             0
         };
+        let split_notice = params.split_notice;
+        let active_notice = state.active_notice();
+        let has_other_content = has_media || has_airpods || agent_count > 0;
+        let notice_detail_wrapped = active_notice
+            .map(|n| self.wrap_notice_detail(n, &metrics))
+            .unwrap_or_default();
+        let notice_lines_opt = active_notice.map(|_| notice_detail_wrapped.len());
         let split_badge_w = if params.split_width > 0.0
             && params.split_sep > 0.002
-            && (presentation == IslandPresentation::MediaWithAgentSplit || params.split_agents.is_some())
+            && (split_notice.is_some()
+                || presentation == IslandPresentation::MediaWithAgentSplit
+                || presentation == IslandPresentation::MediaWithAirPodsSplit
+                || params.split_agents.is_some())
         {
             params.split_width
         } else {
             0.0
         };
-        let card_height = layout::expanded_card_height(has_media, agent_count, &metrics);
+        let card_height = layout::expanded_card_height_with_notice(
+            has_media,
+            has_airpods,
+            airpods_anc,
+            agent_count,
+            notice_lines_opt,
+            &metrics,
+        );
 
         let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
         let (shell, shell_r, split_badge) = layout::morphed_shell_liquid(
@@ -212,8 +274,12 @@ impl IslandPainter {
             card_height,
             &metrics,
         );
-        let show_pill_spectrum = presentation != IslandPresentation::AgentBanner
-            && state.config.media.enabled
+        let show_pill_spectrum = !matches!(
+            presentation,
+            IslandPresentation::AgentBanner
+                | IslandPresentation::AirPodsBanner
+                | IslandPresentation::NoticeBanner
+        ) && state.config.media.enabled
             && state.config.media.show_spectrum;
         let show_card_spectrum = has_media && state.config.media.enabled && state.config.media.show_spectrum;
         let collapsed = layout::collapsed_layout(shell, show_pill_spectrum, &metrics);
@@ -226,10 +292,9 @@ impl IslandPainter {
         let expanded = layout::expanded_layout(shell, show_card_spectrum, ratio, &metrics);
 
         let scale = metrics.scale;
-        let pill_align = if presentation == IslandPresentation::AgentBanner {
-            DWRITE_TEXT_ALIGNMENT_LEADING
-        } else {
-            DWRITE_TEXT_ALIGNMENT_CENTER
+        let pill_align = match presentation {
+            IslandPresentation::AgentBanner => DWRITE_TEXT_ALIGNMENT_LEADING,
+            _ => DWRITE_TEXT_ALIGNMENT_CENTER,
         };
         let pill_fmt = self.text.format_aligned(
             (layout::PILL_LYRIC_PX * scale).max(1.0),
@@ -286,9 +351,24 @@ impl IslandPainter {
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
+        let notice_title_fmt = self.text.format_aligned(
+            (layout::NOTICE_TITLE_PX * scale).max(1.0),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let notice_detail_fmt = self.text.format_aligned(
+            (layout::NOTICE_DETAIL_PX * scale).max(1.0),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
 
         let pill_raw = state.island_collapsed_text().unwrap_or_default();
-        let pill_text = if (presentation != IslandPresentation::AgentBanner && state.lyric_width_preview)
+        let pill_text = if (!matches!(
+            presentation,
+            IslandPresentation::AgentBanner
+                | IslandPresentation::AirPodsBanner
+                | IslandPresentation::NoticeBanner
+        ) && state.lyric_width_preview)
             || pill_raw.is_empty()
         {
             String::new()
@@ -335,7 +415,7 @@ impl IslandPainter {
             Vec::new()
         };
         let split_source = params.split_agents.unwrap_or(&state.agents);
-        let split_chips = if split_badge.is_some() {
+        let split_chips = if split_badge.is_some() && split_notice.is_none() {
             state.island_agent_chips_for(split_source)
         } else {
             Vec::new()
@@ -413,19 +493,14 @@ impl IslandPainter {
             };
             unsafe { frame.target.SetTransform(&mat) };
         }
-        let ent_layer_params = has_ent_alpha.then(|| {
-            let lp = D2D1_LAYER_PARAMETERS {
-                contentBounds: canvas::rect_f(window),
-                geometricMask: std::mem::ManuallyDrop::new(None),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: ent.shell_alpha.clamp(0.0, 1.0),
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
-            unsafe { frame.target.PushLayer(&lp, Some(&frame.enter_layer)) };
-            lp
-        });
+        let ent_layer_guard = if has_ent_alpha {
+            let enter_layer = unsafe { frame.target.CreateLayer(None)? };
+            let lp = OwnedLayerParams::new(window, None, ent.shell_alpha.clamp(0.0, 1.0));
+            unsafe { frame.target.PushLayer(lp.as_raw(), Some(&enter_layer)) };
+            Some((enter_layer, lp))
+        } else {
+            None
+        };
 
         let draw_res: Result<()> = (|| {
             let t = params.expand_t.clamp(0.0, 1.0);
@@ -457,34 +532,29 @@ impl IslandPainter {
             unsafe { frame.target.FillGeometry(&unified_geom, &brush, None) };
 
             if let (Some(badge), Some(badge_geom)) = (split_badge, split_geom.as_ref()) {
-                let (badge_bg, badge_rim, split_text_override) =
-                    if let Some(primary) = split_source.primary() {
-                        agent_shell_colors(primary.state, follow_bg)
-                    } else {
-                        (ISLAND_BG, ISLAND_RIM, None)
-                    };
+                let (badge_bg, badge_rim, split_text_override) = if split_notice.is_some() {
+                    (ISLAND_BG, ISLAND_RIM, None)
+                } else if let Some(primary) = split_source.primary() {
+                    agent_shell_colors(primary.state, follow_bg)
+                } else {
+                    (ISLAND_BG, ISLAND_RIM, None)
+                };
                 let sep_t = params.split_sep.clamp(0.0, 1.0);
                 let fill_alpha = sep_t * (1.0 - t * 2.5).clamp(0.0, 1.0);
-                if follow_bg && fill_alpha > 0.01 {
-                    let layer_params = D2D1_LAYER_PARAMETERS {
-                        contentBounds: canvas::rect_f(window),
-                        geometricMask: std::mem::ManuallyDrop::new(Some(unified_geom.clone())),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: 1.0,
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                    };
+                if follow_bg && fill_alpha > 0.01 && split_notice.is_none() {
+                    let layer_params = OwnedLayerParams::new(window, Some(unified_geom.clone()), 1.0);
                     unsafe {
-                        frame.target.PushLayer(&layer_params, Some(&frame.shell_layer));
+                        frame.target.PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
                     }
                     canvas::set_brush(&brush, badge_bg.with_alpha(fill_alpha));
                     unsafe { frame.target.FillGeometry(badge_geom, &brush, None) };
                     unsafe { frame.target.PopLayer() };
-                    let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
-                    let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
                 }
-                if params.hover == Some(IslandHit::AgentBadge) && sep_t > 0.35 {
+                if matches!(
+                    params.hover,
+                    Some(IslandHit::AgentBadge | IslandHit::AirPodsBadge | IslandHit::NoticeBadge)
+                ) && sep_t > 0.35
+                {
                     let badge_r = badge.height() * 0.5;
                     canvas.fill_rounded(
                         badge,
@@ -511,23 +581,38 @@ impl IslandPainter {
                 }
 
                 let chip_alpha = layout::smoothstep(0.32, 0.92, sep_t) * (1.0 - t * 2.5).clamp(0.0, 1.0);
-                if chip_alpha > 0.01 && !split_chips.is_empty() {
-                    let clip_params = D2D1_LAYER_PARAMETERS {
-                        contentBounds: canvas::rect_f(badge),
-                        geometricMask: std::mem::ManuallyDrop::new(Some(badge_geom.clone())),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: 1.0,
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                    };
+                let show_airpods_split = chip_alpha > 0.01
+                    && split_notice.is_none()
+                    && split_chips.is_empty()
+                    && (presentation == IslandPresentation::MediaWithAirPodsSplit
+                        || state.airpods.is_active());
+                if chip_alpha > 0.01 {
+                    if let Some(notice) = split_notice {
+                        let clip_params = OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
+                        unsafe {
+                            frame.target.PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
+                        }
+                        draw_notice_pill(
+                            &frame.target,
+                            &self.d2d,
+                            &canvas,
+                            &brush,
+                            &self.text,
+                            &agent_chip_fmt,
+                            badge,
+                            notice,
+                            chip_alpha,
+                            ent.content_reveal,
+                            &metrics,
+                        );
+                        unsafe { frame.target.PopLayer() };
+                    } else if !split_chips.is_empty() {
+                    let clip_params = OwnedLayerParams::new(badge, Some(badge_geom.clone()), 1.0);
                     unsafe {
-                        frame.target.PushLayer(&clip_params, Some(&frame.shell_layer));
+                        frame.target.PushLayer(clip_params.as_raw(), Some(&frame.shell_layer));
                     }
                     let chip_res = draw_agent_chip_strip(
                         &canvas,
-                        &self.d2d,
-                        &frame.cover_layer,
                         &self.text,
                         &agent_chip_fmt,
                         &chip_count_fmt,
@@ -541,9 +626,19 @@ impl IslandPainter {
                         split_text_override,
                     );
                     unsafe { frame.target.PopLayer() };
-                    let _ = std::mem::ManuallyDrop::into_inner(clip_params.geometricMask);
-                    let _ = std::mem::ManuallyDrop::into_inner(clip_params.opacityBrush);
                     chip_res?;
+                    } else if show_airpods_split {
+                        draw_airpods_split_pill(
+                            &frame.target,
+                            &brush,
+                            &self.text,
+                            &agent_chip_fmt,
+                            badge,
+                            &state.airpods,
+                            chip_alpha,
+                            &metrics,
+                        );
+                    }
                 }
             } else {
                 canvas::set_brush(&brush, shell_rim);
@@ -559,17 +654,9 @@ impl IslandPainter {
 
             if t < 0.38 {
                 let pill_alpha = (1.0 - t / 0.38).clamp(0.0, 1.0);
-                let layer_params = D2D1_LAYER_PARAMETERS {
-                    contentBounds: canvas::rect_f(shell),
-                    geometricMask: std::mem::ManuallyDrop::new(Some(mask_d2d.clone())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: pill_alpha,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                };
+                let layer_params = OwnedLayerParams::new(shell, Some(mask_d2d.clone()), pill_alpha);
                 unsafe {
-                    frame.target.PushLayer(&layer_params, Some(&frame.shell_layer));
+                    frame.target.PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
                 }
 
                 let mut cover_res = Ok(());
@@ -577,8 +664,6 @@ impl IslandPainter {
                     if !chips.is_empty() {
                         cover_res = draw_agent_chip_strip(
                             &canvas,
-                            &self.d2d,
-                            &frame.cover_layer,
                             &self.text,
                             &agent_chip_fmt,
                             &chip_count_fmt,
@@ -592,11 +677,53 @@ impl IslandPainter {
                             banner_text_override,
                         );
                     }
+                } else if presentation == IslandPresentation::NoticeBanner {
+                    if let Some(notice) = active_notice {
+                        draw_notice_pill(
+                            &frame.target,
+                            &self.d2d,
+                            &canvas,
+                            &brush,
+                            &self.text,
+                            &agent_chip_fmt,
+                            shell,
+                            notice,
+                            1.0,
+                            ent.content_reveal,
+                            &metrics,
+                        );
+                    }
+                } else if presentation == IslandPresentation::AirPodsBanner {
+                    let reveal = ent.content_reveal.clamp(0.0, 1.0);
+                    let tint = airpods_accent_color(&state.airpods);
+                    draw_airpods_icon(
+                        &frame.target,
+                        &brush,
+                        collapsed.cover,
+                        tint,
+                        state.airpods.model,
+                        state.airpods.any_charging(),
+                    );
+                    let text_alpha = layout::smoothstep(0.0, 0.72, reveal);
+                    if !pill_text.is_empty() && collapsed.slot.width() > 2.0 && text_alpha > 0.01 {
+                        let off = self.text.vertical_correction(&pill_fmt);
+                        let text_box = Rect::new(
+                            collapsed.slot.left,
+                            collapsed.slot.top - 4.0 * scale,
+                            collapsed.slot.right,
+                            collapsed.slot.bottom + 4.0 * scale,
+                        );
+                        canvas.text(
+                            &pill_text,
+                            &pill_fmt,
+                            text_box,
+                            Rgba::new(1.0, 1.0, 1.0, 0.94 * text_alpha),
+                            off,
+                        );
+                    }
                 } else {
                     cover_res = draw_cover_art(
                         &canvas,
-                        &self.d2d,
-                        &frame.cover_layer,
                         &brush,
                         artwork.as_ref(),
                         collapsed.cover,
@@ -667,32 +794,20 @@ impl IslandPainter {
                     }
                 }
                 unsafe { frame.target.PopLayer() };
-                let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
-                let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
                 cover_res?;
             }
 
         if t > 0.22 {
             let card_alpha = ((t - 0.22) / 0.78).clamp(0.0, 1.0);
-            let layer_params = D2D1_LAYER_PARAMETERS {
-                contentBounds: canvas::rect_f(shell),
-                geometricMask: std::mem::ManuallyDrop::new(Some(mask_d2d)),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: card_alpha,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
+            let layer_params = OwnedLayerParams::new(shell, Some(mask_d2d), card_alpha);
             unsafe {
-                frame.target.PushLayer(&layer_params, Some(&frame.shell_layer));
+                frame.target.PushLayer(layer_params.as_raw(), Some(&frame.shell_layer));
             }
 
             let mut cover_res = Ok(());
             if has_media {
                 cover_res = draw_cover_art(
                     &canvas,
-                    &self.d2d,
-                    &frame.cover_layer,
                     &brush,
                     artwork.as_ref(),
                     expanded.cover,
@@ -760,17 +875,44 @@ impl IslandPainter {
                     canvas.fill_rounded(expanded.progress_fill, track_r, grad.0);
                 }
 
-                let knob_active = params.dragging_seek || params.hover == Some(IslandHit::Progress);
-                let knob_r = if knob_active { 5.5 * scale } else { 4.0 * scale };
-                let knob_cx = expanded
-                    .progress_knob_x
-                    .clamp(expanded.progress_track.left + knob_r, expanded.progress_track.right - knob_r);
-                let knob_cy = expanded.progress_track.center_y();
-                canvas.fill_rounded(
-                    Rect::new(knob_cx - knob_r, knob_cy - knob_r, knob_cx + knob_r, knob_cy + knob_r),
-                    knob_r,
-                    Rgba::new(1.0, 1.0, 1.0, 0.98),
-                );
+                if state.media.can_seek && duration_ms > 0 {
+                    let knob_active =
+                        params.dragging_seek || params.hover == Some(IslandHit::Progress);
+                    let knob_r = if knob_active { 5.5 * scale } else { 4.0 * scale };
+                    let knob_cx = expanded.progress_knob_x.clamp(
+                        expanded.progress_track.left + knob_r,
+                        expanded.progress_track.right - knob_r,
+                    );
+                    let knob_cy = expanded.progress_track.center_y();
+                    canvas.fill_rounded(
+                        Rect::new(
+                            knob_cx - knob_r,
+                            knob_cy - knob_r,
+                            knob_cx + knob_r,
+                            knob_cy + knob_r,
+                        ),
+                        knob_r,
+                        Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    );
+                } else if params.hover == Some(IslandHit::Progress) {
+                    let tip_w = (128.0 * scale).min(expanded.progress_hit.width());
+                    let tip_h = (17.0 * scale).min(expanded.progress_hit.height());
+                    let tip = Rect::new(
+                        expanded.progress_hit.center_x() - tip_w * 0.5,
+                        expanded.progress_hit.center_y() - tip_h * 0.5,
+                        expanded.progress_hit.center_x() + tip_w * 0.5,
+                        expanded.progress_hit.center_y() + tip_h * 0.5,
+                    );
+                    canvas.fill_rounded(tip, tip_h * 0.5, Rgba::new(0.18, 0.19, 0.23, 0.96));
+                    let tip_off = self.text.vertical_correction(&agent_tag_fmt);
+                    canvas.text(
+                        "不支持调节进度",
+                        &agent_tag_fmt,
+                        tip,
+                        Rgba::new(1.0, 1.0, 1.0, 0.88),
+                        tip_off,
+                    );
+                }
 
                 // Transport controls row.
                 draw_expanded_controls(
@@ -783,8 +925,31 @@ impl IslandPainter {
                     card_glyph_scale,
                 );
 
+                if has_airpods {
+                    let ap_layout = layout::airpods_card_layout(
+                        shell,
+                        true,
+                        state.airpods.model,
+                        &metrics,
+                    );
+                    draw_airpods_card(
+                        &frame.target,
+                        &canvas,
+                        &brush,
+                        &self.text,
+                        &agent_title_fmt,
+                        &agent_tag_fmt,
+                        &solo_hint_fmt,
+                        &state.airpods,
+                        &ap_layout,
+                        true,
+                        params.hover,
+                        scale,
+                    );
+                }
+
                 if agent_count > 0 {
-                    let div_y = shell.top + (layout::CARD_HEIGHT - 8.0) * scale;
+                    let div_y = shell.top + (layout::CARD_HEIGHT - 8.0) * scale + airpods_h;
                     canvas.fill_rounded(
                         Rect::new(
                             shell.left + layout::CARD_PAD * scale,
@@ -796,6 +961,27 @@ impl IslandPainter {
                         Rgba::new(1.0, 1.0, 1.0, 0.08),
                     );
                 }
+            } else if has_airpods {
+                let ap_layout = layout::airpods_card_layout(
+                    shell,
+                    false,
+                    state.airpods.model,
+                    &metrics,
+                );
+                draw_airpods_card(
+                    &frame.target,
+                    &canvas,
+                    &brush,
+                    &self.text,
+                    &solo_hdr_fmt,
+                    &agent_tag_fmt,
+                    &solo_hint_fmt,
+                    &state.airpods,
+                    &ap_layout,
+                    false,
+                    params.hover,
+                    scale,
+                );
             } else if agent_count > 0 {
                 let hdr = layout::solo_agent_header_rect(shell, &metrics);
                 let title_rect = Rect::new(
@@ -823,11 +1009,15 @@ impl IslandPainter {
             }
 
             if agent_count > 0 {
-                let rows = layout::agent_rows_in_card(shell, has_media, agent_count, &metrics);
+                let rows = layout::agent_rows_in_card_with_airpods(
+                    shell,
+                    has_media,
+                    airpods_h,
+                    agent_count,
+                    &metrics,
+                );
                 draw_agent_rows(
                     &canvas,
-                    &self.d2d,
-                    &frame.cover_layer,
                     &self.text,
                     &agent_title_fmt,
                     &agent_tag_fmt,
@@ -839,18 +1029,37 @@ impl IslandPainter {
                 );
             }
 
+            if let Some(notice) = active_notice {
+                let box_rect = layout::notice_banner_box(
+                    shell,
+                    has_other_content,
+                    notice_detail_wrapped.len(),
+                    &metrics,
+                );
+                draw_notice_card(
+                    &frame.target,
+                    &self.d2d,
+                    &canvas,
+                    &brush,
+                    &self.text,
+                    &notice_title_fmt,
+                    &notice_detail_fmt,
+                    box_rect,
+                    notice,
+                    &notice_detail_wrapped,
+                    has_other_content,
+                    scale,
+                );
+            }
+
             unsafe { frame.target.PopLayer() };
-            let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
-            let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
             cover_res?;
         }
         Ok(())
         })();
 
-        if let Some(lp) = ent_layer_params {
+        if let Some(_guard) = ent_layer_guard {
             unsafe { frame.target.PopLayer() };
-            let _ = std::mem::ManuallyDrop::into_inner(lp.geometricMask);
-            let _ = std::mem::ManuallyDrop::into_inner(lp.opacityBrush);
         }
         if has_ent_transform {
             unsafe { frame.target.SetTransform(&Matrix3x2::identity()) };
@@ -922,19 +1131,24 @@ impl IslandPainter {
             minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
         let target = unsafe { self.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)? };
-        let enter_layer = unsafe { target.CreateLayer(None)? };
         let shell_layer = unsafe { target.CreateLayer(None)? };
-        let cover_layer = unsafe { target.CreateLayer(None)? };
         self.frame = Some(Frame {
             width,
             height,
             bitmap,
             target,
-            enter_layer,
             shell_layer,
-            cover_layer,
         });
         Ok(())
+    }
+
+    /// Release offscreen WIC/D2D buffers and cached bitmaps while the island is hidden.
+    pub fn release_frame(&mut self) {
+        if self.frame.take().is_some() {
+            self.artwork.clear();
+            self.brush = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     fn ensure_brush(&mut self) -> Result<()> {
@@ -954,6 +1168,313 @@ impl IslandPainter {
         self.glyphs_scale = scale;
         Ok(())
     }
+}
+
+fn airpods_accent_color(airpods: &AirPodsSnapshot) -> Rgba {
+    if airpods.any_charging() {
+        Rgba::new(0.24, 0.88, 0.52, 1.0)
+    } else if airpods.primary_battery().is_some_and(|p| p <= 20) {
+        Rgba::new(0.98, 0.45, 0.30, 1.0)
+    } else {
+        Rgba::new(0.95, 0.96, 0.98, 1.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_airpods_split_pill(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    text: &TextEngine,
+    chip_fmt: &IDWriteTextFormat,
+    badge: Rect,
+    airpods: &AirPodsSnapshot,
+    alpha: f32,
+    metrics: &Metrics,
+) {
+    let s = metrics.scale;
+    let icon_d = layout::PILL_COVER_SIZE * s;
+    let icon_rect = Rect::new(
+        badge.left + 7.0 * s,
+        badge.center_y() - icon_d * 0.5,
+        badge.left + 7.0 * s + icon_d,
+        badge.center_y() + icon_d * 0.5,
+    );
+    let accent = airpods_accent_color(airpods);
+    draw_airpods_icon(
+        target,
+        brush,
+        icon_rect,
+        accent.with_alpha(accent.a * alpha),
+        airpods.model,
+        airpods.any_charging(),
+    );
+
+    let label = airpods.compact_label();
+    let label_rect = Rect::new(
+        icon_rect.right + 5.0 * s,
+        badge.top,
+        (badge.right - 7.0 * s).max(icon_rect.right),
+        badge.bottom,
+    );
+    if label_rect.width() > 2.0 {
+        let off = text.vertical_correction(chip_fmt);
+        let shifted = Rect::new(
+            label_rect.left,
+            label_rect.top + off,
+            label_rect.right,
+            label_rect.bottom + off,
+        );
+        canvas::set_brush(brush, Rgba::new(1.0, 1.0, 1.0, 0.92 * alpha));
+        let utf16: Vec<u16> = label.encode_utf16().collect();
+        unsafe {
+            target.DrawText(
+                &utf16,
+                chip_fmt,
+                &canvas::rect_f(shifted),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_airpods_card(
+    target: &ID2D1RenderTarget,
+    canvas: &Canvas<'_>,
+    brush: &ID2D1SolidColorBrush,
+    text: &TextEngine,
+    hdr_fmt: &IDWriteTextFormat,
+    pill_fmt: &IDWriteTextFormat,
+    hint_fmt: &IDWriteTextFormat,
+    airpods: &AirPodsSnapshot,
+    layout_rect: &layout::AirPodsCardLayout,
+    compact_strip: bool,
+    hover: Option<IslandHit>,
+    scale: f32,
+) {
+    let accent = airpods_accent_color(airpods);
+    if compact_strip {
+        canvas.fill_rounded(
+            layout_rect.bounds,
+            10.0 * scale,
+            Rgba::new(1.0, 1.0, 1.0, 0.06),
+        );
+        let icon_d = 18.0 * scale;
+        let icon_rect = Rect::new(
+            layout_rect.header.left,
+            layout_rect.header.center_y() - icon_d * 0.5,
+            layout_rect.header.left + icon_d,
+            layout_rect.header.center_y() + icon_d * 0.5,
+        );
+        draw_airpods_icon(
+            target,
+            brush,
+            icon_rect,
+            accent,
+            airpods.model,
+            airpods.any_charging(),
+        );
+        let mut summary = format!("{} · {}", airpods.display_name(), airpods.compact_label());
+        if airpods.model.has_case() {
+            if let Some(c) = airpods.case.battery {
+                summary.push_str(&format!(" · 盒{c}%"));
+            }
+        }
+        let text_rect = Rect::new(
+            icon_rect.right + 7.0 * scale,
+            layout_rect.header.top,
+            layout_rect.header.right,
+            layout_rect.header.bottom,
+        );
+        let off = text.vertical_correction(hdr_fmt);
+        let fitted = text.fit(&summary, hdr_fmt, text_rect.width());
+        canvas.text(
+            fitted.as_ref(),
+            hdr_fmt,
+            text_rect,
+            Rgba::new(1.0, 1.0, 1.0, 0.92),
+            off,
+        );
+    } else {
+        let icon_d = 26.0 * scale;
+        let icon_rect = Rect::new(
+            layout_rect.header.left,
+            layout_rect.header.center_y() - icon_d * 0.5,
+            layout_rect.header.left + icon_d,
+            layout_rect.header.center_y() + icon_d * 0.5,
+        );
+        draw_airpods_icon(
+            target,
+            brush,
+            icon_rect,
+            accent,
+            airpods.model,
+            airpods.any_charging(),
+        );
+        let status_tag = if airpods.connecting {
+            "正在连接…"
+        } else if airpods.connected {
+            "蓝牙已连接"
+        } else if airpods.paired {
+            "已配对 · 待连接"
+        } else {
+            "在附近打开"
+        };
+        let status_w = 96.0 * scale;
+        let name_rect = Rect::new(
+            icon_rect.right + 10.0 * scale,
+            layout_rect.header.top,
+            (layout_rect.header.right - status_w - 6.0 * scale).max(icon_rect.right + 10.0 * scale),
+            layout_rect.header.bottom,
+        );
+        let status_rect = Rect::new(
+            (layout_rect.header.right - status_w).max(name_rect.right),
+            layout_rect.header.top,
+            layout_rect.header.right,
+            layout_rect.header.bottom,
+        );
+        let off = text.vertical_correction(hdr_fmt);
+        let fitted = text.fit(airpods.display_name(), hdr_fmt, name_rect.width());
+        canvas.text(
+            fitted.as_ref(),
+            hdr_fmt,
+            name_rect,
+            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            off,
+        );
+        let tag_off = text.vertical_correction(hint_fmt);
+        canvas.text(
+            status_tag,
+            hint_fmt,
+            status_rect,
+            Rgba::new(1.0, 1.0, 1.0, 0.55),
+            tag_off,
+        );
+
+        let pod_labels = if airpods.model.is_over_ear() {
+            [airpods.model.short_name(), "", ""]
+        } else {
+            ["左耳", "右耳", "充电盒"]
+        };
+        let pod_states = [airpods.left, airpods.right, airpods.case];
+        for i in 0..3 {
+            let Some(cell) = layout_rect.meters[i] else {
+                continue;
+            };
+            canvas.fill_rounded(cell, 11.0 * scale, Rgba::new(1.0, 1.0, 1.0, 0.07));
+            let pod = pod_states[i];
+            let label_r = Rect::new(
+                cell.left + 8.0 * scale,
+                cell.top + 5.0 * scale,
+                cell.right - 8.0 * scale,
+                cell.top + 20.0 * scale,
+            );
+            let lbl_off = text.vertical_correction(hint_fmt);
+            canvas::set_brush(brush, Rgba::new(1.0, 1.0, 1.0, 0.62));
+            let lbl_utf16: Vec<u16> = pod_labels[i].encode_utf16().collect();
+            unsafe {
+                target.DrawText(
+                    &lbl_utf16,
+                    hint_fmt,
+                    &canvas::rect_f(Rect::new(
+                        label_r.left,
+                        label_r.top + lbl_off,
+                        label_r.right,
+                        label_r.bottom + lbl_off,
+                    )),
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let val_str = pod
+                .battery
+                .map(|b| if pod.charging { format!("{b}% ⚡") } else { format!("{b}%") })
+                .unwrap_or_else(|| "--".to_string());
+            let val_r = Rect::new(
+                cell.left + 8.0 * scale,
+                cell.top + 20.0 * scale,
+                cell.right - 8.0 * scale,
+                cell.bottom - 12.0 * scale,
+            );
+            let val_color = if pod.charging {
+                Rgba::new(0.24, 0.88, 0.52, 1.0)
+            } else if pod.battery.is_some_and(|p| p <= 20) {
+                Rgba::new(0.98, 0.45, 0.30, 1.0)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            };
+            let val_off = text.vertical_correction(pill_fmt);
+            canvas.text(&val_str, pill_fmt, val_r, val_color, val_off);
+
+            let bar_track = Rect::new(
+                cell.left + 8.0 * scale,
+                cell.bottom - 9.0 * scale,
+                cell.right - 8.0 * scale,
+                cell.bottom - 5.0 * scale,
+            );
+            canvas.fill_rounded(
+                bar_track,
+                bar_track.height() * 0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.14),
+            );
+            if let Some(pct) = pod.battery {
+                let fw = (bar_track.width() * (pct.min(100) as f32 / 100.0)).max(bar_track.height());
+                let fill = Rect::new(
+                    bar_track.left,
+                    bar_track.top,
+                    (bar_track.left + fw).min(bar_track.right),
+                    bar_track.bottom,
+                );
+                canvas.fill_rounded(fill, bar_track.height() * 0.5, val_color);
+            }
+        }
+    }
+
+    // Bottom Action Buttons: Connect (primary blue/green) & Ignore (neutral dark).
+    let connect_hovered = hover == Some(IslandHit::AirPodsConnect);
+    let connect_bg = if airpods.connecting {
+        Rgba::new(0.16, 0.56, 1.0, 0.55)
+    } else if airpods.connected && airpods.is_default_audio {
+        Rgba::new(0.18, 0.74, 0.46, if connect_hovered { 0.96 } else { 0.82 })
+    } else {
+        Rgba::new(0.16, 0.54, 1.0, if connect_hovered { 1.0 } else { 0.88 })
+    };
+    let connect_label = if airpods.connecting {
+        "连接中"
+    } else if airpods.connected && airpods.is_default_audio {
+        "已连接"
+    } else if airpods.connected {
+        "切输出"
+    } else if airpods.paired {
+        "连接"
+    } else {
+        "配对连接"
+    };
+    let radius = layout_rect.connect_btn.height() * 0.48;
+    canvas.fill_rounded(layout_rect.connect_btn, radius, connect_bg);
+    let p_off = text.vertical_correction(pill_fmt);
+    canvas.text(
+        connect_label,
+        pill_fmt,
+        layout_rect.connect_btn,
+        Rgba::new(1.0, 1.0, 1.0, 0.98),
+        p_off,
+    );
+
+    let ignore_hovered = hover == Some(IslandHit::AirPodsIgnore);
+    let ignore_bg = Rgba::new(1.0, 1.0, 1.0, if ignore_hovered { 0.22 } else { 0.12 });
+    canvas.fill_rounded(layout_rect.ignore_btn, radius, ignore_bg);
+    canvas.text(
+        "忽略",
+        pill_fmt,
+        layout_rect.ignore_btn,
+        Rgba::new(1.0, 1.0, 1.0, 0.86),
+        p_off,
+    );
 }
 
 /// Format `(line1, line2)` for the expanded Dynamic Island card:
@@ -1153,8 +1674,6 @@ fn build_liquid_bridge(
 #[allow(clippy::too_many_arguments)]
 fn draw_agent_chip_strip(
     canvas: &Canvas<'_>,
-    d2d: &ID2D1Factory,
-    layer: &ID2D1Layer,
     text: &TextEngine,
     chip_fmt: &IDWriteTextFormat,
     count_fmt: &IDWriteTextFormat,
@@ -1213,8 +1732,6 @@ fn draw_agent_chip_strip(
         };
         draw_agent_app_icon(
             canvas,
-            d2d,
-            layer,
             icon_rect,
             bitmaps.get(i).and_then(|o| o.as_ref()),
             chip.task,
@@ -1292,11 +1809,282 @@ fn draw_agent_chip_strip(
     Ok(())
 }
 
+fn draw_notice_accent(kind: NoticeIconKind) -> Rgba {
+    match kind {
+        NoticeIconKind::Audio => Rgba::new(0.32, 0.66, 1.0, 1.0),
+        NoticeIconKind::AirPods => Rgba::new(0.34, 0.80, 0.98, 1.0),
+        NoticeIconKind::Update => Rgba::new(0.24, 0.86, 0.58, 1.0),
+        NoticeIconKind::Error => Rgba::new(1.0, 0.39, 0.36, 1.0),
+        NoticeIconKind::Info => Rgba::new(0.64, 0.78, 1.0, 1.0),
+    }
+}
+
+fn draw_notice_icon(
+    target: &ID2D1RenderTarget,
+    d2d: &ID2D1Factory,
+    canvas: &Canvas<'_>,
+    brush: &ID2D1SolidColorBrush,
+    rect: Rect,
+    kind: NoticeIconKind,
+    scale: f32,
+    alpha: f32,
+) {
+    let side = rect.width().min(rect.height());
+    let radius = side * layout::PILL_COVER_RADIUS_RATIO;
+    let accent = draw_notice_accent(kind);
+    canvas.fill_rounded(rect, radius, accent.with_alpha(0.22 * alpha));
+    let fg = accent.with_alpha(0.98 * alpha);
+    let cx = rect.center_x();
+    let cy = rect.center_y();
+    let sw = (1.35 * scale).max(1.0);
+
+    match kind {
+        NoticeIconKind::AirPods => {
+            let inner = Rect::new(
+                cx - side * 0.40,
+                cy - side * 0.40,
+                cx + side * 0.40,
+                cy + side * 0.40,
+            );
+            draw_airpods_icon(
+                target,
+                brush,
+                inner,
+                fg,
+                beautify_core::model::AirPodsModel::AirPodsPro2,
+                false,
+            );
+        }
+        NoticeIconKind::Audio => {
+            canvas::set_brush(brush, fg);
+            let box_r = Rect::new(
+                cx - side * 0.28,
+                cy - side * 0.14,
+                cx - side * 0.10,
+                cy + side * 0.14,
+            );
+            canvas.fill_rounded(box_r, 0.8 * scale, fg);
+            let cone = [
+                (cx - side * 0.12, cy - side * 0.12),
+                (cx + side * 0.05, cy - side * 0.26),
+                (cx + side * 0.05, cy + side * 0.26),
+                (cx - side * 0.12, cy + side * 0.12),
+            ];
+            let _ = canvas.fill_polygon(d2d, &cone, (0.0, 0.0), fg);
+            unsafe {
+                target.DrawLine(
+                    Vector2 { X: cx + side * 0.14, Y: cy - side * 0.13 },
+                    Vector2 { X: cx + side * 0.17, Y: cy },
+                    brush,
+                    sw,
+                    None,
+                );
+                target.DrawLine(
+                    Vector2 { X: cx + side * 0.17, Y: cy },
+                    Vector2 { X: cx + side * 0.14, Y: cy + side * 0.13 },
+                    brush,
+                    sw,
+                    None,
+                );
+                target.DrawLine(
+                    Vector2 { X: cx + side * 0.24, Y: cy - side * 0.22 },
+                    Vector2 { X: cx + side * 0.29, Y: cy },
+                    brush,
+                    sw,
+                    None,
+                );
+                target.DrawLine(
+                    Vector2 { X: cx + side * 0.29, Y: cy },
+                    Vector2 { X: cx + side * 0.24, Y: cy + side * 0.22 },
+                    brush,
+                    sw,
+                    None,
+                );
+            }
+        }
+        NoticeIconKind::Update => {
+            canvas::set_brush(brush, fg);
+            unsafe {
+                target.DrawLine(
+                    Vector2 { X: cx, Y: cy - side * 0.26 },
+                    Vector2 { X: cx, Y: cy + side * 0.12 },
+                    brush,
+                    sw,
+                    None,
+                );
+                target.DrawLine(
+                    Vector2 { X: cx - side * 0.18, Y: cy - side * 0.04 },
+                    Vector2 { X: cx, Y: cy + side * 0.14 },
+                    brush,
+                    sw,
+                    None,
+                );
+                target.DrawLine(
+                    Vector2 { X: cx + side * 0.18, Y: cy - side * 0.04 },
+                    Vector2 { X: cx, Y: cy + side * 0.14 },
+                    brush,
+                    sw,
+                    None,
+                );
+                target.DrawLine(
+                    Vector2 { X: cx - side * 0.22, Y: cy + side * 0.24 },
+                    Vector2 { X: cx + side * 0.22, Y: cy + side * 0.24 },
+                    brush,
+                    sw,
+                    None,
+                );
+            }
+        }
+        NoticeIconKind::Error => {
+            let bar = Rect::new(
+                cx - side * 0.075,
+                cy - side * 0.27,
+                cx + side * 0.075,
+                cy + side * 0.08,
+            );
+            canvas.fill_rounded(bar, bar.width() * 0.5, fg);
+            let dot_r = side * 0.085;
+            canvas.fill_rounded(
+                Rect::new(cx - dot_r, cy + side * 0.14, cx + dot_r, cy + side * 0.14 + dot_r * 2.0),
+                dot_r,
+                fg,
+            );
+        }
+        NoticeIconKind::Info => {
+            let dot_r = side * 0.08;
+            canvas.fill_rounded(
+                Rect::new(cx - dot_r, cy - side * 0.27, cx + dot_r, cy - side * 0.27 + dot_r * 2.0),
+                dot_r,
+                fg,
+            );
+            let bar = Rect::new(
+                cx - side * 0.07,
+                cy - side * 0.04,
+                cx + side * 0.07,
+                cy + side * 0.26,
+            );
+            canvas.fill_rounded(bar, bar.width() * 0.5, fg);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_notice_pill(
+    target: &ID2D1RenderTarget,
+    d2d: &ID2D1Factory,
+    canvas: &Canvas<'_>,
+    brush: &ID2D1SolidColorBrush,
+    text: &TextEngine,
+    chip_fmt: &IDWriteTextFormat,
+    rect: Rect,
+    notice: &IslandNotice,
+    alpha: f32,
+    reveal: f32,
+    metrics: &Metrics,
+) {
+    let s = metrics.scale;
+    let icon_d = (layout::PILL_COVER_SIZE * s).min(rect.height() - 6.0 * s).max(8.0);
+    let cy = rect.center_y();
+    let icon_rect = Rect::new(
+        rect.left + 7.0 * s,
+        cy - icon_d * 0.5,
+        rect.left + 7.0 * s + icon_d,
+        cy + icon_d * 0.5,
+    );
+    draw_notice_icon(target, d2d, canvas, brush, icon_rect, notice.icon, s, alpha);
+
+    let text_alpha = alpha * layout::smoothstep(0.08, 0.78, reveal);
+    if text_alpha <= 0.01 {
+        return;
+    }
+    let slide_x = -(1.0 - layout::ease_out_cubic(reveal.clamp(0.0, 1.0))) * 5.0 * s;
+    let text_l = icon_rect.right + 5.0 * s + slide_x;
+    let text_r = (rect.right - 9.0 * s).max(text_l);
+    if text_r - text_l <= 4.0 {
+        return;
+    }
+    let fitted = text.fit(&notice.title, chip_fmt, text_r - text_l);
+    let off = text.vertical_correction(chip_fmt);
+    let tbox = Rect::new(text_l, rect.top, text_r, rect.bottom);
+    let fg = if notice.icon == NoticeIconKind::Error {
+        Rgba::new(1.0, 0.72, 0.70, 0.96 * text_alpha)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 0.94 * text_alpha)
+    };
+    canvas.text(&fitted, chip_fmt, tbox, fg, off);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_notice_card(
+    target: &ID2D1RenderTarget,
+    d2d: &ID2D1Factory,
+    canvas: &Canvas<'_>,
+    brush: &ID2D1SolidColorBrush,
+    text: &TextEngine,
+    title_fmt: &IDWriteTextFormat,
+    detail_fmt: &IDWriteTextFormat,
+    bounds: Rect,
+    notice: &IslandNotice,
+    detail_lines: &[String],
+    embedded: bool,
+    scale: f32,
+) {
+    let accent = draw_notice_accent(notice.icon);
+    let inner_l = if embedded {
+        let r = 11.0 * scale;
+        canvas.fill_rounded(bounds, r, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        canvas.stroke_rounded(bounds, r, accent.with_alpha(0.30), (1.0 * scale).max(1.0));
+        bounds.left + 9.0 * scale
+    } else {
+        bounds.left
+    };
+    let inner_r = if embedded {
+        (bounds.right - 9.0 * scale).max(inner_l)
+    } else {
+        bounds.right
+    };
+    let top_pad = if embedded { layout::NOTICE_EMBED_PAD_Y * scale } else { 0.0 };
+    let hdr_h = layout::NOTICE_HEADER_H * scale;
+    let icon_d = (18.0 * scale).min(hdr_h).max(10.0);
+    let hdr_top = bounds.top + top_pad;
+    let hdr_cy = hdr_top + hdr_h * 0.5;
+    let icon_rect = Rect::new(inner_l, hdr_cy - icon_d * 0.5, inner_l + icon_d, hdr_cy + icon_d * 0.5);
+    draw_notice_icon(target, d2d, canvas, brush, icon_rect, notice.icon, scale, 1.0);
+
+    let title_l = icon_rect.right + 7.0 * scale;
+    let title_w = (inner_r - title_l).max(8.0);
+    let title_fitted = text.fit(&notice.title, title_fmt, title_w);
+    let title_off = text.vertical_correction(title_fmt);
+    canvas.text(
+        &title_fitted,
+        title_fmt,
+        Rect::new(title_l, hdr_top, inner_r, hdr_top + hdr_h),
+        Rgba::new(1.0, 1.0, 1.0, 0.96),
+        title_off,
+    );
+
+    if !detail_lines.is_empty() {
+        let line_h = layout::NOTICE_DETAIL_LINE_H * scale;
+        let detail_off = text.vertical_correction(detail_fmt);
+        let start_y = hdr_top + hdr_h + if embedded { 4.0 * scale } else { 5.0 * scale };
+        let max_w = (inner_r - inner_l).max(8.0);
+        for (i, line) in detail_lines.iter().enumerate() {
+            let y = start_y + i as f32 * line_h;
+            let fitted = text.fit(line, detail_fmt, max_w);
+            canvas.text(
+                &fitted,
+                detail_fmt,
+                Rect::new(inner_l, y, inner_r, y + line_h),
+                Rgba::new(1.0, 1.0, 1.0, 0.78),
+                detail_off,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_agent_app_icon(
     canvas: &Canvas<'_>,
-    d2d: &ID2D1Factory,
-    layer: &ID2D1Layer,
     rect: Rect,
     bitmap: Option<&ID2D1Bitmap>,
     task: &AgentTask,
@@ -1310,7 +2098,7 @@ fn draw_agent_app_icon(
     let radius = d * layout::PILL_COVER_RADIUS_RATIO;
 
     if let Some(bmp) = bitmap {
-        canvas.image_rounded(d2d, layer, bmp, rect, radius, rect)?;
+        canvas.fill_image_rounded(bmp, rect, radius)?;
     } else {
         canvas.fill_rounded(rect, radius, accent.with_alpha(0.28 * alpha));
     }
@@ -1331,8 +2119,6 @@ fn draw_agent_app_icon(
 #[allow(clippy::too_many_arguments)]
 fn draw_agent_rows(
     canvas: &Canvas<'_>,
-    d2d: &ID2D1Factory,
-    layer: &ID2D1Layer,
     text: &TextEngine,
     title_fmt: &IDWriteTextFormat,
     tag_fmt: &IDWriteTextFormat,
@@ -1364,8 +2150,6 @@ fn draw_agent_rows(
         );
         let _ = draw_agent_app_icon(
             canvas,
-            d2d,
-            layer,
             orb,
             bitmaps.get(idx).and_then(|o| o.as_ref()),
             task,
@@ -1414,8 +2198,6 @@ fn draw_agent_rows(
 #[allow(clippy::too_many_arguments)]
 fn draw_cover_art(
     canvas: &Canvas<'_>,
-    d2d: &ID2D1Factory,
-    layer: &ID2D1Layer,
     brush: &ID2D1SolidColorBrush,
     bitmap: Option<&ID2D1Bitmap>,
     rect: Rect,
@@ -1423,7 +2205,7 @@ fn draw_cover_art(
     fallback_tint: Rgba,
 ) -> Result<()> {
     if let Some(bmp) = bitmap {
-        canvas.image_rounded(d2d, layer, bmp, rect, radius, rect)?;
+        canvas.fill_image_rounded(bmp, rect, radius)?;
     } else {
         canvas.fill_rounded(rect, radius, Rgba::new(1.0, 1.0, 1.0, 0.12));
         draw_quaver(canvas.target(), brush, rect, fallback_tint);
@@ -1581,6 +2363,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     hover: None,
@@ -1697,6 +2480,7 @@ mod tests {
                         split_width: 0.0,
                         split_sep: 1.0,
                         split_agents: None,
+                    split_notice: None,
                         expand_t,
                         position_ms: 42_000,
                         hover: None,
@@ -1765,6 +2549,7 @@ mod tests {
                         split_width: 0.0,
                         split_sep: 1.0,
                         split_agents: None,
+                    split_notice: None,
                         expand_t,
                         position_ms: 0,
                         pulse: 0.7,
@@ -1820,6 +2605,7 @@ mod tests {
                     split_width: split_w,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.8,
@@ -1882,6 +2668,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -1935,6 +2722,7 @@ mod tests {
                     split_width: split_w,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2012,6 +2800,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2057,6 +2846,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 1.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2165,6 +2955,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.6,
@@ -2234,6 +3025,7 @@ mod tests {
                     split_width: split_w,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2311,6 +3103,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 1.0,
@@ -2388,6 +3181,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2437,6 +3231,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 1.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2554,6 +3349,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2627,6 +3423,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2710,6 +3507,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2754,6 +3552,7 @@ mod tests {
                     split_width: 0.0,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2841,6 +3640,7 @@ mod tests {
                     split_width: split_w,
                     split_sep: sep_mid,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2873,6 +3673,7 @@ mod tests {
                     split_width: split_w,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2954,6 +3755,7 @@ mod tests {
                     split_width: split_w,
                     split_sep: 1.0,
                     split_agents: None,
+                    split_notice: None,
                     expand_t: 0.0,
                     position_ms: 0,
                     pulse: 0.5,
@@ -2984,5 +3786,461 @@ mod tests {
                 },
             )
             .expect("media + completed agent split render ok");
+    }
+
+    #[test]
+    fn expanded_progress_shows_knob_only_when_seekable_and_hover_notice_when_unsupported() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let mut cfg = beautify_core::Config::default();
+        cfg.media.enabled = true;
+        cfg.island.enabled = true;
+        cfg.island.show_media = true;
+
+        let mut state = WidgetState::new(cfg.clone());
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            title: "夜航西飞".into(),
+            artist: "WinBeautify".into(),
+            status: PlaybackStatus::Playing,
+            position_ms: 90_000,
+            duration_ms: 180_000,
+            can_seek: false,
+            artwork: Some(tiny_artwork_bmp()),
+            ..Default::default()
+        });
+
+        let metrics = layout::island_metrics(&cfg, 96);
+        let size = layout::window_size(&cfg, &metrics);
+        let win = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let mut painter = IslandPainter::new().expect("painter init");
+        let (shell, _) = layout::morphed_shell(win, 210.0, 1.0, &metrics);
+        let exp = layout::expanded_layout(shell, true, 0.5, &metrics);
+
+        // 1. Non-seekable session hides the white grabber knob above the 4px track.
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.0; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 210.0,
+                    split_width: 0.0,
+                    split_sep: 0.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 1.0,
+                    position_ms: 90_000,
+                    pulse: 0.5,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let kx = exp.progress_knob_x.round() as usize;
+                    let above_y = (exp.progress_track.center_y() - 2.5 * metrics.scale).round() as usize;
+                    let i = above_y * stride + kx * 4;
+                    assert!(
+                        pixels[i] < 40 && pixels[i + 1] < 40 && pixels[i + 2] < 40,
+                        "non-seekable track must not draw white knob above track, got bgra={:?}",
+                        &pixels[i..i + 4]
+                    );
+                    Ok(())
+                },
+            )
+            .expect("non-seekable progress render ok");
+
+        // 2. Hovering non-seekable progress shows subtle explanation pill.
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.0; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 210.0,
+                    split_width: 0.0,
+                    split_sep: 0.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 1.0,
+                    position_ms: 90_000,
+                    pulse: 0.5,
+                    hover: Some(IslandHit::Progress),
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let cx = exp.progress_hit.center_x().round() as usize;
+                    let cy = exp.progress_hit.center_y().round() as usize;
+                    let i = cy * stride + cx * 4;
+                    assert!(
+                        pixels[i] > 30 || pixels[i + 1] > 30 || pixels[i + 2] > 30,
+                        "hovering non-seekable progress must show notice badge, got bgra={:?}",
+                        &pixels[i..i + 4]
+                    );
+                    Ok(())
+                },
+            )
+            .expect("non-seekable hover notice render ok");
+
+        // 3. Seekable session draws the bright white grabber knob cleanly.
+        Arc::make_mut(&mut state.media).can_seek = true;
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.0; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 210.0,
+                    split_width: 0.0,
+                    split_sep: 0.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 1.0,
+                    position_ms: 90_000,
+                    pulse: 0.5,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let kx = exp.progress_knob_x.round() as usize;
+                    let above_y = (exp.progress_track.center_y() - 2.5 * metrics.scale).round() as usize;
+                    let i = above_y * stride + kx * 4;
+                    assert!(
+                        pixels[i] > 180 && pixels[i + 1] > 180 && pixels[i + 2] > 180,
+                        "seekable track must draw bright white knob, got bgra={:?}",
+                        &pixels[i..i + 4]
+                    );
+                    Ok(())
+                },
+            )
+            .expect("seekable progress knob render ok");
+    }
+
+    #[test]
+    fn airpods_banner_and_media_split_render_battery_meters_and_anc_pills() {
+        use beautify_core::model::{AirPodsModel, AirPodsPodState, AirPodsSnapshot};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let mut cfg = beautify_core::Config::default();
+        cfg.island.enabled = true;
+        cfg.island.show_media = true;
+        cfg.airpods.enabled = true;
+        cfg.airpods.show_in_island = true;
+
+        let mut state = WidgetState::new(cfg.clone());
+        let future_ms = (beautify_core::now_millis().max(0) as u64) + 30_000;
+        state.airpods = Arc::new(AirPodsSnapshot {
+            model: AirPodsModel::AirPodsPro2,
+            device_name: "Pro 2".into(),
+            connected: false,
+            paired: true,
+            ble_visible: true,
+            lid_open: true,
+            popup_seq: 1,
+            popup_until_ms: future_ms,
+            left: AirPodsPodState {
+                battery: Some(80),
+                charging: false,
+            },
+            right: AirPodsPodState {
+                battery: Some(90),
+                charging: true,
+            },
+            case: AirPodsPodState {
+                battery: Some(100),
+                charging: false,
+            },
+            ..Default::default()
+        });
+
+        assert_eq!(state.island_presentation(), IslandPresentation::AirPodsBanner);
+        let mut painter = IslandPainter::new().expect("IslandPainter available");
+        let metrics = layout::island_metrics(&cfg, 96);
+        let size = layout::window_size(&cfg, &metrics);
+
+        // 1. Expanded solo AirPods lid-open card draws meters + Connect & Ignore buttons cleanly.
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.0; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 190.0,
+                    split_width: 0.0,
+                    split_sep: 0.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 1.0,
+                    position_ms: 0,
+                    pulse: 0.5,
+                    hover: Some(IslandHit::AirPodsConnect),
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let card_h = layout::expanded_card_height_full(false, true, true, 0, &metrics);
+                    let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+                    let (shell, _, _) =
+                        layout::morphed_shell_liquid(window, 190.0, 0.0, 1.0, 0.0, card_h, &metrics);
+                    let ap = layout::airpods_card_layout(shell, false, AirPodsModel::AirPodsPro2, &metrics);
+                    assert_eq!(
+                        layout::hit_test_with_airpods(
+                            shell,
+                            None,
+                            false,
+                            Some(AirPodsModel::AirPodsPro2),
+                            1.0,
+                            false,
+                            false,
+                            0,
+                            ap.connect_btn.center_x(),
+                            ap.connect_btn.center_y(),
+                            &metrics,
+                        ),
+                        Some(IslandHit::AirPodsConnect)
+                    );
+                    assert_eq!(
+                        layout::hit_test_with_airpods(
+                            shell,
+                            None,
+                            false,
+                            Some(AirPodsModel::AirPodsPro2),
+                            1.0,
+                            false,
+                            false,
+                            0,
+                            ap.ignore_btn.center_x(),
+                            ap.ignore_btn.center_y(),
+                            &metrics,
+                        ),
+                        Some(IslandHit::AirPodsIgnore)
+                    );
+
+                    let cx = ap.connect_btn.center_x() as usize;
+                    let cy = ap.connect_btn.center_y() as usize;
+                    let bgra = &pixels[cy * stride + cx * 4..cy * stride + cx * 4 + 4];
+                    assert!(bgra[3] > 200 && bgra[0] > 100, "connect button must draw blue accent");
+                    Ok(())
+                },
+            )
+            .expect("AirPodsBanner expanded render ok");
+
+        // 2. Playing Media + AirPods lid open shows split badge without losing media.
+        cfg.media.enabled = true;
+        state.config = Arc::new(cfg.clone());
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            title: "Track".into(),
+            artist: "Artist".into(),
+            status: PlaybackStatus::Playing,
+            ..Default::default()
+        });
+        assert_eq!(
+            state.island_presentation(),
+            IslandPresentation::MediaWithAirPodsSplit
+        );
+
+        let split_w = layout::split_airpods_pill_width(44.0, &metrics);
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.2; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 190.0,
+                    split_width: split_w,
+                    split_sep: 1.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 0.0,
+                    position_ms: 0,
+                    pulse: 0.5,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+                    let card_h = layout::expanded_card_height_full(true, true, true, 0, &metrics);
+                    let (_, _, badge) = layout::morphed_shell_liquid(
+                        window, 190.0, split_w, 0.0, 1.0, card_h, &metrics,
+                    );
+                    let badge = badge.expect("AirPods split droplet present");
+                    let cx = badge.center_x() as usize;
+                    let cy = badge.center_y() as usize;
+                    let px = &pixels[cy * stride + cx * 4..cy * stride + cx * 4 + 4];
+                    assert_eq!(px[3], 255, "split AirPods droplet must be opaque");
+                    Ok(())
+                },
+            )
+            .expect("MediaWithAirPodsSplit render ok");
+    }
+
+    #[test]
+    fn renders_notice_solo_right_split_liquid_bridge_and_expanded_detail_card() {
+        use crate::state::{IslandNotice, NoticeIconKind};
+        use beautify_core::model::MediaSnapshot;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let mut cfg = beautify_core::Config::default();
+        cfg.island.enabled = true;
+        cfg.island.show_media = true;
+        cfg.media.enabled = true;
+        let future_ms = beautify_core::now_millis().max(0) as u64 + 30_000;
+        let notice = IslandNotice {
+            seq: 1,
+            title: "已切换到".into(),
+            detail: "扬声器 (Realtek Audio)\n麦克风 (USB)".into(),
+            icon: NoticeIconKind::Audio,
+            expires_at_ms: future_ms,
+            paused_remaining_ms: None,
+        };
+
+        let mut state = WidgetState::new(cfg.clone());
+        state.notice = Some(notice.clone());
+        assert_eq!(state.island_presentation(), IslandPresentation::NoticeBanner);
+
+        let mut painter = IslandPainter::new().expect("IslandPainter available");
+        let metrics = layout::island_metrics(&cfg, 96);
+        let size = layout::window_size(&cfg, &metrics);
+        let pill_w = layout::split_notice_pill_width(
+            painter.measure_chip_line(&notice.title, metrics.scale),
+            &metrics,
+        );
+
+        // 1. Solo collapsed notice pill.
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.0; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: pill_w,
+                    split_width: 0.0,
+                    split_sep: 0.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 0.0,
+                    position_ms: 0,
+                    pulse: 0.0,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |_, _| Ok(()),
+            )
+            .expect("solo notice pill renders cleanly");
+
+        // 2. Mid-separation liquid bridge + settled right-side detached notice pill.
+        state.media = Arc::new(MediaSnapshot {
+            has_session: true,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        });
+        assert!(state.has_notice_split());
+        let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let card_h = layout::expanded_card_height_with_notice(true, false, false, 0, Some(2), &metrics);
+        let sep_mid = 0.65;
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.2; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 180.0,
+                    split_width: pill_w,
+                    split_sep: sep_mid,
+                    split_agents: None,
+                    split_notice: Some(&notice),
+                    expand_t: 0.0,
+                    position_ms: 0,
+                    pulse: 0.0,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let (sm, _, bm) = layout::morphed_shell_liquid(
+                        window, 180.0, pill_w, 0.0, sep_mid, card_h, &metrics,
+                    );
+                    let bm = bm.expect("mid-separation notice droplet present");
+                    let gx = ((sm.right + bm.left) * 0.5) as usize;
+                    let gy = bm.center_y() as usize;
+                    assert_eq!(pixels[gy * stride + gx * 4 + 3], 255, "liquid meniscus must bridge gap");
+                    Ok(())
+                },
+            )
+            .expect("mid-separation notice split renders cleanly");
+
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.2; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 180.0,
+                    split_width: pill_w,
+                    split_sep: 1.0,
+                    split_agents: None,
+                    split_notice: Some(&notice),
+                    expand_t: 0.0,
+                    position_ms: 0,
+                    pulse: 0.0,
+                    hover: Some(IslandHit::NoticeBadge),
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |pixels, stride| {
+                    let (_, _, b1) = layout::morphed_shell_liquid(
+                        window, 180.0, pill_w, 0.0, 1.0, card_h, &metrics,
+                    );
+                    let b1 = b1.expect("settled notice droplet present");
+                    let cx = b1.center_x() as usize;
+                    let cy = b1.center_y() as usize;
+                    assert_eq!(pixels[cy * stride + cx * 4 + 3], 255, "settled notice droplet opaque");
+                    Ok(())
+                },
+            )
+            .expect("settled notice split renders cleanly");
+
+        // 3. Expanded media card with embedded multi-line notice banner.
+        painter
+            .render(
+                &IslandDrawParams {
+                    state: &state,
+                    spectrum_bars: &[0.2; crate::layout::SPECTRUM_BARS],
+                    size,
+                    dpi: 96,
+                    pill_width: 180.0,
+                    split_width: pill_w,
+                    split_sep: 0.0,
+                    split_agents: None,
+                    split_notice: None,
+                    expand_t: 1.0,
+                    position_ms: 0,
+                    pulse: 0.0,
+                    hover: None,
+                    dragging_seek: false,
+                    entrance: IslandEntrance::SETTLED,
+                },
+                |_, _| Ok(()),
+            )
+            .expect("expanded media + embedded notice renders cleanly");
     }
 }
