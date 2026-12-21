@@ -1857,6 +1857,7 @@ mod tests {
 
         let m3 = build(AirPodsSnapshot {
             connected: true,
+            paired: true,
             model: AirPodsModel::AirPodsPro2,
             left: pod(80),
             right: pod(80),
@@ -1868,6 +1869,7 @@ mod tests {
 
         let m2 = build(AirPodsSnapshot {
             connected: true,
+            paired: true,
             model: AirPodsModel::AirPodsPro2,
             left: pod(80),
             right: pod(70),
@@ -1878,6 +1880,7 @@ mod tests {
 
         let m1 = build(AirPodsSnapshot {
             connected: true,
+            paired: true,
             model: AirPodsModel::GenericHeadset,
             overall_battery: pod(90),
             ..Default::default()

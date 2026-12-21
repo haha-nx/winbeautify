@@ -114,19 +114,15 @@ impl AirPodsTracker {
         if self.snapshot.connected && self.snapshot.model.is_generic() {
             return false;
         }
-        let has_paired_apple = classic
+        // Always restrict recognition and display to Windows-paired devices whose
+        // model matches the incoming BLE broadcast.
+        let Some(matched_paired) = classic
             .iter()
-            .any(|d| (d.paired || d.connected) && d.model.is_apple_audio());
-        if has_paired_apple
-            && !classic
-                .iter()
-                .any(|d| (d.paired || d.connected) && d.model == pkt.model)
-        {
+            .find(|d| d.paired && d.connected && d.model == pkt.model)
+            .or_else(|| classic.iter().find(|d| d.paired && d.model == pkt.model))
+        else {
             return false;
-        }
-        if cfg.airpods.paired_only && !has_paired_apple && !self.snapshot.model.is_apple_audio() {
-            return false;
-        }
+        };
         let min_rssi = if self.snapshot.ble_visible && self.snapshot.model == pkt.model {
             rssi_threshold - BLE_RSSI_HYSTERESIS_DB
         } else {
@@ -176,17 +172,13 @@ impl AirPodsTracker {
         self.snapshot.ble_visible = true;
         self.snapshot.rssi = pkt.rssi;
 
-        if self.snapshot.device_name.is_empty() || self.classic_address.is_none() {
-            if let Some(matched) = classic
-                .iter()
-                .find(|d| d.connected)
-                .or_else(|| classic.iter().find(|d| d.model == pkt.model))
-                .or_else(|| classic.first())
-            {
-                self.snapshot.device_name = matched.name.clone();
-                self.snapshot.paired = matched.paired;
-                self.classic_address = Some(matched.address);
-            }
+        if self.snapshot.device_name.is_empty()
+            || self.classic_address != Some(matched_paired.address)
+            || !self.snapshot.paired
+        {
+            self.snapshot.device_name = matched_paired.name.clone();
+            self.snapshot.paired = true;
+            self.classic_address = Some(matched_paired.address);
         }
 
         let merge_pod = |old: AirPodsPodState, fresh: AirPodsPodState| AirPodsPodState {
@@ -247,12 +239,16 @@ impl AirPodsTracker {
         let prev_addr = self.classic_address;
         let active_dev = devices
             .iter()
-            .find(|d| d.connected)
-            .or_else(|| devices.first());
+            .find(|d| d.paired && d.connected)
+            .or_else(|| devices.iter().find(|d| d.paired));
 
-        let (endpoint_id, is_default) = endpoint;
+        let (endpoint_id, is_default) = if active_dev.is_some() {
+            endpoint
+        } else {
+            (None, false)
+        };
         let connected = active_dev.is_some_and(|d| d.connected);
-        let paired = active_dev.is_some_and(|d| d.paired);
+        let paired = active_dev.is_some();
 
         if let Some(dev) = active_dev {
             let switched_device = prev_addr != Some(dev.address);
@@ -269,7 +265,23 @@ impl AirPodsTracker {
                 self.clear_telemetry();
             }
         } else {
+            // No paired headset remains (or user unpaired it): wipe all cached identity & telemetry.
             self.classic_address = None;
+            self.snapshot.device_name.clear();
+            self.snapshot.model = Default::default();
+            self.snapshot.connecting = false;
+            self.snapshot.connected = false;
+            self.snapshot.paired = false;
+            self.snapshot.audio_endpoint_id = None;
+            self.snapshot.is_default_audio = false;
+            self.clear_telemetry();
+            self.ignore_until_gap = false;
+            self.ignored_lid_count = None;
+            self.suppress_ble_while_disconnected = false;
+            self.suppress_ble_until_ms = 0;
+            if prev.paired || prev.connected || prev.ble_visible {
+                self.snapshot.updated_at_ms = now_ms;
+            }
         }
         self.snapshot.connected = connected;
         if connected {
@@ -411,8 +423,8 @@ impl Shared {
         *self.classic_cache.write() = devices.clone();
         let active_dev = devices
             .iter()
-            .find(|d| d.connected)
-            .or_else(|| devices.first());
+            .find(|d| d.paired && d.connected)
+            .or_else(|| devices.iter().find(|d| d.paired));
         let active_name = active_dev.map(|d| d.name.as_str());
         let endpoint = find_airpods_audio_endpoint(active_name);
         let pnp_battery = active_dev
@@ -521,19 +533,15 @@ impl AirPodsModule {
         }
 
         let classic = query_classic_airpods();
-        let paired_dev = classic.iter().find(|d| d.connected || d.paired).cloned();
+        let paired_dev = classic.iter().find(|d| d.paired).cloned();
 
         let (name, addr) = match paired_dev {
             Some(dev) => (dev.name, Some(dev.address)),
-            None if !snap.paired => {
+            None => {
                 open_bluetooth_settings();
                 self.dismiss_popup();
                 return Ok(ConnectOutcome::OpenedPairingSettings);
             }
-            None => (
-                snap.display_name().to_string(),
-                self.shared.tracker.lock().classic_address,
-            ),
         };
 
         {
@@ -749,6 +757,9 @@ impl Module for AirPodsModule {
                             return;
                         }
                         let classic = ble_shared.classic_cache.read().clone();
+                        if !classic.iter().any(|d| d.paired && d.model == pkt.model) {
+                            return;
+                        }
                         let now_ms = beautify_core::now_millis().max(0) as u64;
                         let changed = {
                             let mut tr = ble_shared.tracker.lock();
@@ -860,29 +871,42 @@ mod tests {
         }
     }
 
+    fn paired_pro2() -> Vec<ClassicAirPodsDevice> {
+        vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: false,
+            paired: true,
+        }]
+    }
+
     #[test]
     fn tracker_triggers_popup_on_first_lid_sighting_and_lid_increment() {
         let cfg = Config::default();
+        let paired = paired_pro2();
         let mut tr = AirPodsTracker::default();
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 1), -68, &[], &cfg, 10_000));
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 1), -68, &paired, &cfg, 10_000));
         assert!(tr.snapshot.ble_visible);
         assert!(tr.snapshot.lid_open);
+        assert!(tr.snapshot.paired);
         assert_eq!(tr.snapshot.popup_seq, 1);
 
         // Repeat with same lid count updates nothing -> no duplicate popup.
-        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 1), -68, &[], &cfg, 11_000));
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 1), -68, &paired, &cfg, 11_000));
         assert_eq!(tr.snapshot.popup_seq, 1);
 
         // Incrementing lid counter re-triggers popup.
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 2), -68, &[], &cfg, 12_000));
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 2), -68, &paired, &cfg, 12_000));
         assert_eq!(tr.snapshot.popup_seq, 2);
     }
 
     #[test]
     fn tracker_suppresses_ignored_lid_until_gap_or_next_flip() {
         let cfg = Config::default();
+        let paired = paired_pro2();
         let mut tr = AirPodsTracker::default();
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &[], &cfg, 1_000));
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &paired, &cfg, 1_000));
         assert!(tr.snapshot.lid_open);
 
         tr.snapshot.lid_open = false;
@@ -891,24 +915,27 @@ mod tests {
         tr.ignored_lid_count = tr.last_lid_count;
 
         // Same open session does not re-pop.
-        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &[], &cfg, 2_000));
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &paired, &cfg, 2_000));
         assert!(!tr.snapshot.lid_open);
 
         // Next lid flip increments lid counter -> opens again.
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 6), -68, &[], &cfg, 3_000));
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 6), -68, &paired, &cfg, 3_000));
         assert!(tr.snapshot.lid_open);
     }
 
     #[test]
-    fn tracker_filters_weak_rssi_and_honors_paired_only() {
+    fn tracker_filters_weak_rssi_and_always_requires_paired_device() {
         let mut cfg = Config::default();
+        // Even a legacy config with paired_only = false must reject unpaired devices.
+        cfg.airpods.paired_only = false;
         let mut tr = AirPodsTracker::default();
-        let paired_dev = vec![ClassicAirPodsDevice {
-            address: 0x112233,
-            name: "My AirPods".into(),
+        let paired_dev = paired_pro2();
+        let unpaired_classic = vec![ClassicAirPodsDevice {
+            address: 0x998877,
+            name: "Stranger Headset".into(),
             model: AirPodsModel::AirPodsPro2,
-            connected: false,
-            paired: true,
+            connected: true,
+            paired: false,
         }];
 
         // Too far (-85 < -68 threshold).
@@ -916,11 +943,39 @@ mod tests {
         weak.rssi = -85;
         assert!(!tr.apply_ble(weak, -68, &paired_dev, &cfg, 1_000));
 
-        // Paired-only blocks unpaired broadcasts.
-        cfg.airpods.paired_only = true;
+        // Unpaired broadcasts and unpaired Classic entries are always ignored.
         assert!(!tr.apply_ble(sample_ble(50, 50, 50, 1), -68, &[], &cfg, 2_000));
+        assert!(!tr.apply_ble(
+            sample_ble(50, 50, 50, 1),
+            -68,
+            &unpaired_classic,
+            &cfg,
+            2_500
+        ));
+        tr.apply_classic_and_audio(
+            &unpaired_classic,
+            (Some("ep-x".into()), false),
+            Some(90),
+            None,
+            &cfg,
+            2_600,
+        );
+        assert!(!tr.snapshot.is_active());
+        assert!(tr.snapshot.device_name.is_empty());
+
+        // Paired device is accepted and displays cleanly.
         assert!(tr.apply_ble(sample_ble(50, 50, 50, 1), -68, &paired_dev, &cfg, 3_000));
         assert_eq!(tr.snapshot.device_name, "My AirPods");
+        assert!(tr.snapshot.is_active());
+
+        // Unpairing clears all identity and battery telemetry immediately.
+        let fx = tr.apply_classic_and_audio(&[], (None, false), None, None, &cfg, 4_000);
+        assert!(fx.snapshot_changed);
+        assert!(!tr.snapshot.is_active());
+        assert!(!tr.snapshot.paired);
+        assert!(tr.snapshot.device_name.is_empty());
+        assert_eq!(tr.snapshot.model, AirPodsModel::Unknown);
+        assert_eq!(tr.snapshot.left.battery, None);
     }
 
     #[test]
@@ -1073,6 +1128,13 @@ mod tests {
     fn tracker_sets_manual_connect_mode_on_apple_lid_open_and_switches_false_on_connect() {
         let cfg = Config::default();
         let mut tr = AirPodsTracker::default();
+        let ap_paired = vec![ClassicAirPodsDevice {
+            address: 0x112233,
+            name: "My AirPods Pro".into(),
+            model: AirPodsModel::AirPodsPro2,
+            connected: false,
+            paired: true,
+        }];
         let ap_connected = vec![ClassicAirPodsDevice {
             address: 0x112233,
             name: "My AirPods Pro".into(),
@@ -1080,7 +1142,7 @@ mod tests {
             connected: true,
             paired: true,
         }];
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 1), -55, &[], &cfg, 1_000));
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 1), -55, &ap_paired, &cfg, 1_000));
         assert!(tr.snapshot.needs_manual_connect);
         assert_eq!(tr.snapshot.popup_seq, 1);
 

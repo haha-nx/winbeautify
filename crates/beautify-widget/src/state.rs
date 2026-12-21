@@ -206,6 +206,7 @@ impl WidgetState {
         self.config.widget.enabled
             && self.config.airpods.enabled
             && self.config.airpods.show_in_widget
+            && self.airpods.paired
             && (self.airpods.is_active() || self.airpods.connecting)
     }
 
@@ -234,6 +235,7 @@ impl WidgetState {
         self.config.island.enabled
             && self.config.airpods.enabled
             && self.config.airpods.show_in_island
+            && self.airpods.paired
             && (self.airpods.connecting
                 || (self.config.airpods.lid_open_popup
                     && self.airpods.is_active()
@@ -842,6 +844,7 @@ mod tests {
         state.config = Arc::new(cfg);
         state.airpods = Arc::new(AirPodsSnapshot {
             model: AirPodsModel::AirPodsPro3,
+            paired: true,
             ble_visible: true,
             lid_open: true,
             popup_seq: 1,
@@ -982,6 +985,7 @@ mod tests {
         state.airpods = Arc::new(AirPodsSnapshot {
             model: AirPodsModel::GenericHeadset,
             connected: true,
+            paired: true,
             overall_battery: pod(80),
             ..Default::default()
         });
@@ -993,6 +997,7 @@ mod tests {
         state.airpods = Arc::new(AirPodsSnapshot {
             model: AirPodsModel::AirPodsPro2,
             connected: true,
+            paired: true,
             left: pod(90),
             right: pod(85),
             ..Default::default()
@@ -1009,6 +1014,7 @@ mod tests {
         state.airpods = Arc::new(AirPodsSnapshot {
             model: AirPodsModel::AirPodsPro2,
             connected: true,
+            paired: true,
             left: pod(90),
             right: pod(85),
             case: pod(60),

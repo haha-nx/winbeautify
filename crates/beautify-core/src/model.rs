@@ -567,7 +567,7 @@ pub enum BatterySlotKind {
     Overall,
 }
 
-/// Live snapshot of the paired or nearby Bluetooth headset.
+/// Live snapshot of a Windows-paired Bluetooth headset.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AirPodsSnapshot {
     pub model: AirPodsModel,
@@ -606,9 +606,9 @@ pub struct AirPodsSnapshot {
 }
 
 impl AirPodsSnapshot {
-    /// True when the headset should be surfaced in widget bar or Dynamic Island.
+    /// True when a paired headset should be surfaced in widget bar or Dynamic Island.
     pub fn is_active(&self) -> bool {
-        self.connected || self.ble_visible
+        self.paired && (self.connected || self.ble_visible)
     }
 
     pub fn display_name(&self) -> &str {
@@ -716,6 +716,7 @@ mod airpods_model_tests {
         assert_eq!(snap.compact_label(), "未连接");
 
         snap.connected = true;
+        snap.paired = true;
         snap.model = AirPodsModel::GenericHeadset;
         snap.overall_battery = pod(75);
         assert_eq!(snap.battery_slots(), &[BatterySlotKind::Overall]);
@@ -745,8 +746,19 @@ mod airpods_model_tests {
 
     #[test]
     fn case_only_without_lr_never_masquerades_as_overall_headset_battery() {
+        let unpaired = AirPodsSnapshot {
+            connected: true,
+            ble_visible: true,
+            paired: false,
+            model: AirPodsModel::AirPodsPro2,
+            ..Default::default()
+        };
+        assert!(!unpaired.is_active());
+        assert_eq!(unpaired.battery_slots(), &[]);
+
         let snap = AirPodsSnapshot {
             connected: true,
+            paired: true,
             model: AirPodsModel::GenericEarbuds,
             case: pod(80),
             ..Default::default()

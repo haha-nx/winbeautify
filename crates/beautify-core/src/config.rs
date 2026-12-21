@@ -63,7 +63,8 @@ pub struct AirPodsConfig {
     pub popup_seconds: u32,
     /// BLE proximity RSSI threshold in dBm (`-90..=-40`, default `-68`).
     pub rssi_threshold: i32,
-    /// Only track BLE advertisements when Windows has a paired AirPods device.
+    /// Legacy field kept for TOML backwards compatibility; headset detection
+    /// and display are now always restricted to Windows-paired devices.
     pub paired_only: bool,
     /// Automatically switch Windows default playback audio to AirPods on connect.
     pub auto_switch_audio: bool,
@@ -78,7 +79,7 @@ impl Default for AirPodsConfig {
             lid_open_popup: true,
             popup_seconds: 8,
             rssi_threshold: -68,
-            paired_only: false,
+            paired_only: true,
             auto_switch_audio: false,
         }
     }

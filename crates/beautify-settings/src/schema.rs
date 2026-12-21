@@ -1101,10 +1101,6 @@ const AIRPODS: &[Card] = &[
         title: Some("蓝牙与自动联动"),
         fields: &[
             when(
-                switch("airpods.paired_only", "仅显示系统已配对设备"),
-                airpods_on,
-            ),
-            when(
                 slider(
                     "airpods.rssi_threshold",
                     "近场触发信号强度",

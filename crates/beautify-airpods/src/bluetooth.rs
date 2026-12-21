@@ -142,7 +142,8 @@ pub fn query_classic_airpods() -> Vec<ClassicAirPodsDevice> {
         let name = utf16_cstr(&info.szName);
         let cod = info.ulClassofDevice;
         let major_audio = (cod & 0x1F00) == 0x0400;
-        if !is_find_my_subdevice(&name, major_audio) && is_headset_cod(cod, &name) {
+        let paired = info.fAuthenticated.as_bool() || info.fRemembered.as_bool();
+        if paired && !is_find_my_subdevice(&name, major_audio) && is_headset_cod(cod, &name) {
             let apple_pid_model = registry_apple_product_model(address);
             let model = classify_bluetooth_model(&name, cod, apple_pid_model);
             devices.push(ClassicAirPodsDevice {
@@ -150,7 +151,7 @@ pub fn query_classic_airpods() -> Vec<ClassicAirPodsDevice> {
                 name,
                 model,
                 connected: info.fConnected.as_bool(),
-                paired: info.fAuthenticated.as_bool() || info.fRemembered.as_bool(),
+                paired,
             });
         }
 
