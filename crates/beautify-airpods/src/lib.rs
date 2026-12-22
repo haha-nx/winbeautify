@@ -33,6 +33,7 @@ use crate::bluetooth::{
 const BLE_STALE_MS: u64 = 12_000;
 const DISCONNECT_BLE_SUPPRESS_MS: u64 = 15_000;
 const DISMISS_RETRIGGER_COOLDOWN_MS: u64 = 2_000;
+const LID_CLOSE_QUIET_MS: u64 = 1_500;
 const LONG_BLE_ABSENCE_MS: u64 = 30_000;
 const BLE_RSSI_HYSTERESIS_DB: i32 = 12;
 
@@ -61,7 +62,7 @@ struct AirPodsTracker {
     classic_address: Option<u64>,
     last_ble_ms: u64,
     last_lid_counter: Option<u8>,
-    last_lid_closed: Option<bool>,
+    last_closed_ms: u64,
     dismissed_lid_counter: Option<u8>,
     dismissed_at_ms: u64,
     lid_session_dismissed: bool,
@@ -153,7 +154,6 @@ impl AirPodsTracker {
         let lid_closed = pkt.is_lid_closed();
         let lid_counter = pkt.lid_counter();
         let prev_lid_counter = self.last_lid_counter;
-        let was_lid_closed = self.last_lid_closed == Some(true);
         let lid_counter_changed = prev_lid_counter.is_some_and(|prev_c| prev_c != lid_counter);
         let elapsed_since_last = if self.last_ble_ms == 0 {
             u64::MAX
@@ -171,8 +171,8 @@ impl AirPodsTracker {
                 // headset never reopen ble_visible or repopulate battery values.
                 self.last_ble_ms = now_ms;
                 self.last_lid_counter = Some(lid_counter);
-                self.last_lid_closed = Some(lid_closed);
                 if lid_closed {
+                    self.last_closed_ms = now_ms;
                     self.saw_lid_closed = true;
                 }
                 return false;
@@ -196,7 +196,6 @@ impl AirPodsTracker {
 
         self.last_ble_ms = now_ms;
         self.last_lid_counter = Some(lid_counter);
-        self.last_lid_closed = Some(lid_closed);
 
         self.snapshot.model = pkt.model;
         self.snapshot.ble_visible = true;
@@ -228,34 +227,41 @@ impl AirPodsTracker {
         let lid_actively_open = !lid_closed && has_case_activity;
 
         // Track explicit lid-close packets (`bit 3 = 1`):
-        // - If a popup was showing (and not actively connecting), end it immediately
-        //   so the Dynamic Island collapses right away instead of waiting for timeout.
-        // - If the session was already dismissed, arm `saw_lid_closed` so the next
-        //   physical reopen triggers cleanly while keeping same-session BLE gaps silent.
+        // - End any active open-lid popup immediately AND lock this lid counter as
+        //   dismissed with `saw_lid_closed = true`, so interleaved `bit 3 = 0` packets
+        //   with the same counter during the 3-5s post-close tail never bounce the
+        //   island back open.
+        // - Only re-arm once the close burst settles AND a genuinely new lid counter
+        //   arrives (or after a long >=30s complete silence after closing).
         let mut reopened_after_dismiss = false;
         if lid_closed {
-            if self.lid_session_dismissed {
-                self.saw_lid_closed = true;
-            }
+            self.last_closed_ms = now_ms;
             if !self.snapshot.connecting
                 && (self.snapshot.lid_open
                     || self.snapshot.popup_until_ms != 0
                     || self.snapshot.needs_manual_connect)
             {
-                self.snapshot.lid_open = false;
-                self.snapshot.popup_until_ms = 0;
-                self.snapshot.needs_manual_connect = false;
+                self.mark_lid_dismissed(now_ms);
+                self.saw_lid_closed = true;
+            } else if self.lid_session_dismissed {
+                self.saw_lid_closed = true;
             }
         } else if has_case_activity && self.lid_session_dismissed {
             let cooldown_elapsed =
                 now_ms.saturating_sub(self.dismissed_at_ms) >= DISMISS_RETRIGGER_COOLDOWN_MS;
+            let close_burst_settled = self.last_closed_ms == 0
+                || now_ms.saturating_sub(self.last_closed_ms) >= LID_CLOSE_QUIET_MS;
+            let counter_differs = Some(lid_counter) != self.dismissed_lid_counter;
             let stepped_counter = self.dismissed_lid_counter.is_some_and(|dismissed_c| {
                 prev_lid_counter == Some(dismissed_c) && lid_counter == ((dismissed_c + 1) & 0x07)
             });
-            let long_absence_new_counter = elapsed_since_last >= LONG_BLE_ABSENCE_MS
-                && Some(lid_counter) != self.dismissed_lid_counter;
+            let reopened_after_close = self.saw_lid_closed
+                && (counter_differs || elapsed_since_last >= LONG_BLE_ABSENCE_MS);
+            let long_absence_new_counter =
+                elapsed_since_last >= LONG_BLE_ABSENCE_MS && counter_differs;
             if cooldown_elapsed
-                && (self.saw_lid_closed || stepped_counter || long_absence_new_counter)
+                && close_burst_settled
+                && (reopened_after_close || stepped_counter || long_absence_new_counter)
             {
                 self.lid_session_dismissed = false;
                 self.saw_lid_closed = false;
@@ -266,10 +272,7 @@ impl AirPodsTracker {
 
         let just_flipped_lid = !self.lid_session_dismissed
             && lid_actively_open
-            && (reopened_after_dismiss
-                || was_lid_closed
-                || (!was_visible && gap_since_last)
-                || lid_counter_changed);
+            && (reopened_after_dismiss || (!was_visible && gap_since_last) || lid_counter_changed);
         if just_flipped_lid {
             self.snapshot.lid_open = true;
             self.snapshot.needs_manual_connect = !self.snapshot.connected;
@@ -286,6 +289,23 @@ impl AirPodsTracker {
             || self.snapshot.left != prev_left
             || self.snapshot.right != prev_right
             || self.snapshot.case != prev_case;
+        if changed || lid_counter_changed || lid_closed {
+            tracing::debug!(
+                model = ?pkt.model,
+                rssi = pkt.rssi,
+                b5 = format_args!("{:#04x}", pkt.lid_raw_status),
+                b8 = format_args!("{:#04x}", pkt.lid_open_count),
+                lid_closed,
+                lid_counter,
+                case_batt = ?pkt.case.battery,
+                dismissed = self.lid_session_dismissed,
+                dismissed_counter = ?self.dismissed_lid_counter,
+                saw_closed = self.saw_lid_closed,
+                lid_open = self.snapshot.lid_open,
+                popup_seq = self.snapshot.popup_seq,
+                "airpods BLE state transition"
+            );
+        }
         if changed {
             self.snapshot.updated_at_ms = now_ms;
         }
@@ -342,7 +362,7 @@ impl AirPodsTracker {
             self.snapshot.audio_endpoint_id = None;
             self.snapshot.is_default_audio = false;
             self.clear_telemetry();
-            self.last_lid_closed = None;
+            self.last_closed_ms = 0;
             self.lid_session_dismissed = false;
             self.dismissed_lid_counter = None;
             self.dismissed_at_ms = 0;
@@ -1053,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_lid_ends_active_popup_immediately_and_reopen_retriggers() {
+    fn closing_lid_ends_active_popup_immediately_without_bouncing_on_interleaved_packets() {
         let cfg = Config::default();
         let paired = paired_pro2();
         let mut tr = AirPodsTracker::default();
@@ -1069,8 +1089,25 @@ mod tests {
         assert!(!tr.snapshot.needs_manual_connect);
         assert_eq!(tr.snapshot.popup_seq, 1);
 
-        // Re-opening the lid triggers a fresh popup (even if counter didn't advance).
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x05), -68, &paired, &cfg, 3_000));
+        // Interleaved `bit 3 = 0` packets with the same counter during the post-close
+        // broadcast tail MUST NOT bounce the island open again.
+        for (t, b8) in [
+            (2_200, 0x05),
+            (2_500, 0x0D),
+            (2_800, 0x05),
+            (3_300, 0x0D),
+            (5_000, 0x05),
+        ] {
+            assert!(
+                !tr.apply_ble(sample_ble(80, 90, 70, b8), -68, &paired, &cfg, t),
+                "post-close interleaved packet b8={b8:#04x} at t={t} must not re-pop"
+            );
+            assert!(!tr.snapshot.lid_open);
+            assert_eq!(tr.snapshot.popup_seq, 1);
+        }
+
+        // Re-opening the lid after close settles (counter advances 5 -> 6) triggers once cleanly.
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x06), -68, &paired, &cfg, 6_000));
         assert!(tr.snapshot.lid_open);
         assert_eq!(tr.snapshot.popup_seq, 2);
     }
