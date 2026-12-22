@@ -32,6 +32,8 @@ use crate::bluetooth::{
 
 const BLE_STALE_MS: u64 = 12_000;
 const DISCONNECT_BLE_SUPPRESS_MS: u64 = 15_000;
+const DISMISS_RETRIGGER_COOLDOWN_MS: u64 = 2_000;
+const LONG_BLE_ABSENCE_MS: u64 = 30_000;
 const BLE_RSSI_HYSTERESIS_DB: i32 = 12;
 
 /// Immediate synchronous response when requesting a headset connection.
@@ -58,9 +60,11 @@ struct AirPodsTracker {
     snapshot: AirPodsSnapshot,
     classic_address: Option<u64>,
     last_ble_ms: u64,
-    last_lid_count: Option<u8>,
-    ignored_lid_count: Option<u8>,
-    ignore_until_gap: bool,
+    last_lid_counter: Option<u8>,
+    dismissed_lid_counter: Option<u8>,
+    dismissed_at_ms: u64,
+    lid_session_dismissed: bool,
+    saw_lid_closed: bool,
     suppress_ble_while_disconnected: bool,
     suppress_ble_until_ms: u64,
     popup_seq: u64,
@@ -79,14 +83,27 @@ impl AirPodsTracker {
         self.snapshot.overall_battery = AirPodsPodState::default();
     }
 
+    fn mark_lid_dismissed(&mut self, now_ms: u64) -> bool {
+        let was = self.snapshot.lid_open
+            || self.snapshot.popup_until_ms != 0
+            || self.snapshot.needs_manual_connect;
+        self.snapshot.lid_open = false;
+        self.snapshot.popup_until_ms = 0;
+        self.snapshot.needs_manual_connect = false;
+        self.lid_session_dismissed = true;
+        self.dismissed_lid_counter = self.last_lid_counter;
+        self.dismissed_at_ms = now_ms;
+        self.saw_lid_closed = false;
+        was
+    }
+
     fn mark_disconnected(&mut self, now_ms: u64) {
         self.snapshot.connected = false;
         self.snapshot.connecting = false;
         self.snapshot.is_default_audio = false;
         self.snapshot.audio_endpoint_id = None;
         self.clear_telemetry();
-        self.ignore_until_gap = true;
-        self.ignored_lid_count = self.last_lid_count;
+        self.mark_lid_dismissed(now_ms);
         self.suppress_ble_while_disconnected = true;
         self.suppress_ble_until_ms = now_ms.saturating_add(DISCONNECT_BLE_SUPPRESS_MS);
         self.snapshot.updated_at_ms = now_ms;
@@ -132,13 +149,18 @@ impl AirPodsTracker {
             return false;
         }
 
-        let lid_count_changed = self
-            .last_lid_count
-            .is_some_and(|prev_c| prev_c != pkt.lid_open_count);
-        let gap_since_last =
-            self.last_ble_ms == 0 || now_ms.saturating_sub(self.last_ble_ms) > 8_000;
+        let lid_closed = pkt.is_lid_closed();
+        let lid_counter = pkt.lid_counter();
+        let prev_lid_counter = self.last_lid_counter;
+        let lid_counter_changed = prev_lid_counter.is_some_and(|prev_c| prev_c != lid_counter);
+        let elapsed_since_last = if self.last_ble_ms == 0 {
+            u64::MAX
+        } else {
+            now_ms.saturating_sub(self.last_ble_ms)
+        };
+        let gap_since_last = elapsed_since_last > 8_000;
         let fresh_lid_flip =
-            lid_count_changed && Some(pkt.lid_open_count) != self.ignored_lid_count;
+            !lid_closed && lid_counter_changed && Some(lid_counter) != self.dismissed_lid_counter;
 
         if !self.snapshot.connected && self.suppress_ble_while_disconnected {
             let timed_out = now_ms >= self.suppress_ble_until_ms && gap_since_last;
@@ -146,7 +168,10 @@ impl AirPodsTracker {
                 // Keep last_ble_ms fresh so continuous stale beacons from a just-disconnected
                 // headset never reopen ble_visible or repopulate battery values.
                 self.last_ble_ms = now_ms;
-                self.last_lid_count = Some(pkt.lid_open_count);
+                self.last_lid_counter = Some(lid_counter);
+                if lid_closed {
+                    self.saw_lid_closed = true;
+                }
                 return false;
             }
             self.suppress_ble_while_disconnected = false;
@@ -166,7 +191,7 @@ impl AirPodsTracker {
         let was_visible = self.snapshot.ble_visible;
 
         self.last_ble_ms = now_ms;
-        self.last_lid_count = Some(pkt.lid_open_count);
+        self.last_lid_counter = Some(lid_counter);
 
         self.snapshot.model = pkt.model;
         self.snapshot.ble_visible = true;
@@ -193,17 +218,40 @@ impl AirPodsTracker {
         self.snapshot.right = merge_pod(self.snapshot.right, pkt.right);
         self.snapshot.case = merge_pod(self.snapshot.case, pkt.case);
 
-        if gap_since_last
-            || (lid_count_changed && Some(pkt.lid_open_count) != self.ignored_lid_count)
-        {
-            self.ignore_until_gap = false;
-        }
-
         let has_case_activity = pkt.case.battery.is_some()
             && (pkt.left.charging || pkt.right.charging || !self.snapshot.connected);
-        let just_flipped_lid = !self.ignore_until_gap
-            && ((!was_visible && gap_since_last && has_case_activity)
-                || (lid_count_changed && has_case_activity));
+        let lid_actively_open = !lid_closed && has_case_activity;
+
+        // Track explicit lid-close packets (`bit 3 = 1`) while a session is dismissed so
+        // only a real close -> reopen transition (or a genuine +1 lid-counter increment)
+        // can re-arm the popup. A BLE reception gap, upper-nibble status jitter, or an
+        // interleaved earbud packet with `case = None` must never re-expand the island.
+        let mut reopened_after_dismiss = false;
+        if lid_closed {
+            if self.lid_session_dismissed {
+                self.saw_lid_closed = true;
+            }
+        } else if has_case_activity && self.lid_session_dismissed {
+            let cooldown_elapsed =
+                now_ms.saturating_sub(self.dismissed_at_ms) >= DISMISS_RETRIGGER_COOLDOWN_MS;
+            let stepped_counter = self.dismissed_lid_counter.is_some_and(|dismissed_c| {
+                prev_lid_counter == Some(dismissed_c) && lid_counter == ((dismissed_c + 1) & 0x07)
+            });
+            let long_absence_new_counter = elapsed_since_last >= LONG_BLE_ABSENCE_MS
+                && Some(lid_counter) != self.dismissed_lid_counter;
+            if cooldown_elapsed
+                && (self.saw_lid_closed || stepped_counter || long_absence_new_counter)
+            {
+                self.lid_session_dismissed = false;
+                self.saw_lid_closed = false;
+                self.dismissed_lid_counter = None;
+                reopened_after_dismiss = true;
+            }
+        }
+
+        let just_flipped_lid = !self.lid_session_dismissed
+            && lid_actively_open
+            && (reopened_after_dismiss || (!was_visible && gap_since_last) || lid_counter_changed);
         if just_flipped_lid {
             self.snapshot.lid_open = true;
             self.snapshot.needs_manual_connect = !self.snapshot.connected;
@@ -275,8 +323,10 @@ impl AirPodsTracker {
             self.snapshot.audio_endpoint_id = None;
             self.snapshot.is_default_audio = false;
             self.clear_telemetry();
-            self.ignore_until_gap = false;
-            self.ignored_lid_count = None;
+            self.lid_session_dismissed = false;
+            self.dismissed_lid_counter = None;
+            self.dismissed_at_ms = 0;
+            self.saw_lid_closed = false;
             self.suppress_ble_while_disconnected = false;
             self.suppress_ble_until_ms = 0;
             if prev.paired || prev.connected || prev.ble_visible {
@@ -342,8 +392,9 @@ impl AirPodsTracker {
             self.clear_telemetry();
         }
         if self.snapshot.popup_until_ms != 0 && now_ms >= self.snapshot.popup_until_ms {
-            self.snapshot.lid_open = false;
-            self.snapshot.needs_manual_connect = false;
+            // Once the popup's hold window expires naturally, keep the current
+            // open-lid session suppressed until the lid actually closes and reopens.
+            self.mark_lid_dismissed(now_ms);
         }
 
         effects.snapshot_changed = self.snapshot != prev;
@@ -550,8 +601,10 @@ impl AirPodsModule {
             tr.snapshot.connecting = true;
             tr.snapshot.lid_open = true;
             tr.snapshot.popup_until_ms = now_ms.saturating_add(15_000);
-            tr.ignore_until_gap = true;
-            tr.ignored_lid_count = tr.last_lid_count;
+            tr.lid_session_dismissed = true;
+            tr.dismissed_lid_counter = tr.last_lid_counter;
+            tr.dismissed_at_ms = now_ms;
+            tr.saw_lid_closed = false;
         }
         self.shared.publish_if_changed(true);
 
@@ -692,14 +745,10 @@ impl AirPodsModule {
 
     /// Ignore / dismiss transient lid-open banner until the case closes and re-opens.
     pub fn dismiss_popup(&self) {
+        let now_ms = beautify_core::now_millis().max(0) as u64;
         let changed = {
             let mut tr = self.shared.tracker.lock();
-            let was = tr.snapshot.lid_open || tr.snapshot.popup_until_ms != 0;
-            tr.snapshot.lid_open = false;
-            tr.snapshot.popup_until_ms = 0;
-            tr.ignore_until_gap = true;
-            tr.ignored_lid_count = tr.last_lid_count;
-            was
+            tr.mark_lid_dismissed(now_ms)
         };
         self.shared.publish_if_changed(changed);
     }
@@ -902,25 +951,85 @@ mod tests {
     }
 
     #[test]
-    fn tracker_suppresses_ignored_lid_until_gap_or_next_flip() {
+    fn tracker_suppresses_ignored_lid_until_close_or_next_flip() {
         let cfg = Config::default();
         let paired = paired_pro2();
         let mut tr = AirPodsTracker::default();
         assert!(tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &paired, &cfg, 1_000));
         assert!(tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
 
-        tr.snapshot.lid_open = false;
-        tr.snapshot.popup_until_ms = 0;
-        tr.ignore_until_gap = true;
-        tr.ignored_lid_count = tr.last_lid_count;
+        assert!(tr.mark_lid_dismissed(1_500));
 
         // Same open session does not re-pop.
         assert!(!tr.apply_ble(sample_ble(80, 90, 70, 5), -68, &paired, &cfg, 2_000));
         assert!(!tr.snapshot.lid_open);
 
-        // Next lid flip increments lid counter -> opens again.
-        assert!(tr.apply_ble(sample_ble(80, 90, 70, 6), -68, &paired, &cfg, 3_000));
+        // Upper-nibble firmware/status bit changes (0x05 -> 0x15 -> 0x25) while
+        // the low 3-bit lid counter stays 5 must NOT re-trigger popup.
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 0x15), -68, &paired, &cfg, 3_000));
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 0x25), -68, &paired, &cfg, 4_000));
+        assert!(!tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Interleaved earbud packet with `case = None` while the lid stays open must
+        // not falsely mark the lid closed or re-trigger the popup on the next case packet.
+        let mut no_case = sample_ble(80, 90, 70, 0x15);
+        no_case.case = AirPodsPodState::default();
+        assert!(tr.apply_ble(no_case, -68, &paired, &cfg, 4_500));
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x05), -68, &paired, &cfg, 5_000));
+        assert!(!tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Even after BLE reception drops past BLE_STALE_MS (12s) and ble_visible clears,
+        // resuming with the exact same open-lid counter must NOT re-expand the island.
+        tr.apply_classic_and_audio(&paired, (None, false), None, None, &cfg, 18_000);
+        assert!(!tr.snapshot.ble_visible);
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x15), -68, &paired, &cfg, 20_000));
+        assert!(tr.snapshot.ble_visible);
+        assert!(
+            !tr.snapshot.lid_open,
+            "same open lid after BLE gap must stay dismissed"
+        );
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Closing the lid (bit 3 = 0x08 set -> 0x0D) must NOT re-open the popup,
+        // and must arm the next real lid open.
+        assert!(!tr.apply_ble(sample_ble(80, 90, 70, 0x0D), -68, &paired, &cfg, 22_000));
+        assert!(!tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Re-opening the lid (bit 3 clear, counter incremented 5 -> 6) pops cleanly!
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x06), -68, &paired, &cfg, 24_000));
         assert!(tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 2);
+    }
+
+    #[test]
+    fn tracker_keeps_expired_open_lid_dismissed_across_ble_gaps() {
+        let cfg = Config::default();
+        let paired = paired_pro2();
+        let mut tr = AirPodsTracker::default();
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 2), -68, &paired, &cfg, 1_000));
+        assert!(tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Popup hold window (default 8s) expires naturally while lid stays open.
+        tr.apply_classic_and_audio(&paired, (None, false), None, None, &cfg, 10_000);
+        assert!(!tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_until_ms, 0);
+
+        // Later BLE timeout + resume with same open lid counter must not re-expand.
+        tr.apply_classic_and_audio(&paired, (None, false), None, None, &cfg, 25_000);
+        assert!(!tr.snapshot.ble_visible);
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 2), -68, &paired, &cfg, 28_000));
+        assert!(!tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Incrementing lid counter (2 -> 3) after cooldown triggers a fresh popup.
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 3), -68, &paired, &cfg, 30_000));
+        assert!(tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 2);
     }
 
     #[test]

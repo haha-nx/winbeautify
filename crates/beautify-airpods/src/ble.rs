@@ -27,6 +27,19 @@ pub struct BleContinuityPacket {
     pub rssi: i16,
 }
 
+impl BleContinuityPacket {
+    /// Apple Continuity `0x07` byte 8 bit 3 (`0x08`): `0` = lid open, `1` = lid closed.
+    pub const fn is_lid_closed(&self) -> bool {
+        (self.lid_open_count & 0x08) != 0
+    }
+
+    /// Low 3-bit rolling lid-open counter (`msg[8] & 0x07`), independent of
+    /// upper status/firmware nibble bits and the bit-3 lid-closed flag.
+    pub const fn lid_counter(&self) -> u8 {
+        self.lid_open_count & 0x07
+    }
+}
+
 /// Map Apple Continuity big-endian 2-byte model code (`[msg[3], msg[4]]`) to [`AirPodsModel`].
 pub const fn model_from_continuity_id(id: u16) -> Option<AirPodsModel> {
     match id {
@@ -229,7 +242,15 @@ mod tests {
         assert_eq!(decoded.case.battery, Some(100));
         assert!(decoded.case.charging);
         assert_eq!(decoded.lid_open_count, 0x42);
+        assert!(!decoded.is_lid_closed());
+        assert_eq!(decoded.lid_counter(), 2);
         assert_eq!(decoded.rssi, -58);
+
+        // Bit 3 (`0x08`) marks lid closed while preserving the low 3-bit counter.
+        let closed_pkt = sample_packet(0x14, 0x20, 0x25, 0x98, 0x5A, 0x4A);
+        let closed = decode_apple_manufacturer_data(&closed_pkt, -58).expect("valid closed packet");
+        assert!(closed.is_lid_closed());
+        assert_eq!(closed.lid_counter(), 2);
     }
 
     #[test]

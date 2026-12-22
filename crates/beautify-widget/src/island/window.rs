@@ -88,6 +88,15 @@ fn should_auto_expand_headset_popup(needs_manual_connect: bool) -> bool {
     needs_manual_connect
 }
 
+fn should_dispatch_airpods_dismiss_on_collapse(
+    connecting: bool,
+    has_airpods_card: bool,
+    lid_open: bool,
+    popup_until_ms: u64,
+) -> bool {
+    !connecting && (has_airpods_card || lid_open || popup_until_ms != 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_auto_collapse_on_airpods_end(
     has_airpods: bool,
@@ -428,7 +437,12 @@ impl IslandPump {
             if st.airpods_expand_seq > st.airpods_dismiss_seq {
                 st.airpods_dismiss_seq = st.airpods_expand_seq;
                 dispatch_dismiss = true;
-            } else if st.has_airpods_card_at(now_ms) {
+            } else if should_dispatch_airpods_dismiss_on_collapse(
+                st.airpods.connecting,
+                st.has_airpods_card_at(now_ms),
+                st.airpods.lid_open,
+                st.airpods.popup_until_ms,
+            ) {
                 dispatch_dismiss = true;
             }
         }
@@ -841,7 +855,7 @@ impl IslandPump {
             }
             self.set_noactivate(true);
             self.sync_outside_hook();
-            if state.airpods.lid_open {
+            if state.airpods.lid_open || state.airpods.popup_until_ms != 0 {
                 self.shared.dispatch(WidgetAction::DismissAirPodsPopup);
             }
         }
@@ -2205,6 +2219,26 @@ mod tests {
     fn should_auto_expand_headset_popup_only_when_manual_connect_needed() {
         assert!(should_auto_expand_headset_popup(true));
         assert!(!should_auto_expand_headset_popup(false));
+    }
+
+    #[test]
+    fn collapse_dispatches_airpods_dismiss_even_right_at_popup_deadline() {
+        assert!(should_dispatch_airpods_dismiss_on_collapse(
+            false, true, true, 10_000
+        ));
+        // Even if popup_until_ms just elapsed (has_airpods_card == false), lid_open still dismisses.
+        assert!(should_dispatch_airpods_dismiss_on_collapse(
+            false, false, true, 10_000
+        ));
+        assert!(should_dispatch_airpods_dismiss_on_collapse(
+            false, false, false, 10_000
+        ));
+        assert!(!should_dispatch_airpods_dismiss_on_collapse(
+            true, true, true, 10_000
+        ));
+        assert!(!should_dispatch_airpods_dismiss_on_collapse(
+            false, false, false, 0
+        ));
     }
 
     #[test]
