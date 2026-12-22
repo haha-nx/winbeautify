@@ -1,0 +1,48 @@
+name: 功能建议
+description: 提出新功能、体验改进或新设备/播放器适配需求
+title: "[Feat] "
+labels:
+  - enhancement
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: 相关模块
+      options:
+        - 任务栏美化
+        - 小组件栏
+        - 灵动岛（音乐 / Agent / 通知）
+        - 媒体与歌词
+        - 蓝牙耳机 / AirPods
+        - 剪贴板历史
+        - 任务清单
+        - 截图与贴图
+        - 音频切换
+        - 设置中心
+        - 安装与自更新
+        - 新模块 / 整体体验
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题 / 使用场景
+      description: 先说说你在什么场景下遇到了什么不便，比直接给方案更容易理解需求
+      placeholder: 例如：……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的做法或效果
+      description: 可以写你希望的交互方式、配置开关或显示效果
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明 / 参考（选填）
+      description: 例如其他工具的类似实现、接口文档、示意图或截图

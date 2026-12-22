@@ -1,0 +1,43 @@
+name: 使用咨询
+description: 不确定是否算 Bug，想咨询配置方式、兼容性或使用技巧
+title: "[Q] "
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: 提问前建议先看一遍 [README](https://github.com/haha-nx/winbeautify#readme)，常见快捷键、歌词目录和更新说明都在里面。
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 相关模块
+      options:
+        - 任务栏美化
+        - 小组件栏
+        - 灵动岛（音乐 / Agent / 通知）
+        - 媒体与歌词
+        - 蓝牙耳机 / AirPods
+        - 剪贴板历史
+        - 任务清单
+        - 截图与贴图
+        - 音频切换
+        - 设置中心
+        - 安装与自更新
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: WinBeautify 与 Windows 版本
+      placeholder: 例如：v0.3.5 / Win11 24H2
+
+  - type: textarea
+    id: question
+    attributes:
+      label: 你的问题
+      description: 描述想实现的效果或卡在哪一步，必要时可以贴截图
+    validations:
+      required: true

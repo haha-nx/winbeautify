@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明（README）
+    url: https://github.com/haha-nx/winbeautify#readme
+    about: 提问前可先查阅功能说明、快捷键与安装步骤
+  - name: 下载最新版本（Releases）
+    url: https://github.com/haha-nx/winbeautify/releases
+    about: 确认当前遇到的问题是否已在新版本中修复
+  - name: 更新日志（CHANGELOG）
+    url: https://github.com/haha-nx/winbeautify/blob/main/CHANGELOG.md
+    about: 查看各版本新增功能与已修复问题

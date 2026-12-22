@@ -1,0 +1,101 @@
+name: 问题反馈（Bug）
+description: 反馈闪退、显示异常、交互失效或与预期不符的问题
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先确认是否是最新版本，并简单搜索是否已有相同 Issue。
+        **请勿在 Issue 或日志中粘贴密码、Token、个人剪贴板内容等隐私信息。**
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 所属模块
+      options:
+        - 任务栏美化
+        - 小组件栏
+        - 灵动岛（音乐 / Agent / 通知）
+        - 媒体与歌词
+        - 蓝牙耳机 / AirPods
+        - 剪贴板历史
+        - 任务清单
+        - 截图与贴图
+        - 音频切换
+        - 设置中心
+        - 安装与自更新
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: WinBeautify 版本
+      description: 可在设置中心「关于」页查看
+      placeholder: 例如：v0.3.5
+    validations:
+      required: true
+
+  - type: input
+    id: os_info
+    attributes:
+      label: Windows 版本与屏幕情况
+      description: 涉及显示、任务栏或灵动岛问题时，请尽量注明单屏/多屏与缩放比例
+      placeholder: 例如：Win11 24H2 (26100) / 双屏 150% + 100%
+    validations:
+      required: true
+
+  - type: input
+    id: related_env
+    attributes:
+      label: 关联软件或设备（选填）
+      description: 例如播放器（QQ 音乐 / 网易云 / 酷狗）、AI Agent 工具（dsh / Claude Code / Codex / Antigravity）或耳机型号
+      placeholder: 例如：AirPods Pro 2 / 网易云音乐
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简要说明出现了什么问题，以及你预期它应该是什么表现
+      placeholder: |
+        实际表现：……
+        预期表现：……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出能稳定触发问题的操作；如果只是偶发也请说明
+      placeholder: |
+        1. 开启 ……
+        2. 执行 ……
+        3. 出现 ……
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图（选填，强烈建议）
+      description: |
+        可直接拖入截图或录屏。相关日志位于 `%LOCALAPPDATA%\WinBeautify\logs\`（可在设置页「关于 → 打开日志目录」直达）：
+        - 常规问题：`winbeautify.log`
+        - 闪退崩溃：`panic.log`
+        - 更新失败：`update-helper.log`
+        请仅截取报错附近的片段，并自行检查是否包含隐私信息。
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认在最新 Release 版本上仍能遇到此问题（或已说明使用的是旧版本原因）
+          required: true
+        - label: 我已搜索过已有 Issue，尽量避免重复提交
+          required: true
