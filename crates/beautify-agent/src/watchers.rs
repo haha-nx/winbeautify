@@ -1262,9 +1262,14 @@ fn clean_project_folder(encoded: &str) -> String {
 }
 
 /// Locate a visible top-level window matching `source` and return `(hwnd, pid)`.
+///
+/// Native executable matches (priority 2) always beat title-only matches
+/// (priority 1) so a terminal/editor or unrelated app further back in Z-order
+/// never loses to a mismatched window, and browsers cannot hijack non-web agents.
 pub fn find_window_for_source(source: AgentSource) -> (isize, u32) {
     struct Search {
         source: AgentSource,
+        best_priority: u8,
         found_hwnd: isize,
         found_pid: u32,
     }
@@ -1285,16 +1290,21 @@ pub fn find_window_for_source(source: AgentSource) -> (isize, u32) {
         if title.is_empty() {
             return BOOL(1);
         }
-        if matches_agent_window(search.source, &exe_name, &title) {
+        let prio = agent_window_match_priority(search.source, &exe_name, &title);
+        if prio > search.best_priority {
+            search.best_priority = prio;
             search.found_hwnd = hwnd.0 as isize;
             search.found_pid = pid;
-            return BOOL(0);
+            if prio >= 2 {
+                return BOOL(0);
+            }
         }
         BOOL(1)
     }
 
     let mut state = Search {
         source,
+        best_priority: 0,
         found_hwnd: 0,
         found_pid: 0,
     };
@@ -1368,25 +1378,96 @@ fn window_title_hint(hwnd_raw: isize) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn matches_agent_window(source: AgentSource, exe_stem: &str, title: &str) -> bool {
+fn is_browser_exe(exe_stem: &str) -> bool {
+    matches!(
+        exe_stem,
+        "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "operagx"
+            | "vivaldi"
+            | "arc"
+            | "chromium"
+            | "qqbrowser"
+            | "360chrome"
+            | "360chromex"
+            | "360se"
+            | "sogouexplorer"
+            | "centbrowser"
+            | "quark"
+            | "ucbrowser"
+            | "waterfox"
+            | "librewolf"
+            | "floorp"
+            | "zen"
+    )
+}
+
+fn contains_ascii_word(lower_text: &str, word: &str) -> bool {
+    lower_text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == word)
+}
+
+fn exe_matches_dsh(exe_stem: &str) -> bool {
+    exe_stem.contains("deepseek")
+        || exe_stem == "dsh"
+        || exe_stem.starts_with("dsh-")
+        || exe_stem.starts_with("dsh_")
+}
+
+/// Rank how strongly a window belongs to `source`:
+/// - `2`: native executable match
+/// - `1`: non-browser title fallback (or browser tab for `ChatGpt`)
+/// - `0`: not a match
+fn agent_window_match_priority(source: AgentSource, exe_stem: &str, title: &str) -> u8 {
     let lower_title = title.to_ascii_lowercase();
     match source {
-        AgentSource::Antigravity => exe_stem.contains("antigravity"),
+        AgentSource::Antigravity => u8::from(exe_stem.contains("antigravity")) * 2,
         AgentSource::Dsh => {
-            exe_stem.contains("deepseek")
-                || exe_stem.contains("dsh")
-                || lower_title.contains("deepseek")
-                || lower_title.contains("dsh")
+            if exe_matches_dsh(exe_stem) {
+                2
+            } else if !is_browser_exe(exe_stem)
+                && (lower_title.contains("deepseek") || contains_ascii_word(&lower_title, "dsh"))
+            {
+                1
+            } else {
+                0
+            }
         }
         AgentSource::ChatGpt => {
-            exe_stem.contains("chatgpt")
-                || ((exe_stem == "chrome" || exe_stem == "msedge")
-                    && lower_title.contains("chatgpt"))
+            if exe_stem.contains("chatgpt") {
+                2
+            } else if (exe_stem == "chrome" || exe_stem == "msedge")
+                && lower_title.contains("chatgpt")
+            {
+                1
+            } else {
+                0
+            }
         }
-        AgentSource::Codex => exe_stem.contains("codex") || lower_title.contains("codex"),
-        AgentSource::Claude => exe_stem.contains("claude") || lower_title.contains("claude"),
-        AgentSource::Cursor => exe_stem.contains("cursor"),
-        AgentSource::Custom => false,
+        AgentSource::Codex => {
+            if exe_stem.contains("codex") {
+                2
+            } else if !is_browser_exe(exe_stem) && contains_ascii_word(&lower_title, "codex") {
+                1
+            } else {
+                0
+            }
+        }
+        AgentSource::Claude => {
+            if exe_stem.contains("claude") {
+                2
+            } else if !is_browser_exe(exe_stem) && contains_ascii_word(&lower_title, "claude") {
+                1
+            } else {
+                0
+            }
+        }
+        AgentSource::Cursor => u8::from(exe_stem.contains("cursor")) * 2,
+        AgentSource::Custom => 0,
     }
 }
 
@@ -1559,5 +1640,41 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_tabs_never_hijack_dsh_codex_or_claude_windows() {
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Dsh, "chrome", "DeepSeek - Google Chrome"),
+            0
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Dsh, "msedge", "dsh docs - Microsoft Edge"),
+            0
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Dsh, "deepseek harness", "DeepSeek Harness"),
+            2
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Dsh, "windowsterminal", "dsh — winbeautify"),
+            1
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Dsh, "windowsterminal", "dashboard"),
+            0
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Codex, "chrome", "OpenAI Codex - Chrome"),
+            0
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::Claude, "chrome", "Claude - Google Chrome"),
+            0
+        );
+        assert_eq!(
+            agent_window_match_priority(AgentSource::ChatGpt, "chrome", "ChatGPT - Google Chrome"),
+            1
+        );
     }
 }

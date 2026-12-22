@@ -146,40 +146,72 @@ pub fn auto_order(track: &Track<'_>) -> [Provider; 4] {
 
 /// Look up `track` in player-aware automatic provider order.
 pub fn fetch_auto(track: &Track<'_>) -> Option<Lyrics> {
-    for provider in auto_order(track) {
-        if let Some(lyrics) = fetch_one(provider, track) {
-            tracing::debug!(
-                provider = provider.id(),
-                source_app = track.source_app,
-                "lyrics found via auto order"
-            );
-            return Some(lyrics);
-        }
-    }
-    None
+    fetch_in_order(&auto_order(track), track)
 }
 
 /// Look up `track`, trying `primary` and then its fallbacks.
 ///
-/// Returns the first usable lyric found, tagged with its source.
+/// Short-circuits on the first high-confidence hit; if a provider only returns
+/// a lower-confidence match, continues checking fallbacks and returns the
+/// highest-scoring usable lyric.
 pub fn fetch(primary: Provider, track: &Track<'_>) -> Option<Lyrics> {
-    if let Some(lyrics) = fetch_one(primary, track) {
-        return Some(lyrics);
+    let mut order = Vec::with_capacity(Provider::ALL.len());
+    order.push(primary);
+    order.extend_from_slice(primary.fallbacks());
+    fetch_in_order(&order, track)
+}
+
+fn high_confidence_score(track: &Track<'_>) -> i32 {
+    if track.artist.trim().is_empty() {
+        if track.duration_ms > 0 {
+            60
+        } else {
+            45
+        }
+    } else if track.duration_ms > 0 {
+        90
+    } else {
+        75
     }
-    for fallback in primary.fallbacks() {
-        if let Some(lyrics) = fetch_one(*fallback, track) {
-            tracing::debug!(
-                provider = fallback.id(),
-                "lyrics found via fallback provider"
-            );
-            return Some(lyrics);
+}
+
+fn fetch_in_order(order: &[Provider], track: &Track<'_>) -> Option<Lyrics> {
+    let threshold = high_confidence_score(track);
+    let mut best: Option<(i32, Lyrics)> = None;
+    for &provider in order {
+        if let Some((score, lyrics)) = fetch_one_scored(provider, track) {
+            if score >= threshold {
+                tracing::debug!(
+                    provider = provider.id(),
+                    score,
+                    source_app = track.source_app,
+                    "lyrics found with high confidence"
+                );
+                return Some(lyrics);
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                tracing::debug!(
+                    provider = provider.id(),
+                    score,
+                    threshold,
+                    "kept tentative lyrics match; checking fallback providers"
+                );
+                best = Some((score, lyrics));
+            }
         }
     }
-    None
+    best.map(|(_, lyrics)| lyrics)
 }
 
 /// Look up `track` on one provider, with no fallback.
 pub fn fetch_one(provider: Provider, track: &Track<'_>) -> Option<Lyrics> {
+    fetch_one_scored(provider, track).map(|(_, lyrics)| lyrics)
+}
+
+fn fetch_one_scored(provider: Provider, track: &Track<'_>) -> Option<(i32, Lyrics)> {
     let result = match provider {
         Provider::Netease => netease(track),
         Provider::Qq => qq(track),
@@ -187,10 +219,9 @@ pub fn fetch_one(provider: Provider, track: &Track<'_>) -> Option<Lyrics> {
         Provider::Lrclib => lrclib(track),
     };
     match result {
-        Some(lyrics) if !lyrics.is_empty() => {
-            let mut lyrics = lyrics;
+        Some((score, mut lyrics)) if !lyrics.is_empty() => {
             lyrics.source = provider.id().to_string();
-            Some(lyrics)
+            Some((score, lyrics))
         }
         _ => None,
     }
@@ -293,6 +324,11 @@ fn clean_title(title: &str) -> String {
             if has_cjk || has_word {
                 out = head.to_string();
             }
+        }
+    }
+    for marker in [" feat.", " Feat.", " FEAT.", " ft.", " Ft.", " FT."] {
+        if let Some((head, _)) = out.split_once(marker) {
+            out = head.to_string();
         }
     }
     let cleaned = out.trim().trim_matches(['-', '–', '—', '－']).trim();
@@ -1052,11 +1088,12 @@ fn normalize_key(s: &str) -> String {
 }
 
 /// Version/arrangement markers that distinguish covers, live cuts,
-/// instrumentals and remixes from studio originals.
+/// instrumentals, remixes and alternate language/vocal versions from studio originals.
 const FLAG_COVER: u8 = 1 << 0;
 const FLAG_LIVE: u8 = 1 << 1;
 const FLAG_INSTRUMENTAL: u8 = 1 << 2;
 const FLAG_REMIX: u8 = 1 << 3;
+const FLAG_VARIANT: u8 = 1 << 4;
 
 fn detect_version_flags(title: &str, album: &str) -> u8 {
     let combined = format!("{title} {album}");
@@ -1078,6 +1115,7 @@ fn detect_version_flags(title: &str, album: &str) -> u8 {
 
     if has_ascii_word(&["cover"])
         || normalized.contains("翻唱")
+        || normalized.contains("翻自")
         || normalized.contains("原唱")
         || normalized.contains("致敬")
     {
@@ -1092,33 +1130,89 @@ fn detect_version_flags(title: &str, album: &str) -> u8 {
     {
         flags |= FLAG_LIVE;
     }
-    if has_ascii_word(&["instrumental", "karaoke", "inst"])
+    if has_ascii_word(&["instrumental", "karaoke", "inst", "bgm"])
         || normalized.contains("off vocal")
         || normalized.contains("伴奏")
         || normalized.contains("纯音乐")
         || normalized.contains("钢琴版")
         || normalized.contains("吉他版")
+        || normalized.contains("管弦乐")
+        || normalized.contains("交响")
         || normalized.contains("八音盒")
         || normalized.contains("消音")
         || normalized.contains("卡拉ok")
+        || normalized.contains("铃声")
+        || normalized.contains("片段")
     {
         flags |= FLAG_INSTRUMENTAL;
     }
-    if has_ascii_word(&["dj", "remix", "mashup"])
+    if has_ascii_word(&["dj", "remix", "mashup", "nightcore"])
         || normalized.contains("sped up")
         || normalized.contains("slowed")
+        || normalized.contains("0.8x")
+        || normalized.contains("0.85x")
+        || normalized.contains("0.9x")
+        || normalized.contains("1.2x")
+        || normalized.contains("1.25x")
         || normalized.contains("电音")
         || normalized.contains("慢摇")
         || normalized.contains("加速版")
         || normalized.contains("降调")
+        || normalized.contains("升调")
+        || normalized.contains("变速")
+        || normalized.contains("降速")
+        || normalized.contains("加速")
+        || normalized.contains("慢速")
     {
         flags |= FLAG_REMIX;
+    }
+    if has_ascii_word(&["acoustic", "demo"])
+        || normalized.contains("粤语版")
+        || normalized.contains("粤语")
+        || normalized.contains("国语版")
+        || normalized.contains("英文版")
+        || normalized.contains("日文版")
+        || normalized.contains("女声版")
+        || normalized.contains("男声版")
+        || normalized.contains("合唱版")
+        || normalized.contains("对唱版")
+        || normalized.contains("独唱版")
+        || normalized.contains("室内乐版")
+        || normalized.contains("弦乐版")
+        || normalized.contains("民谣版")
+        || normalized.contains("抒情版")
+        || normalized.contains("摇滚版")
+        || normalized.contains("木吉他版")
+        || normalized.contains("原声版")
+        || normalized.contains("旧版")
+        || normalized.contains("新版")
+        || normalized.contains("重生版")
+        || normalized.contains("重制版")
+    {
+        flags |= FLAG_VARIANT;
     }
     flags
 }
 
-/// Safe fuzzy match between two normalized strings, guarding against single-char
-/// or tiny substrings accidentally matching unrelated longer names.
+fn has_ascii_alpha(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// True only when one side uses CJK and the other uses Latin-only script
+/// (e.g. `"Jay Chou"` vs `"周杰伦"`), preventing same-script unrelated artists
+/// from invoking the cross-language alias fallback.
+fn is_cross_script_artist_pair(track_artist: &str, cand_artists: &[String]) -> bool {
+    let track_cjk = contains_cjk(track_artist);
+    let track_latin_only = !track_cjk && has_ascii_alpha(track_artist);
+    cand_artists.iter().any(|cand| {
+        let cand_cjk = contains_cjk(cand);
+        let cand_latin_only = !cand_cjk && has_ascii_alpha(cand);
+        (track_cjk && cand_latin_only) || (track_latin_only && cand_cjk)
+    })
+}
+
+/// Safe fuzzy match between two normalized strings, guarding against short
+/// titles (e.g. `爱情` vs `爱情转移`, `兜圈` vs `兜圈圈`) colliding on substrings.
 fn safe_normalized_match(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -1133,28 +1227,100 @@ fn safe_normalized_match(a: &str, b: &str) -> bool {
     } else {
         (b, a, b_len, a_len)
     };
-    short_len >= 2 && short_len * 2 >= long_len && long.contains(short)
+    short_len >= 4 && short_len * 2 >= long_len && long.contains(short)
 }
 
-/// Match an artist name against a candidate artist (allows e.g. `周杰伦` matching
-/// `周杰伦 (Jay Chou)` without letting single letters match anything).
+/// Extract canonical normalized aliases for an artist string, handling:
+/// - Bracketed bilingual aliases: `周杰伦 (Jay Chou)` -> `周杰伦`, `jaychou`
+/// - Kana/reading annotations: `藤原聡 (ふじはら さとし)` -> `藤原聡`
+/// - Mixed Latin+CJK stage names: `Ella陈嘉桦`, `G.E.M.邓紫棋` -> `陈嘉桦`, `ella`
+///
+/// Deliberately does NOT treat arbitrary CJK substrings as aliases, so fan or
+/// cover accounts like `林宥嘉的小迷弟` never match `林宥嘉`.
+fn artist_aliases(raw: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let full = normalize_key(raw);
+    if !full.is_empty() {
+        aliases.push(full);
+    }
+
+    let mut outer = String::with_capacity(raw.len());
+    let mut inner = String::new();
+    let mut depth = 0usize;
+    for c in raw.chars() {
+        match c {
+            '(' | '[' | '（' | '【' | '〔' | '［' => {
+                if depth == 0 {
+                    inner.clear();
+                } else {
+                    inner.push(c);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '）' | '】' | '〕' | '］' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let norm_inner = normalize_key(&inner);
+                    if !norm_inner.is_empty() && !aliases.contains(&norm_inner) {
+                        aliases.push(norm_inner);
+                    }
+                    inner.clear();
+                } else {
+                    inner.push(c);
+                }
+            }
+            _ if depth == 0 => outer.push(c),
+            _ => inner.push(c),
+        }
+    }
+
+    let norm_outer = normalize_key(&outer);
+    if !norm_outer.is_empty() && !aliases.contains(&norm_outer) {
+        aliases.push(norm_outer.clone());
+    }
+
+    // Bilingual concatenated stage names like `Ella陈嘉桦` or `G.E.M.邓紫棋`:
+    // expose the CJK half (>=2 CJK chars) and Latin half (>=3 letters) as aliases.
+    if contains_cjk(&outer) && has_ascii_alpha(&outer) {
+        let cjk_only: String = norm_outer
+            .chars()
+            .filter(|&c| contains_cjk_char(c))
+            .collect();
+        if cjk_only.chars().count() >= 2 && !aliases.contains(&cjk_only) {
+            aliases.push(cjk_only);
+        }
+        let latin_only: String = norm_outer
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        if latin_only.len() >= 3 && !aliases.contains(&latin_only) {
+            aliases.push(latin_only);
+        }
+    }
+
+    aliases
+}
+
+fn contains_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
+/// Match an artist name against a candidate artist via normalized exact aliases.
 fn artist_names_match(a: &str, b: &str) -> bool {
-    let a = normalize_key(a);
-    let b = normalize_key(b);
-    if a.is_empty() || b.is_empty() {
+    let a_aliases = artist_aliases(a);
+    if a_aliases.is_empty() {
         return false;
     }
-    if a == b {
-        return true;
+    let b_aliases = artist_aliases(b);
+    if b_aliases.is_empty() {
+        return false;
     }
-    let a_len = a.chars().count();
-    let b_len = b.chars().count();
-    let (short, long, short_len) = if a_len <= b_len {
-        (&a, &b, a_len)
-    } else {
-        (&b, &a, b_len)
-    };
-    short_len >= 2 && long.contains(short.as_str())
+    a_aliases
+        .iter()
+        .any(|aa| b_aliases.iter().any(|ba| aa == ba))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1195,7 +1361,6 @@ fn score_candidate(cand: &CandidateMeta<'_>, track: &Track<'_>) -> Option<i32> {
         45
     } else if safe_normalized_match(&cand_clean, &track_clean)
         || safe_normalized_match(&cand_raw, &track_raw)
-        || (track_clean.chars().count() >= 2 && cand_clean.starts_with(&track_clean))
     {
         25
     } else {
@@ -1204,13 +1369,23 @@ fn score_candidate(cand: &CandidateMeta<'_>, track: &Track<'_>) -> Option<i32> {
 
     let mut score = title_score;
 
+    // Slight tie-breaker preferring undecorated studio titles over bracketed
+    // editions (e.g. `样子` over `样子 (合唱版)` / `样子 (电视剧主题曲)`) when
+    // the playing track itself carries no bracketed decoration.
+    if title_score == 45 && track_raw == track_clean && cand_raw != cand_clean {
+        score -= 4;
+    }
+
     // Version / arrangement agreement (strongly penalize unwanted covers, live
-    // versions, instrumentals and DJ remixes).
+    // versions, instrumentals, DJ remixes and alternate language/vocal versions).
     let track_flags = detect_version_flags(track.title, track.album);
     let cand_flags = detect_version_flags(cand.title, cand.album);
     let unwanted = cand_flags & !track_flags;
-    if unwanted != 0 {
+    if (unwanted & (FLAG_COVER | FLAG_LIVE | FLAG_INSTRUMENTAL | FLAG_REMIX)) != 0 {
         score -= 35;
+    }
+    if (unwanted & FLAG_VARIANT) != 0 {
+        score -= 25;
     }
     if (cand_flags & track_flags) != 0 {
         score += 10;
@@ -1267,13 +1442,45 @@ fn score_candidate(cand: &CandidateMeta<'_>, track: &Track<'_>) -> Option<i32> {
                     .any(|other| artist_names_match(other, name))
             })
             .count();
-        if matched > 0 && matched == wanted.len() {
-            score += 35;
-        } else if matched > 0 {
-            score += 28;
-        } else if album_matched && duration_delta.is_some_and(|d| d <= 2_500) {
+        let album_is_distinct_from_title = if !track.album.trim().is_empty() {
+            let ta = normalize_key(&clean_title(track.album));
+            !ta.is_empty()
+                && !safe_normalized_match(&ta, &track_clean)
+                && !safe_normalized_match(&ta, &track_raw)
+        } else {
+            false
+        };
+        if matched > 0 {
+            if matched == wanted.len() {
+                score += 35;
+            } else {
+                score += 28;
+            }
+            // Demote covers/duets that add unrequested artists alongside the
+            // target singer (e.g. `孙燕姿/杨紫` or `陈布灵/陳信延/林宥嘉`).
+            let extra_cand = cand
+                .artists
+                .iter()
+                .filter(|other| !wanted.iter().any(|w| artist_names_match(other, w)))
+                .count();
+            if extra_cand > 0 {
+                score -= ((extra_cand as i32) * 8).min(20);
+                if wanted.len() == 1
+                    && cand
+                        .artists
+                        .first()
+                        .is_some_and(|first| !artist_names_match(first, &wanted[0]))
+                {
+                    score -= 6;
+                }
+            }
+        } else if album_matched
+            && album_is_distinct_from_title
+            && is_cross_script_artist_pair(track.artist, cand.artists)
+            && duration_delta.is_some_and(|d| d <= 2_500)
+        {
             // Cross-language artist alias (e.g. "Jay Chou" vs "周杰伦") backed
-            // by an exact album and duration match.
+            // by an exact non-self-titled album and duration match.
             score -= 10;
         } else {
             score -= 45;
@@ -1347,6 +1554,10 @@ fn search_terms(track: &Track<'_>) -> Vec<String> {
     let mut terms = Vec::new();
     if !cleaned.is_empty() && !artist.is_empty() {
         terms.push(format!("{cleaned} {artist}"));
+        let parts = split_artists(artist);
+        if parts.len() >= 2 && parts[0] != artist {
+            terms.push(format!("{cleaned} {}", parts[0]));
+        }
     }
     if !raw.is_empty() && !artist.is_empty() && raw != cleaned {
         terms.push(format!("{raw} {artist}"));
@@ -1365,16 +1576,23 @@ fn search_terms(track: &Track<'_>) -> Vec<String> {
 // NetEase Cloud Music
 // ---------------------------------------------------------------------------
 
-fn netease(track: &Track<'_>) -> Option<Lyrics> {
+fn netease(track: &Track<'_>) -> Option<(i32, Lyrics)> {
+    let threshold = high_confidence_score(track);
+    let mut best: Option<(i32, Lyrics)> = None;
     for term in search_terms(track) {
-        if let Some(lyrics) = netease_search(&term, track) {
-            return Some(lyrics);
+        if let Some((score, lyrics)) = netease_search(&term, track) {
+            if score >= threshold {
+                return Some((score, lyrics));
+            }
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, lyrics));
+            }
         }
     }
-    None
+    best
 }
 
-fn netease_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
+fn netease_search(term: &str, track: &Track<'_>) -> Option<(i32, Lyrics)> {
     if term.trim().is_empty() {
         return None;
     }
@@ -1464,10 +1682,10 @@ fn netease_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
 
         // Stable sort descending so ties preserve NetEase's own ranking.
         ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, song_id) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+        for (score, song_id) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
             tried_ids.push(song_id);
             if let Some(lyrics) = netease_download(song_id) {
-                return Some(lyrics);
+                return Some((score, lyrics));
             }
         }
     }
@@ -1492,16 +1710,23 @@ fn netease_download(song_id: i64) -> Option<Lyrics> {
 // QQ Music
 // ---------------------------------------------------------------------------
 
-fn qq(track: &Track<'_>) -> Option<Lyrics> {
+fn qq(track: &Track<'_>) -> Option<(i32, Lyrics)> {
+    let threshold = high_confidence_score(track);
+    let mut best: Option<(i32, Lyrics)> = None;
     for term in search_terms(track) {
-        if let Some(lyrics) = qq_search(&term, track) {
-            return Some(lyrics);
+        if let Some((score, lyrics)) = qq_search(&term, track) {
+            if score >= threshold {
+                return Some((score, lyrics));
+            }
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, lyrics));
+            }
         }
     }
-    None
+    best
 }
 
-fn qq_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
+fn qq_search(term: &str, track: &Track<'_>) -> Option<(i32, Lyrics)> {
     if term.trim().is_empty() {
         return None;
     }
@@ -1548,9 +1773,9 @@ fn qq_search(term: &str, track: &Track<'_>) -> Option<Lyrics> {
     }
 
     ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, song_mid) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+    for (score, song_mid) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
         if let Some(lyrics) = qq_download(song_mid) {
-            return Some(lyrics);
+            return Some((score, lyrics));
         }
     }
     None
@@ -1583,19 +1808,41 @@ fn qq_download(song_mid: &str) -> Option<Lyrics> {
 // Kugou
 // ---------------------------------------------------------------------------
 
-fn kugou(track: &Track<'_>) -> Option<Lyrics> {
+/// Kugou's lyric search returns milliseconds for official entries (e.g. 243905)
+/// but seconds for some third-party entries (e.g. 243). Normalize to ms.
+fn normalize_kugou_duration_ms(raw: i64) -> i64 {
+    if (1..10_000).contains(&raw) {
+        raw * 1000
+    } else {
+        raw.max(0)
+    }
+}
+
+fn kugou(track: &Track<'_>) -> Option<(i32, Lyrics)> {
+    let threshold = high_confidence_score(track);
     let terms = search_terms(track);
+    let mut best: Option<(i32, Lyrics)> = None;
     for term in &terms {
-        if let Some(lyrics) = kugou_search_by_keyword(term, track) {
-            return Some(lyrics);
+        if let Some((score, lyrics)) = kugou_search_by_keyword(term, track) {
+            if score >= threshold {
+                return Some((score, lyrics));
+            }
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, lyrics));
+            }
         }
     }
     for term in &terms {
-        if let Some(lyrics) = kugou_search_by_hash(term, track) {
-            return Some(lyrics);
+        if let Some((score, lyrics)) = kugou_search_by_hash(term, track) {
+            if score >= threshold {
+                return Some((score, lyrics));
+            }
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, lyrics));
+            }
         }
     }
-    None
+    best
 }
 
 fn kugou_candidates(url: &str) -> Option<Vec<Value>> {
@@ -1615,7 +1862,7 @@ fn kugou_candidates(url: &str) -> Option<Vec<Value>> {
     Some(candidates)
 }
 
-fn kugou_search_by_keyword(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
+fn kugou_search_by_keyword(keyword: &str, track: &Track<'_>) -> Option<(i32, Lyrics)> {
     let mut params = vec![
         ("ver", "1".into()),
         ("man", "yes".into()),
@@ -1637,10 +1884,11 @@ fn kugou_search_by_keyword(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
             .and_then(|v| v.as_str())
             .map(split_artists)
             .unwrap_or_default();
-        let duration = candidate
+        let raw_duration = candidate
             .get("duration")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        let duration = normalize_kugou_duration_ms(raw_duration);
         let cand = CandidateMeta {
             title,
             artists: &artists,
@@ -1652,9 +1900,9 @@ fn kugou_search_by_keyword(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
         }
     }
     ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, candidate) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+    for (score, candidate) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
         if let Some(lyrics) = kugou_download(candidate) {
-            return Some(lyrics);
+            return Some((score, lyrics));
         }
     }
     None
@@ -1664,7 +1912,7 @@ fn kugou_search_by_keyword(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
 ///
 /// `songsearch` needs no special headers and always answers, so it supplies the
 /// file hash that the lyric search accepts reliably.
-fn kugou_search_by_hash(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
+fn kugou_search_by_hash(keyword: &str, track: &Track<'_>) -> Option<(i32, Lyrics)> {
     let url = format!(
         "https://songsearch.kugou.com/song_search_v2?{}",
         query(&[
@@ -1715,7 +1963,7 @@ fn kugou_search_by_hash(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
     }
 
     ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, hash) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+    for (score, hash) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
         tracing::debug!(hash, "kugou: trying file hash");
         let url = format!(
             "https://lyrics.kugou.com/search?{}",
@@ -1726,12 +1974,26 @@ fn kugou_search_by_hash(keyword: &str, track: &Track<'_>) -> Option<Lyrics> {
                 ("hash", hash.to_string()),
             ])
         );
-        let Some(candidates) = kugou_candidates(&url) else {
+        let Some(mut candidates) = kugou_candidates(&url) else {
             continue;
         };
+        if track.duration_ms > 0 {
+            candidates.sort_by_key(|c| {
+                let dur = normalize_kugou_duration_ms(
+                    c.get("duration").and_then(|v| v.as_i64()).unwrap_or(0),
+                );
+                let delta = if dur > 0 {
+                    (dur - track.duration_ms).abs()
+                } else {
+                    i64::MAX / 2
+                };
+                let kg_score = c.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+                (delta > 5_000, delta, std::cmp::Reverse(kg_score))
+            });
+        }
         for candidate in candidates.iter().take(2) {
             if let Some(lyrics) = kugou_download(candidate) {
-                return Some(lyrics);
+                return Some((score, lyrics));
             }
         }
     }
@@ -1768,7 +2030,37 @@ fn kugou_download(candidate: &Value) -> Option<Lyrics> {
 // LRCLIB
 // ---------------------------------------------------------------------------
 
-fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
+fn lrclib_entry_meta(entry: &Value) -> (String, Vec<String>, String, i64) {
+    let title = entry
+        .get("trackName")
+        .or_else(|| entry.get("track_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let artists: Vec<String> = entry
+        .get("artistName")
+        .or_else(|| entry.get("artist_name"))
+        .and_then(|v| v.as_str())
+        .map(split_artists)
+        .unwrap_or_default();
+    let album = entry
+        .get("albumName")
+        .or_else(|| entry.get("album_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let duration = entry
+        .get("duration")
+        .and_then(|v| {
+            v.as_f64()
+                .map(|f| (f * 1000.0).round() as i64)
+                .or_else(|| v.as_i64().map(|s| s * 1000))
+        })
+        .unwrap_or(0);
+    (title, artists, album, duration)
+}
+
+fn lrclib(track: &Track<'_>) -> Option<(i32, Lyrics)> {
     if track.title.trim().is_empty() {
         return None;
     }
@@ -1787,15 +2079,29 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
             params.push(("duration", (track.duration_ms / 1000).to_string()));
         }
         let url = format!("https://lrclib.net/api/get?{}", query(&params));
-        if let Some(lyrics) = get_json(&url, None)
-            .and_then(|json| {
-                json.get("syncedLyrics")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .and_then(|text| from_lrc(&text))
-        {
-            return Some(lyrics);
+        if let Some(json) = get_json(&url, None) {
+            if let Some(lyrics) = json
+                .get("syncedLyrics")
+                .and_then(|v| v.as_str())
+                .and_then(from_lrc)
+            {
+                let (ct, cars, cal, cdur) = lrclib_entry_meta(&json);
+                let score = if ct.is_empty() {
+                    high_confidence_score(track)
+                } else {
+                    score_candidate(
+                        &CandidateMeta {
+                            title: &ct,
+                            artists: &cars,
+                            album: &cal,
+                            duration_ms: cdur,
+                        },
+                        track,
+                    )
+                    .unwrap_or_else(|| high_confidence_score(track))
+                };
+                return Some((score, lyrics));
+            }
         }
     }
 
@@ -1813,24 +2119,11 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
         let Some(text) = entry.get("syncedLyrics").and_then(|v| v.as_str()) else {
             continue;
         };
-        let title = entry
-            .get("track_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let artists: Vec<String> = entry
-            .get("artist_name")
-            .and_then(|v| v.as_str())
-            .map(split_artists)
-            .unwrap_or_default();
-        let album = entry
-            .get("album_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let duration = entry.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000;
+        let (title, artists, album, duration) = lrclib_entry_meta(entry);
         let cand = CandidateMeta {
-            title,
+            title: &title,
             artists: &artists,
-            album,
+            album: &album,
             duration_ms: duration,
         };
         if let Some(score) = score_candidate(&cand, track) {
@@ -1838,9 +2131,9 @@ fn lrclib(track: &Track<'_>) -> Option<Lyrics> {
         }
     }
     ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, text) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
+    for (score, text) in ranked.into_iter().take(MAX_CANDIDATE_ATTEMPTS) {
         if let Some(lyrics) = from_lrc(text) {
-            return Some(lyrics);
+            return Some((score, lyrics));
         }
     }
     None
@@ -2071,5 +2364,101 @@ mod tests {
     fn query_encoding_escapes_reserved_characters() {
         let encoded = query(&[("s", "A & B".to_string()), ("type", "1".into())]);
         assert_eq!(encoded, "s=A%20%26%20B&type=1");
+    }
+
+    #[test]
+    fn self_titled_covers_and_fan_accounts_are_rejected() {
+        // Real regression: NetEase returned DeeZoo's self-titled cover (242.9s)
+        // and QQ returned Pakway's Cantonese cover (242s) for `兜圈 - 大柯` (243s).
+        let da_ke = mk_track("兜圈", "大柯", "兜圈", 243_000);
+        assert!(score("兜圈", &["DeeZoo".into()], "兜圈", 242_934, &da_ke).is_none());
+        assert!(score(
+            "兜圈",
+            &["Pakway".into()],
+            "兜圈（粤语版）",
+            242_000,
+            &da_ke
+        )
+        .is_none());
+        let da_ke_official = score("兜圈", &["大柯".into()], "兜圈", 243_000, &da_ke).unwrap();
+        assert!(da_ke_official >= high_confidence_score(&da_ke));
+
+        // Real regression: NetEase returned fan account `林宥嘉的小迷弟` and
+        // multi-artist cover `陈布灵/陳信延/林宥嘉` for `兜圈 - 林宥嘉`.
+        let yoga = mk_track("兜圈", "林宥嘉", "必娶女人 电视原声带", 245_000);
+        assert!(score("兜圈", &["林宥嘉的小迷弟".into()], "兜圈", 232_839, &yoga).is_none());
+        assert!(score(
+            "兜圈",
+            &["陈布灵".into(), "陳信延".into(), "林宥嘉".into()],
+            "兜圈",
+            261_967,
+            &yoga
+        )
+        .is_none());
+
+        // Real regression: same-script wrong singer on self-titled single.
+        let wang = mk_track("倘若你爱一人", "王唯旖", "倘若你爱一人", 237_631);
+        assert!(score(
+            "倘若你爱一人",
+            &["杨瑶瑶".into()],
+            "倘若你爱一人",
+            237_000,
+            &wang
+        )
+        .is_none());
+
+        // Solo studio version must clearly outrank duet/chorus variants.
+        let stefanie = mk_track("样子", "孙燕姿", "样子", 246_000);
+        let solo = score("样子", &["孙燕姿".into()], "样子", 246_000, &stefanie).unwrap();
+        let duet = score(
+            "样子 (合唱版)",
+            &["孙燕姿".into(), "杨紫".into()],
+            "样子 (合唱版)",
+            246_000,
+            &stefanie,
+        )
+        .unwrap();
+        assert!(solo > duet + 20, "solo={solo} duet={duet}");
+
+        // Short CJK titles must not match unrelated longer titles via prefix.
+        let short = mk_track("爱情", "陈奕迅", "", 240_000);
+        assert!(score("爱情转移", &["陈奕迅".into()], "认了吧", 255_000, &short).is_none());
+
+        // `翻自` cover marker must be rejected.
+        let amei = mk_track("缓缓", "张惠妹", "缓缓", 227_000);
+        assert!(score(
+            "缓缓（翻自 张惠妹）",
+            &["小也".into()],
+            "缓缓",
+            227_345,
+            &amei
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn artist_aliases_handle_bilingual_and_bracketed_names_without_false_substrings() {
+        assert!(artist_names_match("周杰伦", "周杰伦 (Jay Chou)"));
+        assert!(artist_names_match("Jay Chou", "周杰伦 (Jay Chou)"));
+        assert!(artist_names_match("Ella陈嘉桦", "陈嘉桦"));
+        assert!(artist_names_match("藤原聡 (ふじはら さとし)", "藤原聡"));
+        assert!(!artist_names_match("林宥嘉", "林宥嘉的小迷弟"));
+        assert!(!artist_names_match("Jay", "Jay Chou"));
+    }
+
+    #[test]
+    fn kugou_duration_unit_is_normalized_to_milliseconds() {
+        assert_eq!(normalize_kugou_duration_ms(243), 243_000);
+        assert_eq!(normalize_kugou_duration_ms(243_905), 243_905);
+        assert_eq!(normalize_kugou_duration_ms(0), 0);
+    }
+
+    #[test]
+    fn multi_artist_search_terms_include_first_artist_before_artistless_retry() {
+        let track = mk_track("你被写在我的歌里", "苏打绿 / Ella陈嘉桦", "", 275_000);
+        let terms = search_terms(&track);
+        assert_eq!(terms[0], "你被写在我的歌里 苏打绿 / Ella陈嘉桦");
+        assert_eq!(terms[1], "你被写在我的歌里 苏打绿");
+        assert_eq!(terms[2], "你被写在我的歌里");
     }
 }

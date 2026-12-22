@@ -96,6 +96,11 @@ struct PendingFetch {
 struct TrackFetchState {
     last_duration_ms: i64,
     deferred: Option<DeferredTrack>,
+    /// Track key whose initial online fetch was sent without a verified track
+    /// duration (`duration_ms == 0`) because SMTC had not yet updated `EndTime`
+    /// within [`TRACK_DURATION_WAIT_MS`]. Once the true duration arrives for
+    /// the same track, we run one refinement lookup.
+    pending_duration_refetch_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +113,22 @@ struct DeferredTrack {
 fn should_defer_track_duration(current_duration_ms: i64, previous_duration_ms: i64) -> bool {
     current_duration_ms <= 0
         || (previous_duration_ms > 0 && current_duration_ms == previous_duration_ms)
+}
+
+/// Decide the duration to pass when a deferred fetch fires.
+///
+/// If SMTC is still reporting `0` or the previous track's stale duration after
+/// [`TRACK_DURATION_WAIT_MS`], send `0` (unknown duration) instead of poisoning
+/// online scoring with the wrong song's length, and flag the track for a single
+/// refinement fetch when the real duration arrives.
+fn resolve_deferred_duration_ms(snapshot_duration_ms: i64, stale_duration_ms: i64) -> (i64, bool) {
+    let still_stale = snapshot_duration_ms <= 0
+        || (stale_duration_ms > 0 && snapshot_duration_ms == stale_duration_ms);
+    if still_stale {
+        (0, true)
+    } else {
+        (snapshot_duration_ms, false)
+    }
 }
 
 fn deferred_remaining_ms(deferred: &DeferredTrack, now: std::time::Instant) -> Option<i32> {
@@ -766,6 +787,7 @@ fn enqueue_online_fetch(
     key: String,
     snapshot: &MediaSnapshot,
     options: &Options,
+    duration_ms: i64,
 ) {
     let req_gen = shared.fetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
     *shared.fetch_queue.lock() = Some(PendingFetch {
@@ -778,7 +800,7 @@ fn enqueue_online_fetch(
         title: snapshot.title.clone(),
         album: snapshot.album.clone(),
         source_app: snapshot.source_app.clone(),
-        duration_ms: snapshot.duration_ms,
+        duration_ms,
     });
     shared.fetch_wake.notify_one();
 }
@@ -817,6 +839,7 @@ fn advance_cursor(
 
     if !options.show_lyrics {
         fetch_state.deferred = None;
+        fetch_state.pending_duration_refetch_key = None;
         if current.is_some() {
             shared.set_lyrics(Lyrics::default(), None);
             shared.forget_track();
@@ -825,6 +848,7 @@ fn advance_cursor(
         // A new track: resolve, and remember which track these lines belong
         // to so the next pass costs nothing.
         fetch_state.deferred = None;
+        fetch_state.pending_duration_refetch_key = None;
         resolver.set_provider(options.provider, options.online_api.clone());
         let local_or_memo = resolver
             .resolve_local_only(&snapshot.artist, &snapshot.title)
@@ -864,7 +888,7 @@ fn advance_cursor(
                     });
                 } else {
                     fetch_state.last_duration_ms = snapshot.duration_ms;
-                    enqueue_online_fetch(shared, key, &snapshot, options);
+                    enqueue_online_fetch(shared, key, &snapshot, options, snapshot.duration_ms);
                 }
             }
         }
@@ -878,14 +902,39 @@ fn advance_cursor(
                 && options.provider.is_online()
                 && !snapshot.title.trim().is_empty()
             {
-                if snapshot.duration_ms > 0 {
-                    fetch_state.last_duration_ms = snapshot.duration_ms;
+                let (effective_duration, needs_refetch) =
+                    resolve_deferred_duration_ms(snapshot.duration_ms, deferred.stale_duration_ms);
+                if effective_duration > 0 {
+                    fetch_state.last_duration_ms = effective_duration;
+                    fetch_state.pending_duration_refetch_key = None;
+                } else if needs_refetch {
+                    fetch_state.pending_duration_refetch_key = Some(key.clone());
                 }
-                enqueue_online_fetch(shared, key, &snapshot, options);
+                enqueue_online_fetch(shared, key, &snapshot, options, effective_duration);
             }
         }
     } else if snapshot.duration_ms > 0 {
+        let duration_updated = snapshot.duration_ms != fetch_state.last_duration_ms;
         fetch_state.last_duration_ms = snapshot.duration_ms;
+        if duration_updated
+            && fetch_state.pending_duration_refetch_key.as_deref() == Some(key.as_str())
+            && options.provider.is_online()
+            && !snapshot.title.trim().is_empty()
+        {
+            fetch_state.pending_duration_refetch_key = None;
+            {
+                let mut memo = shared.online_memo.write();
+                if memo.as_ref().is_some_and(|(k, _)| k == &key) {
+                    *memo = None;
+                }
+            }
+            tracing::debug!(
+                track = %key,
+                duration_ms = snapshot.duration_ms,
+                "true track duration arrived; refining online lyrics"
+            );
+            enqueue_online_fetch(shared, key, &snapshot, options, snapshot.duration_ms);
+        }
     }
 
     // The interpolated clock, not WinRT's stale reported position.
@@ -1082,5 +1131,17 @@ mod tests {
         assert!(should_defer_track_duration(255_000, 255_000));
         assert!(!should_defer_track_duration(185_000, 255_000));
         assert!(!should_defer_track_duration(185_000, 0));
+    }
+
+    #[test]
+    fn expired_deferred_fetch_never_sends_stale_previous_duration() {
+        assert_eq!(resolve_deferred_duration_ms(255_000, 255_000), (0, true));
+        assert_eq!(resolve_deferred_duration_ms(0, 255_000), (0, true));
+        assert_eq!(resolve_deferred_duration_ms(0, 0), (0, true));
+        assert_eq!(
+            resolve_deferred_duration_ms(243_000, 255_000),
+            (243_000, false)
+        );
+        assert_eq!(resolve_deferred_duration_ms(243_000, 0), (243_000, false));
     }
 }

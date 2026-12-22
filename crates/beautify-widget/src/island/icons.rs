@@ -68,12 +68,13 @@ impl AgentIconCache {
             self.generation = generation;
         }
         let icon_source = effective_icon_source(task.source);
-        // ChatGPT tasks often attach to browser tabs or WindowsApps aliases whose
-        // executable icon differs from OpenAI's icon; always share Codex's icon.
+        // Only extract a live process icon when the PID's executable actually
+        // belongs to `task.source`. Otherwise (browsers, terminals, mismatched
+        // host windows, or ChatGPT tabs) fall back to the agent's real brand icon.
         let exe_path = (task.source != AgentSource::ChatGpt && task.pid != 0)
             .then(|| process_exe_path(task.pid))
             .flatten()
-            .filter(|p| !is_generic_shell_exe(p));
+            .filter(|p| exe_matches_agent_source(task.source, p));
         let key = match exe_path.as_ref() {
             Some(path) => format!("exe:{}", path.to_string_lossy().to_ascii_lowercase()),
             None => format!("src:{}", icon_source.id()),
@@ -87,16 +88,64 @@ impl AgentIconCache {
     }
 }
 
-fn is_generic_shell_exe(path: &Path) -> bool {
+fn is_generic_shell_or_browser_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "cmd"
+            | "pwsh"
+            | "powershell"
+            | "windowsterminal"
+            | "wt"
+            | "conhost"
+            | "node"
+            | "python"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "operagx"
+            | "vivaldi"
+            | "arc"
+            | "chromium"
+            | "qqbrowser"
+            | "360chrome"
+            | "360chromex"
+            | "360se"
+            | "sogouexplorer"
+            | "centbrowser"
+            | "quark"
+            | "ucbrowser"
+            | "waterfox"
+            | "librewolf"
+            | "floorp"
+            | "zen"
+    )
+}
+
+fn exe_matches_agent_source(source: AgentSource, path: &Path) -> bool {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    matches!(
-        stem.as_str(),
-        "cmd" | "pwsh" | "powershell" | "windowsterminal" | "wt" | "conhost" | "node" | "python"
-    )
+    if stem.is_empty() || is_generic_shell_or_browser_stem(&stem) {
+        return false;
+    }
+    match source {
+        AgentSource::Antigravity => stem.contains("antigravity"),
+        AgentSource::Dsh => {
+            stem.contains("deepseek")
+                || stem == "dsh"
+                || stem.starts_with("dsh-")
+                || stem.starts_with("dsh_")
+        }
+        AgentSource::Claude => stem.contains("claude"),
+        AgentSource::Codex => stem.contains("codex"),
+        AgentSource::Cursor => stem.contains("cursor"),
+        AgentSource::ChatGpt => false,
+        AgentSource::Custom => true,
+    }
 }
 
 fn process_exe_path(pid: u32) -> Option<PathBuf> {
@@ -284,5 +333,45 @@ mod tests {
             bundled_icon_bytes(AgentSource::Codex)
         );
         assert!(local_asset_candidates(AgentSource::ChatGpt).is_empty());
+    }
+
+    #[test]
+    fn exe_icon_matching_rejects_browsers_and_foreign_processes() {
+        assert!(!exe_matches_agent_source(
+            AgentSource::Dsh,
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        ));
+        assert!(!exe_matches_agent_source(
+            AgentSource::Dsh,
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        ));
+        assert!(!exe_matches_agent_source(
+            AgentSource::Dsh,
+            Path::new(r"C:\Users\me\AppData\Local\Programs\cursor\Cursor.exe")
+        ));
+        assert!(exe_matches_agent_source(
+            AgentSource::Dsh,
+            Path::new(r"C:\Users\me\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe")
+        ));
+        assert!(exe_matches_agent_source(
+            AgentSource::Dsh,
+            Path::new(r"C:\tools\dsh.exe")
+        ));
+        assert!(exe_matches_agent_source(
+            AgentSource::Antigravity,
+            Path::new(r"C:\Users\me\AppData\Local\Programs\antigravity\Antigravity.exe")
+        ));
+        assert!(!exe_matches_agent_source(
+            AgentSource::ChatGpt,
+            Path::new(r"C:\Program Files\ChatGPT\ChatGPT.exe")
+        ));
+        assert!(exe_matches_agent_source(
+            AgentSource::Custom,
+            Path::new(r"C:\tools\my-agent.exe")
+        ));
+        assert!(!exe_matches_agent_source(
+            AgentSource::Custom,
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        ));
     }
 }
