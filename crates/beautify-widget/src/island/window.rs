@@ -265,6 +265,7 @@ struct IslandPump {
     notice_timer: bool,
     auto_collapse_timer: bool,
     airpods_auto_expanded: bool,
+    had_airpods_card: bool,
     notice_hover_expanded: bool,
     notice_detail_lines: usize,
     last_airpods_popup_seq: u64,
@@ -562,6 +563,7 @@ impl IslandPump {
                 self.visible = false;
                 self.expanded = false;
                 self.airpods_auto_expanded = false;
+                self.had_airpods_card = false;
                 self.notice_hover_expanded = false;
                 self.notice_detail_lines = 0;
                 self.card_t = 0.0;
@@ -815,9 +817,30 @@ impl IslandPump {
         if !was_visible {
             self.replay_entrance(&state, geometry.dpi);
         }
+        let has_airpods_now = state.has_airpods_island(now_ms);
+        let airpods_just_ended = self.had_airpods_card && !has_airpods_now;
+        self.had_airpods_card = has_airpods_now;
+        let still_holding_airpods_hover = state.airpods.lid_open
+            && state.airpods.is_active()
+            && matches!(
+                self.hover,
+                Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
+            );
+        if !has_airpods_now
+            && matches!(
+                self.hover,
+                Some(
+                    IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore | IslandHit::AirPodsBadge
+                )
+            )
+            && !still_holding_airpods_hover
+        {
+            self.hover = None;
+        }
+
         if state.airpods.popup_seq != self.last_airpods_popup_seq {
             self.last_airpods_popup_seq = state.airpods.popup_seq;
-            if state.has_airpods_island(now_ms)
+            if has_airpods_now
                 && should_auto_expand_headset_popup(state.airpods.needs_manual_connect)
             {
                 let was_expanded = self.expanded;
@@ -826,7 +849,7 @@ impl IslandPump {
                     slot.width = slot.target_width;
                 }
                 self.expanded = true;
-                self.airpods_auto_expanded = !was_expanded;
+                self.airpods_auto_expanded = !was_expanded || self.airpods_auto_expanded;
                 self.cancel_auto_collapse();
                 self.set_noactivate(false);
                 self.sync_outside_hook();
@@ -834,16 +857,13 @@ impl IslandPump {
                 self.sync_cursor_timer(&state);
             }
         } else if should_auto_collapse_on_airpods_end(
-            state.has_airpods_island(now_ms),
+            has_airpods_now,
             self.expanded,
             self.airpods_auto_expanded,
             state.island_has_media(),
             state.island_has_agents(),
             self.dragging_seek,
-            matches!(
-                self.hover,
-                Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
-            ),
+            still_holding_airpods_hover,
             state.airpods.connecting,
         ) {
             self.expanded = false;
@@ -857,6 +877,27 @@ impl IslandPump {
             self.sync_outside_hook();
             if state.airpods.lid_open || state.airpods.popup_until_ms != 0 {
                 self.shared.dispatch(WidgetAction::DismissAirPodsPopup);
+            }
+        } else if airpods_just_ended
+            && self.expanded
+            && !self.dragging_seek
+            && !state.airpods.connecting
+        {
+            // Even when the user had manually expanded/interacted with the island,
+            // once the headset section disappears (e.g. lid closed) and the pointer
+            // is not hovering the remaining card, collapse instead of staying stuck open.
+            let pointer_inside =
+                local_cursor(self).is_some_and(|(lx, ly)| self.hit_test(lx, ly, &state).is_some());
+            if !pointer_inside {
+                self.expanded = false;
+                self.airpods_auto_expanded = false;
+                self.hover = None;
+                self.cancel_auto_collapse();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.set_noactivate(true);
+                self.sync_outside_hook();
             }
         }
         self.sync_notice_pause();
@@ -932,10 +973,12 @@ impl IslandPump {
 
     fn sync_airpods_timer(&mut self, state: &WidgetState) {
         let now_ms = beautify_core::now_millis().max(0) as u64;
-        let holding_hover = matches!(
-            self.hover,
-            Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
-        );
+        let holding_hover = state.airpods.lid_open
+            && state.airpods.is_active()
+            && matches!(
+                self.hover,
+                Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
+            );
         let want = self.visible
             && ((state.airpods.popup_until_ms > now_ms && state.has_airpods_island(now_ms))
                 || (self.expanded && self.airpods_auto_expanded && holding_hover));
@@ -1321,6 +1364,7 @@ pub fn run(shared: Arc<Shared>) -> Result<(), Box<dyn std::error::Error + Send +
         notice_timer: false,
         auto_collapse_timer: false,
         airpods_auto_expanded: false,
+        had_airpods_card: false,
         notice_hover_expanded: false,
         notice_detail_lines: 0,
         last_airpods_popup_seq: 0,
@@ -1564,10 +1608,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_pump(|pump| {
                 let was_visible = pump.visible;
                 let moved = pump.sync_state();
-                if (!was_visible && pump.visible) || moved || !pump.kick_animation() {
+                let animating = pump.kick_animation();
+                if (!was_visible && pump.visible) || moved || !animating {
                     pump.draw();
-                } else {
-                    pump.kick_animation();
                 }
             });
             LRESULT(0)
@@ -2078,22 +2121,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 TIMER_AIRPODS => {
                     with_pump(|pump| {
-                        // Hold off auto-dismiss only while pointer hovers AirPods action buttons.
-                        if matches!(
-                            pump.hover,
-                            Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
-                        ) {
-                            return;
-                        }
                         let now_ms = beautify_core::now_millis().max(0) as u64;
                         let st = pump.shared.snapshot();
+                        // Hold off auto-dismiss only while the lid is still open/active
+                        // and pointer hovers AirPods action buttons.
+                        if st.airpods.lid_open
+                            && st.airpods.is_active()
+                            && matches!(
+                                pump.hover,
+                                Some(IslandHit::AirPodsConnect | IslandHit::AirPodsIgnore)
+                            )
+                        {
+                            return;
+                        }
                         let still_showing = st.has_airpods_island(now_ms);
                         let was_vis = pump.visible;
                         let moved = pump.sync_state();
-                        if pump.visible
-                            && (!still_showing || !was_vis || moved)
-                            && !pump.kick_animation()
-                        {
+                        let animating = pump.kick_animation();
+                        if pump.visible && (!still_showing || !was_vis || moved) && !animating {
                             pump.draw();
                         }
                     });

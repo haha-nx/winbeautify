@@ -61,6 +61,7 @@ struct AirPodsTracker {
     classic_address: Option<u64>,
     last_ble_ms: u64,
     last_lid_counter: Option<u8>,
+    last_lid_closed: Option<bool>,
     dismissed_lid_counter: Option<u8>,
     dismissed_at_ms: u64,
     lid_session_dismissed: bool,
@@ -152,6 +153,7 @@ impl AirPodsTracker {
         let lid_closed = pkt.is_lid_closed();
         let lid_counter = pkt.lid_counter();
         let prev_lid_counter = self.last_lid_counter;
+        let was_lid_closed = self.last_lid_closed == Some(true);
         let lid_counter_changed = prev_lid_counter.is_some_and(|prev_c| prev_c != lid_counter);
         let elapsed_since_last = if self.last_ble_ms == 0 {
             u64::MAX
@@ -169,6 +171,7 @@ impl AirPodsTracker {
                 // headset never reopen ble_visible or repopulate battery values.
                 self.last_ble_ms = now_ms;
                 self.last_lid_counter = Some(lid_counter);
+                self.last_lid_closed = Some(lid_closed);
                 if lid_closed {
                     self.saw_lid_closed = true;
                 }
@@ -183,6 +186,7 @@ impl AirPodsTracker {
         let prev_paired = self.snapshot.paired;
         let prev_visible = self.snapshot.ble_visible;
         let prev_lid = self.snapshot.lid_open;
+        let prev_popup_until = self.snapshot.popup_until_ms;
         let prev_seq = self.snapshot.popup_seq;
         let prev_left = self.snapshot.left;
         let prev_right = self.snapshot.right;
@@ -192,6 +196,7 @@ impl AirPodsTracker {
 
         self.last_ble_ms = now_ms;
         self.last_lid_counter = Some(lid_counter);
+        self.last_lid_closed = Some(lid_closed);
 
         self.snapshot.model = pkt.model;
         self.snapshot.ble_visible = true;
@@ -222,14 +227,24 @@ impl AirPodsTracker {
             && (pkt.left.charging || pkt.right.charging || !self.snapshot.connected);
         let lid_actively_open = !lid_closed && has_case_activity;
 
-        // Track explicit lid-close packets (`bit 3 = 1`) while a session is dismissed so
-        // only a real close -> reopen transition (or a genuine +1 lid-counter increment)
-        // can re-arm the popup. A BLE reception gap, upper-nibble status jitter, or an
-        // interleaved earbud packet with `case = None` must never re-expand the island.
+        // Track explicit lid-close packets (`bit 3 = 1`):
+        // - If a popup was showing (and not actively connecting), end it immediately
+        //   so the Dynamic Island collapses right away instead of waiting for timeout.
+        // - If the session was already dismissed, arm `saw_lid_closed` so the next
+        //   physical reopen triggers cleanly while keeping same-session BLE gaps silent.
         let mut reopened_after_dismiss = false;
         if lid_closed {
             if self.lid_session_dismissed {
                 self.saw_lid_closed = true;
+            }
+            if !self.snapshot.connecting
+                && (self.snapshot.lid_open
+                    || self.snapshot.popup_until_ms != 0
+                    || self.snapshot.needs_manual_connect)
+            {
+                self.snapshot.lid_open = false;
+                self.snapshot.popup_until_ms = 0;
+                self.snapshot.needs_manual_connect = false;
             }
         } else if has_case_activity && self.lid_session_dismissed {
             let cooldown_elapsed =
@@ -251,7 +266,10 @@ impl AirPodsTracker {
 
         let just_flipped_lid = !self.lid_session_dismissed
             && lid_actively_open
-            && (reopened_after_dismiss || (!was_visible && gap_since_last) || lid_counter_changed);
+            && (reopened_after_dismiss
+                || was_lid_closed
+                || (!was_visible && gap_since_last)
+                || lid_counter_changed);
         if just_flipped_lid {
             self.snapshot.lid_open = true;
             self.snapshot.needs_manual_connect = !self.snapshot.connected;
@@ -263,6 +281,7 @@ impl AirPodsTracker {
             || self.snapshot.paired != prev_paired
             || self.snapshot.ble_visible != prev_visible
             || self.snapshot.lid_open != prev_lid
+            || self.snapshot.popup_until_ms != prev_popup_until
             || self.snapshot.popup_seq != prev_seq
             || self.snapshot.left != prev_left
             || self.snapshot.right != prev_right
@@ -323,6 +342,7 @@ impl AirPodsTracker {
             self.snapshot.audio_endpoint_id = None;
             self.snapshot.is_default_audio = false;
             self.clear_telemetry();
+            self.last_lid_closed = None;
             self.lid_session_dismissed = false;
             self.dismissed_lid_counter = None;
             self.dismissed_at_ms = 0;
@@ -1028,6 +1048,29 @@ mod tests {
 
         // Incrementing lid counter (2 -> 3) after cooldown triggers a fresh popup.
         assert!(tr.apply_ble(sample_ble(80, 90, 70, 3), -68, &paired, &cfg, 30_000));
+        assert!(tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_seq, 2);
+    }
+
+    #[test]
+    fn closing_lid_ends_active_popup_immediately_and_reopen_retriggers() {
+        let cfg = Config::default();
+        let paired = paired_pro2();
+        let mut tr = AirPodsTracker::default();
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x05), -68, &paired, &cfg, 1_000));
+        assert!(tr.snapshot.lid_open);
+        assert!(tr.snapshot.popup_until_ms > 1_000);
+        assert!(tr.snapshot.needs_manual_connect);
+
+        // Closing the lid (`bit 3 = 0x08` -> `0x0D`) ends the active popup immediately.
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x0D), -68, &paired, &cfg, 2_000));
+        assert!(!tr.snapshot.lid_open);
+        assert_eq!(tr.snapshot.popup_until_ms, 0);
+        assert!(!tr.snapshot.needs_manual_connect);
+        assert_eq!(tr.snapshot.popup_seq, 1);
+
+        // Re-opening the lid triggers a fresh popup (even if counter didn't advance).
+        assert!(tr.apply_ble(sample_ble(80, 90, 70, 0x05), -68, &paired, &cfg, 3_000));
         assert!(tr.snapshot.lid_open);
         assert_eq!(tr.snapshot.popup_seq, 2);
     }
